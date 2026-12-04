@@ -99,24 +99,38 @@ else
   log_info "Using cached Sparkle in ${SPARKLE_DIR}"
 fi
 
-# Ensure Sparkle EdDSA signing key exists in Keychain (creates one automatically if first time)
+# Ensure Sparkle Ed25519 signing key file exists (stored chmod 600 in ~/.steward, zero Keychain password prompts)
+SPARKLE_KEY_FILE="${SPARKLE_KEY_FILE:-$HOME/.steward/sparkle-ed25519.key}"
 SPARKLE_PUBLIC_ED_KEY=""
-if [[ -x "$SPARKLE_DIR/bin/generate_keys" ]]; then
-  KEY_OUT="$("$SPARKLE_DIR/bin/generate_keys" -p 2>/dev/null || true)"
-  CANDIDATE="$(echo "$KEY_OUT" | tail -n1 | tr -d '[:space:]')"
-  if [[ ! "$CANDIDATE" =~ ^[A-Za-z0-9+/=]{40,}$ ]]; then
-    log_info "No Sparkle EdDSA key in Keychain yet — generating one now..."
-    "$SPARKLE_DIR/bin/generate_keys" >/dev/null 2>&1 || true
-    KEY_OUT="$("$SPARKLE_DIR/bin/generate_keys" -p 2>/dev/null || true)"
-    CANDIDATE="$(echo "$KEY_OUT" | tail -n1 | tr -d '[:space:]')"
-  fi
-  if [[ "$CANDIDATE" =~ ^[A-Za-z0-9+/=]{40,}$ ]]; then
-    SPARKLE_PUBLIC_ED_KEY="$CANDIDATE"
-    log_info "Sparkle EdDSA public key loaded from Keychain (${SPARKLE_PUBLIC_ED_KEY:0:14}…)"
-  else
-    log_info "Warning: Could not read Sparkle EdDSA public key from Keychain."
-  fi
-fi
+mkdir -p "$(dirname "$SPARKLE_KEY_FILE")"
+SPARKLE_PUBLIC_ED_KEY="$(node -e '
+  const crypto = require("node:crypto");
+  const fs = require("node:fs");
+  const keyFile = process.argv[1];
+  const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+  let seed;
+  if (fs.existsSync(keyFile)) {
+    const raw = fs.readFileSync(keyFile, "utf8").trim();
+    seed = Buffer.from(raw, "base64");
+    if (seed.length !== 32) {
+      throw new Error("Expected 32-byte Ed25519 seed in " + keyFile);
+    }
+  } else {
+    const { privateKey } = crypto.generateKeyPairSync("ed25519");
+    const privDer = privateKey.export({ format: "der", type: "pkcs8" });
+    seed = privDer.subarray(privDer.length - 32);
+    fs.writeFileSync(keyFile, seed.toString("base64") + "\n", { mode: 0o600 });
+    fs.chmodSync(keyFile, 0o600);
+  }
+  const privKeyObj = crypto.createPrivateKey({
+    key: Buffer.concat([pkcs8Prefix, seed]),
+    format: "der",
+    type: "pkcs8",
+  });
+  const pubDer = crypto.createPublicKey(privKeyObj).export({ format: "der", type: "spki" });
+  console.log(pubDer.subarray(pubDer.length - 32).toString("base64"));
+' "$SPARKLE_KEY_FILE")"
+log_info "Sparkle Ed25519 key ready at ${SPARKLE_KEY_FILE} (pub: ${SPARKLE_PUBLIC_ED_KEY:0:14}…, zero Keychain prompts)"
 
 # [3/9] Typecheck & Automated Tests
 log_step 3 "Running TypeScript build, typecheck & automated test suite"
@@ -138,6 +152,9 @@ SPARKLE_DIR="$SPARKLE_DIR" \
 SPARKLE_FEED_URL="$FEED_URL" \
 SPARKLE_PUBLIC_ED_KEY="$SPARKLE_PUBLIC_ED_KEY" \
   bash "$REPO_ROOT/native/macos/build-app.sh"
+
+# Mark dist/ as never-index so Spotlight only shows the installed /Applications/Steward.app
+touch "$REPO_ROOT/dist/.metadata_never_index"
 
 # [5/9] Strict Code Signature Verification
 log_step 5 "Verifying code signature & Hardened Runtime"
@@ -190,12 +207,12 @@ log_step 8 "Generating Sparkle EdDSA signature & appcast.xml"
 ED_SIG=""
 ZIP_LEN="$(stat -f%z "$ZIP_FILE")"
 if [[ -x "$SPARKLE_DIR/bin/sign_update" ]]; then
-  SIGN_OUT="$("$SPARKLE_DIR/bin/sign_update" "$ZIP_FILE" 2>/dev/null || true)"
+  SIGN_OUT="$("$SPARKLE_DIR/bin/sign_update" --ed-key-file "$SPARKLE_KEY_FILE" "$ZIP_FILE" 2>/dev/null || true)"
   ED_SIG="$(echo "$SIGN_OUT" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')"
   if [[ -n "$ED_SIG" ]]; then
     log_info "Sparkle EdDSA signature generated (${ED_SIG:0:18}…)"
   else
-    log_info "Warning: Sparkle EdDSA signature not generated (ensure Keychain access allowed)."
+    log_info "Warning: Sparkle EdDSA signature not generated."
   fi
 fi
 
