@@ -85,6 +85,13 @@ struct GuardianConfigDTO: Codable {
     let protectFreePercent: Double
 }
 
+struct RemoteAccessConfigDTO: Codable {
+    let mode: String?
+    let allowCloudflareTunnel: Bool?
+    let cloudflareHostname: String?
+    let cloudflareTunnelId: String?
+}
+
 struct StewardConfigDTO: Codable {
     let port: Int
     let startupState: String
@@ -92,6 +99,7 @@ struct StewardConfigDTO: Codable {
     let vncPassword: String?
     let claude: ClaudeConfigDTO
     let guardian: GuardianConfigDTO
+    let remoteAccess: RemoteAccessConfigDTO?
 }
 
 struct DashboardResponseDTO: Codable {
@@ -210,6 +218,18 @@ final class StewardStore: ObservableObject {
     @Published var tailscaleBusy: Bool = false
     @Published var tailscaleMessage: String?
 
+    // Cloudflare Tunnel state (free, works from anywhere without phone VPN or company Tailscale conflict)
+    @Published var remoteProvider: String = "cloudflare" // "cloudflare" | "tailscale"
+    @Published var cloudflareBin: String?
+    @Published var cloudflareSubMode: String = "named" // "named" | "quick"
+    @Published var cloudflareToken: String = ""
+    @Published var cloudflareHostname: String = ""
+    @Published var cloudflareQuickUrl: String?
+    @Published var cloudflareRunning: Bool = false
+    @Published var cloudflareConnected: Bool = false
+    @Published var cloudflareBusy: Bool = false
+    @Published var cloudflareMessage: String?
+
     // Permissions & Claude CLI health
     @Published var axGranted: Bool = false
     @Published var screenGranted: Bool = false
@@ -246,6 +266,7 @@ final class StewardStore: ObservableObject {
 
     private var hostProcess: Process?
     private var watchdogProcess: Process?
+    private var cloudflareProcess: Process?
     private var isQuitting = false
     private var pollTimer: Timer?
     private var permTimer: Timer?
@@ -267,10 +288,24 @@ final class StewardStore: ObservableObject {
         return "https://\(clean)"
     }
 
+    var activeCloudflareUrl: String? {
+        if cloudflareSubMode == "quick" {
+            return cloudflareQuickUrl
+        }
+        let trimmed = cloudflareHostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        }
+        return "https://\(trimmed)"
+    }
+
     init() {
         resolvePaths()
         ensureInternalToken()
         findTailscaleBinary()
+        findCloudflaredBinary()
+        loadSavedCloudflareToken()
     }
 
     func start() {
@@ -323,15 +358,18 @@ final class StewardStore: ObservableObject {
     }
 
     func stopChildProcesses() {
-        for p in [hostProcess, watchdogProcess] {
+        for p in [hostProcess, watchdogProcess, cloudflareProcess] {
             if let proc = p, proc.isRunning {
                 proc.terminate()
             }
         }
         hostProcess = nil
         watchdogProcess = nil
+        cloudflareProcess = nil
         hostRunning = false
         watchdogRunning = false
+        cloudflareRunning = false
+        cloudflareConnected = false
     }
 
     func showToast(_ msg: String) {
@@ -558,6 +596,20 @@ final class StewardStore: ObservableObject {
                     self.cfgActPct = String(Int(decoded.config.guardian.actFreePercent))
                     self.cfgProtectPct = String(Int(decoded.config.guardian.protectFreePercent))
                     self.cfgVncPassword = decoded.config.vncPassword ?? ""
+                    if let ra = decoded.config.remoteAccess {
+                        if let host = ra.cloudflareHostname, !host.isEmpty {
+                            self.cloudflareHostname = host
+                        }
+                        if ra.mode == "tailscale" {
+                            self.remoteProvider = "tailscale"
+                        } else if ra.mode == "cloudflare_quick" {
+                            self.remoteProvider = "cloudflare"
+                            self.cloudflareSubMode = "quick"
+                        } else if ra.mode == "cloudflare_named" {
+                            self.remoteProvider = "cloudflare"
+                            self.cloudflareSubMode = "named"
+                        }
+                    }
                     self.settingsLoaded = true
                 }
                 self.onBannerSync?()
@@ -735,6 +787,188 @@ final class StewardStore: ObservableObject {
         } else if let web = URL(string: "https://tailscale.com/download/mac") {
             NSWorkspace.shared.open(web)
         }
+    }
+
+    // MARK: - Cloudflare Tunnel (Free Remote HTTPS — Named & Quick)
+
+    private func findCloudflaredBinary() {
+        for path in [
+            "/opt/homebrew/bin/cloudflared",
+            "/usr/local/bin/cloudflared",
+            "/usr/bin/cloudflared",
+        ] {
+            if FileManager.default.isExecutableFile(atPath: path) {
+                self.cloudflareBin = path
+                return
+            }
+        }
+        self.cloudflareBin = nil
+    }
+
+    private func loadSavedCloudflareToken() {
+        let path = stewardHome + "/.cloudflare-token"
+        if let raw = try? String(contentsOfFile: path, encoding: .utf8) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                self.cloudflareToken = trimmed
+            }
+        }
+    }
+
+    private func saveCloudflareToken(_ token: String) {
+        let path = stewardHome + "/.cloudflare-token"
+        FileManager.default.createFile(
+            atPath: path,
+            contents: Data((token + "\n").utf8),
+            attributes: [.posixPermissions: 0o600]
+        )
+    }
+
+    /// Extracts the raw JWT tunnel token even if the user pasted the full `cloudflared service install <TOKEN>` command.
+    private static func extractCloudflareToken(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        if let jwt = parts.first(where: { $0.hasPrefix("eyJ") && $0.count > 40 }) {
+            return jwt
+        }
+        return parts.last ?? trimmed
+    }
+
+    func setCloudflareTunnel(enabled: Bool) {
+        if !enabled {
+            stopCloudflareTunnel()
+            return
+        }
+        guard let bin = cloudflareBin else {
+            cloudflareMessage = "cloudflared is not installed. Run: brew install cloudflared"
+            return
+        }
+
+        // Stop any existing cloudflared process cleanly first
+        if let proc = cloudflareProcess, proc.isRunning {
+            proc.terminate()
+        }
+        cloudflareProcess = nil
+        cloudflareQuickUrl = nil
+        cloudflareConnected = false
+        cloudflareMessage = nil
+        cloudflareBusy = true
+
+        var args: [String]
+        let remoteMode: String
+        if cloudflareSubMode == "named" {
+            let token = Self.extractCloudflareToken(cloudflareToken)
+            if token.isEmpty || token.count < 30 {
+                cloudflareBusy = false
+                cloudflareMessage = "Paste the Tunnel Token (starts with eyJ…) from Cloudflare Zero Trust → Tunnels → Configure."
+                return
+            }
+            cloudflareToken = token
+            saveCloudflareToken(token)
+            args = ["tunnel", "--no-autoupdate", "run", "--token", token]
+            remoteMode = "cloudflare_named"
+        } else {
+            args = ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(port)"]
+            remoteMode = "cloudflare_quick"
+        }
+
+        // Allow local loopback cloudflared proxy traffic on Steward host daemon
+        postInternal("/internal/config", method: "PATCH", body: [
+            "remoteAccess": [
+                "mode": remoteMode,
+                "allowCloudflareTunnel": true,
+                "cloudflareHostname": cloudflareHostname.trimmingCharacters(in: .whitespacesAndNewlines),
+            ]
+        ])
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.arguments = args
+        let errPipe = Pipe()
+        let outPipe = Pipe()
+        proc.standardError = errPipe
+        proc.standardOutput = outPipe
+
+        let handleChunk: @Sendable (Data) -> Void = { [weak self] data in
+            guard let chunk = String(data: data, encoding: .utf8), !chunk.isEmpty else { return }
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                if let range = chunk.range(of: #"https://[a-z0-9-]+\.trycloudflare\.com"#, options: .regularExpression) {
+                    let url = String(chunk[range])
+                    self.cloudflareQuickUrl = url
+                    self.cloudflareConnected = true
+                    self.cloudflareBusy = false
+                    self.cloudflareMessage = nil
+                    self.showToast("Cloudflare Quick Tunnel is live!")
+                }
+                if chunk.contains("Registered tunnel connection") {
+                    self.cloudflareConnected = true
+                    self.cloudflareBusy = false
+                    self.cloudflareMessage = nil
+                    if self.cloudflareSubMode == "named" {
+                        self.showToast("Cloudflare Named Tunnel connected!")
+                    }
+                }
+                if chunk.localizedCaseInsensitiveContains("invalid tunnel token") ||
+                   chunk.localizedCaseInsensitiveContains("unauthorized") ||
+                   chunk.localizedCaseInsensitiveContains("failed to parse token") {
+                    self.cloudflareBusy = false
+                    self.cloudflareMessage = "Invalid Tunnel Token — copy the token (starts with eyJ…) from Cloudflare Zero Trust → Tunnels."
+                }
+            }
+        }
+        errPipe.fileHandleForReading.readabilityHandler = { fh in
+            let data = fh.availableData
+            if !data.isEmpty { handleChunk(data) }
+        }
+        outPipe.fileHandleForReading.readabilityHandler = { fh in
+            let data = fh.availableData
+            if !data.isEmpty { handleChunk(data) }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                if self.cloudflareProcess === p {
+                    self.cloudflareProcess = nil
+                    self.cloudflareRunning = false
+                    self.cloudflareConnected = false
+                    self.cloudflareBusy = false
+                    if p.terminationStatus != 0 && self.cloudflareMessage == nil && !self.isQuitting {
+                        self.cloudflareMessage = "cloudflared exited (code \(p.terminationStatus)). Check your Tunnel Token or network."
+                    }
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+            cloudflareProcess = proc
+            cloudflareRunning = true
+        } catch {
+            cloudflareBusy = false
+            cloudflareMessage = "Failed to start cloudflared: \(error.localizedDescription)"
+        }
+    }
+
+    func stopCloudflareTunnel() {
+        if let proc = cloudflareProcess, proc.isRunning {
+            proc.terminate()
+        }
+        cloudflareProcess = nil
+        cloudflareRunning = false
+        cloudflareConnected = false
+        cloudflareBusy = false
+        cloudflareQuickUrl = nil
+        cloudflareMessage = nil
+        postInternal("/internal/config", method: "PATCH", body: [
+            "remoteAccess": [
+                "allowCloudflareTunnel": false,
+            ]
+        ])
+        showToast("Cloudflare Tunnel stopped")
     }
 
     // MARK: - Permissions, VNC & Claude CLI Health
@@ -1202,102 +1436,279 @@ struct DashboardView: View {
                     }
                 }
 
-                // Tailscale Private HTTPS Card (runs tailscale serve directly inside the app)
+                // Phone Connection Card (Cloudflare Tunnel Free OR Tailscale Private HTTPS)
                 StewardCard {
                     VStack(alignment: .leading, spacing: 16) {
-                        HStack {
-                            Label("Phone Connection · Tailscale Private HTTPS", systemImage: "lock.shield")
+                        HStack(spacing: 12) {
+                            Label("Phone Connection", systemImage: "iphone.radiowaves.left.and.right")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(.white)
+
+                            // Clean provider switcher
+                            HStack(spacing: 3) {
+                                Button("Cloudflare (Free)") {
+                                    store.remoteProvider = "cloudflare"
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(store.remoteProvider == "cloudflare" ? Theme.accent.opacity(0.2) : Color.clear)
+                                .foregroundColor(store.remoteProvider == "cloudflare" ? Theme.accent : .white.opacity(0.6))
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .pointingHandCursor()
+
+                                Button("Tailscale") {
+                                    store.remoteProvider = "tailscale"
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(store.remoteProvider == "tailscale" ? Theme.accent.opacity(0.2) : Color.clear)
+                                .foregroundColor(store.remoteProvider == "tailscale" ? Theme.accent : .white.opacity(0.6))
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .pointingHandCursor()
+                            }
+                            .padding(3)
+                            .background(Color.white.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+
                             Spacer()
-                            StatusPill(
-                                text: store.tailscaleBackendState,
-                                color: store.tailscaleBackendState == "Running" ? Theme.accent : .orange
-                            )
+
+                            if store.remoteProvider == "cloudflare" {
+                                StatusPill(
+                                    text: store.cloudflareConnected ? "Connected" : store.cloudflareRunning ? "Connecting…" : "Off",
+                                    color: store.cloudflareConnected ? Theme.accent : store.cloudflareRunning ? .orange : .gray
+                                )
+                            } else {
+                                StatusPill(
+                                    text: store.tailscaleBackendState,
+                                    color: store.tailscaleBackendState == "Running" ? Theme.accent : .orange
+                                )
+                            }
                         }
 
-                        HStack(alignment: .top, spacing: 20) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("Expose to your private Tailscale devices")
-                                            .font(.system(size: 13.5, weight: .medium))
-                                            .foregroundColor(.white)
-                                        Text("Runs `tailscale serve` privately on your tailnet (never the open internet).")
-                                            .font(.system(size: 12))
-                                            .foregroundColor(.white.opacity(0.52))
-                                    }
-                                    Spacer()
-                                    if store.tailscaleBusy {
-                                        ProgressView().controlSize(.small)
-                                    }
-                                    Toggle("", isOn: Binding(
-                                        get: { store.tailscaleServeEnabled },
-                                        set: { store.setTailscaleServe(enabled: $0) }
-                                    ))
-                                    .toggleStyle(.switch)
-                                    .labelsHidden()
-                                    .disabled(store.tailscaleBusy || store.tailscaleBackendState != "Running")
-                                }
-
-                                if store.tailscaleBackendState != "Running" {
-                                    HStack(spacing: 10) {
-                                        Text("Start Tailscale on this Mac to get your private https://…ts.net URL.")
-                                            .font(.system(size: 12))
-                                            .foregroundColor(.white.opacity(0.6))
-                                        ShadcnPillButton(title: "Open Tailscale", icon: "arrow.up.right.square", prominent: true) {
-                                            store.openTailscaleApp()
+                        if store.remoteProvider == "cloudflare" {
+                            HStack(alignment: .top, spacing: 20) {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Free Cloudflare Remote Tunnel (works from anywhere, no phone VPN)")
+                                                .font(.system(size: 13.5, weight: .medium))
+                                                .foregroundColor(.white)
+                                            Text("Runs alongside company Tailscale with zero conflict · protected by pairing + Face ID.")
+                                                .font(.system(size: 12))
+                                                .foregroundColor(.white.opacity(0.52))
                                         }
+                                        Spacer()
+                                        if store.cloudflareBusy {
+                                            ProgressView().controlSize(.small)
+                                        }
+                                        Toggle("", isOn: Binding(
+                                            get: { store.cloudflareRunning },
+                                            set: { store.setCloudflareTunnel(enabled: $0) }
+                                        ))
+                                        .toggleStyle(.switch)
+                                        .labelsHidden()
+                                        .disabled(store.cloudflareBin == nil)
                                     }
-                                } else if let tsUrl = store.tailscaleHttpsUrl {
-                                    HStack(spacing: 10) {
-                                        Text(tsUrl)
-                                            .font(.system(size: 12.5, design: .monospaced))
-                                            .foregroundColor(Theme.accent)
-                                            .textSelection(.enabled)
+
+                                    // Named vs Quick sub-mode picker
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            if !store.cloudflareRunning { store.cloudflareSubMode = "named" }
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: store.cloudflareSubMode == "named" ? "checkmark.circle.fill" : "circle")
+                                                    .font(.system(size: 11))
+                                                Text("Named Tunnel (Permanent URL)")
+                                                    .font(.system(size: 12, weight: .medium))
+                                            }
+                                            .foregroundColor(store.cloudflareSubMode == "named" ? Theme.accent : .white.opacity(0.6))
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 6)
-                                            .background(Theme.inputBg)
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                                        ShadcnPillButton(title: "Copy", icon: "doc.on.doc") {
-                                            store.copy(tsUrl, label: "Tailscale URL")
+                                            .background(store.cloudflareSubMode == "named" ? Theme.accent.opacity(0.12) : Color.white.opacity(0.04))
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                         }
-                                        ShadcnPillButton(title: "Open", icon: "safari") {
-                                            store.openUrl(tsUrl)
+                                        .buttonStyle(.plain)
+                                        .disabled(store.cloudflareRunning)
+                                        .pointingHandCursor()
+
+                                        Button {
+                                            if !store.cloudflareRunning { store.cloudflareSubMode = "quick" }
+                                        } label: {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: store.cloudflareSubMode == "quick" ? "checkmark.circle.fill" : "circle")
+                                                    .font(.system(size: 11))
+                                                Text("Quick Tunnel (Zero Login)")
+                                                    .font(.system(size: 12, weight: .medium))
+                                            }
+                                            .foregroundColor(store.cloudflareSubMode == "quick" ? Theme.accent : .white.opacity(0.6))
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(store.cloudflareSubMode == "quick" ? Theme.accent.opacity(0.12) : Color.white.opacity(0.04))
+                                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                         }
+                                        .buttonStyle(.plain)
+                                        .disabled(store.cloudflareRunning)
+                                        .pointingHandCursor()
+                                    }
+
+                                    if store.cloudflareSubMode == "named" {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            HStack(spacing: 10) {
+                                                ShadcnTextField(
+                                                    placeholder: "Public URL (e.g. https://steward.yourdomain.com)",
+                                                    text: $store.cloudflareHostname
+                                                )
+                                                ShadcnSecureField(
+                                                    placeholder: "Tunnel Token (eyJ… or full cloudflared command)",
+                                                    text: $store.cloudflareToken
+                                                )
+                                            }
+                                            Text("In Cloudflare Zero Trust → Tunnels → Public Hostname, point your domain to http://127.0.0.1:\(store.port)")
+                                                .font(.system(size: 11.5))
+                                                .foregroundColor(.white.opacity(0.45))
+                                        }
+                                    }
+
+                                    if let cfUrl = store.activeCloudflareUrl, store.cloudflareConnected || store.cloudflareSubMode == "named" {
+                                        HStack(spacing: 10) {
+                                            Text(cfUrl)
+                                                .font(.system(size: 12.5, design: .monospaced))
+                                                .foregroundColor(Theme.accent)
+                                                .textSelection(.enabled)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(Theme.inputBg)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            ShadcnPillButton(title: "Copy", icon: "doc.on.doc") {
+                                                store.copy(cfUrl, label: "Cloudflare URL")
+                                            }
+                                            ShadcnPillButton(title: "Open", icon: "safari") {
+                                                store.openUrl(cfUrl)
+                                            }
+                                        }
+                                    }
+
+                                    HStack(spacing: 10) {
+                                        Text("Localhost: \(store.baseUrl)")
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundColor(.white.opacity(0.45))
+                                        Button("Open Local Web UI") { store.openUrl(store.baseUrl) }
+                                            .buttonStyle(.plain)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(Theme.accent)
+                                            .pointingHandCursor()
+                                    }
+
+                                    if let msg = store.cloudflareMessage {
+                                        Text(msg)
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.orange)
                                     }
                                 }
 
-                                HStack(spacing: 10) {
-                                    Text("Localhost: \(store.baseUrl)")
-                                        .font(.system(size: 11.5, design: .monospaced))
-                                        .foregroundColor(.white.opacity(0.45))
-                                    Button("Open Local Web UI") { store.openUrl(store.baseUrl) }
-                                        .buttonStyle(.plain)
-                                        .font(.system(size: 12, weight: .medium))
-                                        .foregroundColor(Theme.accent)
-                                        .pointingHandCursor()
-                                }
-
-                                if let msg = store.tailscaleMessage {
-                                    Text(msg)
-                                        .font(.system(size: 12))
-                                        .foregroundColor(.orange)
+                                if store.cloudflareConnected, let url = store.activeCloudflareUrl, let qr = generateQRCode(from: url) {
+                                    VStack(spacing: 6) {
+                                        Image(nsImage: qr)
+                                            .interpolation(.none)
+                                            .resizable()
+                                            .frame(width: 104, height: 104)
+                                            .padding(7)
+                                            .background(Color.white)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        Text("Scan with Phone")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundColor(.white.opacity(0.6))
+                                    }
                                 }
                             }
+                        } else {
+                            HStack(alignment: .top, spacing: 20) {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("Expose to your private Tailscale devices")
+                                                .font(.system(size: 13.5, weight: .medium))
+                                                .foregroundColor(.white)
+                                            Text("Runs `tailscale serve` privately on your tailnet (never the open internet).")
+                                                .font(.system(size: 12))
+                                                .foregroundColor(.white.opacity(0.52))
+                                        }
+                                        Spacer()
+                                        if store.tailscaleBusy {
+                                            ProgressView().controlSize(.small)
+                                        }
+                                        Toggle("", isOn: Binding(
+                                            get: { store.tailscaleServeEnabled },
+                                            set: { store.setTailscaleServe(enabled: $0) }
+                                        ))
+                                        .toggleStyle(.switch)
+                                        .labelsHidden()
+                                        .disabled(store.tailscaleBusy || store.tailscaleBackendState != "Running")
+                                    }
 
-                            if store.tailscaleServeEnabled, let url = store.tailscaleHttpsUrl, let qr = generateQRCode(from: url) {
-                                VStack(spacing: 6) {
-                                    Image(nsImage: qr)
-                                        .interpolation(.none)
-                                        .resizable()
-                                        .frame(width: 104, height: 104)
-                                        .padding(7)
-                                        .background(Color.white)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                                    Text("Scan with Phone")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(.white.opacity(0.6))
+                                    if store.tailscaleBackendState != "Running" {
+                                        HStack(spacing: 10) {
+                                            Text("Start Tailscale on this Mac to get your private https://…ts.net URL.")
+                                                .font(.system(size: 12))
+                                                .foregroundColor(.white.opacity(0.6))
+                                            ShadcnPillButton(title: "Open Tailscale", icon: "arrow.up.right.square", prominent: true) {
+                                                store.openTailscaleApp()
+                                            }
+                                        }
+                                    } else if let tsUrl = store.tailscaleHttpsUrl {
+                                        HStack(spacing: 10) {
+                                            Text(tsUrl)
+                                                .font(.system(size: 12.5, design: .monospaced))
+                                                .foregroundColor(Theme.accent)
+                                                .textSelection(.enabled)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(Theme.inputBg)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                            ShadcnPillButton(title: "Copy", icon: "doc.on.doc") {
+                                                store.copy(tsUrl, label: "Tailscale URL")
+                                            }
+                                            ShadcnPillButton(title: "Open", icon: "safari") {
+                                                store.openUrl(tsUrl)
+                                            }
+                                        }
+                                    }
+
+                                    HStack(spacing: 10) {
+                                        Text("Localhost: \(store.baseUrl)")
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundColor(.white.opacity(0.45))
+                                        Button("Open Local Web UI") { store.openUrl(store.baseUrl) }
+                                            .buttonStyle(.plain)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundColor(Theme.accent)
+                                            .pointingHandCursor()
+                                    }
+
+                                    if let msg = store.tailscaleMessage {
+                                        Text(msg)
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.orange)
+                                    }
+                                }
+
+                                if store.tailscaleServeEnabled, let url = store.tailscaleHttpsUrl, let qr = generateQRCode(from: url) {
+                                    VStack(spacing: 6) {
+                                        Image(nsImage: qr)
+                                            .interpolation(.none)
+                                            .resizable()
+                                            .frame(width: 104, height: 104)
+                                            .padding(7)
+                                            .background(Color.white)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                        Text("Scan with Phone")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundColor(.white.opacity(0.6))
+                                    }
                                 }
                             }
                         }

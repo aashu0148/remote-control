@@ -257,6 +257,7 @@ export const StewardConfigSchema = z.object({
     protectedProcessPatterns: z.array(z.string()).default([
       'steward',
       'tailscaled',
+      'cloudflared',
       'WindowServer',
       'loginwindow',
       'launchd',
@@ -282,6 +283,12 @@ export const StewardConfigSchema = z.object({
     '~/.agents/skills',
     '~/.codex/skills',
   ]),
+  remoteAccess: z.object({
+    mode: z.enum(['cloudflare_named', 'cloudflare_quick', 'tailscale']).default('cloudflare_quick'),
+    allowCloudflareTunnel: z.boolean().default(false),
+    cloudflareHostname: z.string().default(''),
+    cloudflareTunnelId: z.string().default(''),
+  }).default({}),
   rpId: z.string().default('localhost'),
   rpOrigin: z.string().default('http://localhost:8443'),
 });

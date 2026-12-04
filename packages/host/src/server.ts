@@ -301,12 +301,24 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     broadcast({ type: 'health', payload: latestHealth });
   };
 
-  // Security: Reject non-private/non-Tailscale client IPs (including X-Forwarded-For behind Tailscale Serve)
+  // Security: Reject non-private/non-Tailscale client IPs (unless explicitly enabled via local cloudflared loopback tunnel)
+  const isLoopbackIp = (ip: string | undefined): boolean =>
+    ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+
+  const isClientAllowed = (remoteIp: string | undefined, xff: string | undefined): boolean => {
+    if (!isPrivateOrTailscaleIp(remoteIp)) return false;
+    if (!xff) return true;
+    if (isPrivateOrTailscaleIp(xff)) return true;
+    // Allow public X-Forwarded-For ONLY when Cloudflare Tunnel mode is explicitly enabled AND peer is local loopback cloudflared
+    if (config.remoteAccess?.allowCloudflareTunnel && isLoopbackIp(remoteIp)) return true;
+    return false;
+  };
+
   app.use((req: Request, res: Response, next: NextFunction) => {
     const clientIp = req.socket.remoteAddress || req.ip;
     const xff = req.header('x-forwarded-for')?.split(',')[0]?.trim();
-    if (!isPrivateOrTailscaleIp(clientIp) || (xff && !isPrivateOrTailscaleIp(xff))) {
-      res.status(403).json({ error: 'Access restricted to private/Tailscale network only.' });
+    if (!isClientAllowed(clientIp, xff)) {
+      res.status(403).json({ error: 'Access restricted to private/Tailscale network (or enabled Cloudflare Tunnel).' });
       return;
     }
     next();
@@ -399,6 +411,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         claude: { ...config.claude, ...(req.body?.claude ?? {}) },
         guardian: { ...config.guardian, ...(req.body?.guardian ?? {}) },
         evolution: { ...config.evolution, ...(req.body?.evolution ?? {}) },
+        remoteAccess: { ...config.remoteAccess, ...(req.body?.remoteAccess ?? {}) },
       });
       config = await saveStewardConfig(paths, merged);
       control.setStartupState(config.startupState);
@@ -1060,6 +1073,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         claude: { ...config.claude, ...(req.body?.claude ?? {}) },
         guardian: { ...config.guardian, ...(req.body?.guardian ?? {}) },
         evolution: { ...config.evolution, ...(req.body?.evolution ?? {}) },
+        remoteAccess: { ...config.remoteAccess, ...(req.body?.remoteAccess ?? {}) },
       });
       config = await saveStewardConfig(paths, merged);
       control.setStartupState(config.startupState);
@@ -1106,7 +1120,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     const remoteIp = req.socket.remoteAddress;
     const rawXff = req.headers['x-forwarded-for'];
     const xff = (Array.isArray(rawXff) ? rawXff[0] : rawXff)?.split(',')[0]?.trim();
-    if (!isPrivateOrTailscaleIp(remoteIp) || (xff && !isPrivateOrTailscaleIp(xff))) {
+    if (!isClientAllowed(remoteIp, xff)) {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return;
