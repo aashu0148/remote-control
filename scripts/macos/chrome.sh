@@ -17,7 +17,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-HELPER="$ROOT/native/macos/bin/steward-helper"
+HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 cmd="${1:-}"; shift || true
 
 run_osa() { osascript - "$@" <<'OSA'

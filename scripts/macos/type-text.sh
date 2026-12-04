@@ -4,7 +4,7 @@ set -euo pipefail
 TEXT="${1:?text required}"
 ENTER="${2:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-HELPER="$ROOT/native/macos/bin/steward-helper"
+HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 
 if [[ -x "$HELPER" ]]; then
   if [[ "$ENTER" == "--enter" ]]; then

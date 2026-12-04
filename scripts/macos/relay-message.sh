@@ -5,7 +5,7 @@ PID="${1:?pid required}"
 APP="${2:?app required}"
 MESSAGE="${3:?message required}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-HELPER="$ROOT/native/macos/bin/steward-helper"
+HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 
 "$ROOT/scripts/macos/focus-window.sh" "$PID" "$APP"
 sleep 0.2

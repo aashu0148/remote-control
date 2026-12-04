@@ -5,7 +5,7 @@ X="${1:?x required}"
 Y="${2:?y required}"
 MODE="${3:-single}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-HELPER="$ROOT/native/macos/bin/steward-helper"
+HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 
 if [[ -x "$HELPER" ]]; then
   if [[ "$MODE" == "double" ]]; then

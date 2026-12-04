@@ -4,7 +4,7 @@ set -euo pipefail
 PID="${1:-}"
 APP="${2:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-HELPER="$ROOT/native/macos/bin/steward-helper"
+HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 
 if [[ -x "$HELPER" && -n "$PID" ]]; then
   "$HELPER" focus "$PID"

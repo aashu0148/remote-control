@@ -3,7 +3,7 @@
 set -euo pipefail
 COMBO="${1:?hotkey combo required}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-HELPER="$ROOT/native/macos/bin/steward-helper"
+HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 if [[ -x "$HELPER" ]]; then
   exec "$HELPER" hotkey "$COMBO"
 else

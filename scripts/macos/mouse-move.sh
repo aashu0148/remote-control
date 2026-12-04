@@ -2,4 +2,5 @@
 # Usage: mouse-move.sh <x> <y>
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-exec "$ROOT/native/macos/bin/steward-helper" move "$1" "$2"
+HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
+exec "$HELPER" move "$1" "$2"

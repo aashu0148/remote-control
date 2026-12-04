@@ -6,7 +6,7 @@ APP="${2:-}"
 WIN_ID="${3:-}"
 NO_OCR="${4:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-HELPER="$ROOT/native/macos/bin/steward-helper"
+HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 
 # 1. Terminal buffer direct read for Terminal.app / iTerm2 / tmux
 case "$(echo "$APP" | tr '[:upper:]' '[:lower:]')" in

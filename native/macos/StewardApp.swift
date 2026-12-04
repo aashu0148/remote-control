@@ -240,7 +240,10 @@ final class StewardStore: ObservableObject {
     var baseUrl: String = "http://127.0.0.1:8443"
     var port: Int = 8443
     var internalToken: String = ""
-    var repoRoot: String = ""
+    var runtimeRoot: String = ""
+    var hostEntryRelPath: String = "host.mjs"
+    var watchdogEntryRelPath: String = "watchdog.mjs"
+    var helperBinPath: String = ""
     var stewardHome: String = ""
     var nodeBin: String = "/opt/homebrew/bin/node"
 
@@ -248,7 +251,9 @@ final class StewardStore: ObservableObject {
     private var watchdogProcess: Process?
     private var isQuitting = false
     private var pollTimer: Timer?
+    private var permTimer: Timer?
     private var tsTimer: Timer?
+    private var activeObserver: NSObjectProtocol?
     var onBannerSync: (() -> Void)?
 
     var allPermissionsGranted: Bool { axGranted && screenGranted }
@@ -275,6 +280,11 @@ final class StewardStore: ObservableObject {
             Task { @MainActor in
                 self?.pollDashboard()
                 self?.refreshLogsIfNeeded()
+            }
+        }
+        // Fast 1s automatic permission watcher so granting Accessibility/Screen Recording updates immediately without clicking Re-check
+        permTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
                 self?.checkPermissionsLive()
             }
         }
@@ -284,17 +294,44 @@ final class StewardStore: ObservableObject {
                 self?.refreshPermissionsAndTools()
             }
         }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshPermissionsAndTools()
+                self?.refreshTailscaleStatus()
+            }
+        }
     }
 
     func shutdownAll() {
         isQuitting = true
         pollTimer?.invalidate()
+        permTimer?.invalidate()
         tsTimer?.invalidate()
+        if let obs = activeObserver { NotificationCenter.default.removeObserver(obs) }
         postInternal("/internal/control/quit")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             self?.stopChildProcesses()
             NSApp.terminate(nil)
         }
+    }
+
+    /// Cleanly relaunches Steward.app so macOS TCC picks up newly granted Screen Recording / Accessibility permissions.
+    func relaunchApp() {
+        isQuitting = true
+        pollTimer?.invalidate()
+        permTimer?.invalidate()
+        tsTimer?.invalidate()
+        stopChildProcesses()
+        let appPath = Bundle.main.bundlePath
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", "sleep 0.35 && open -n \"\(appPath)\""]
+        try? task.run()
+        NSApp.terminate(nil)
     }
 
     func stopChildProcesses() {
@@ -320,21 +357,51 @@ final class StewardStore: ObservableObject {
 
     private func resolvePaths() {
         let env = ProcessInfo.processInfo.environment
+        let fm = FileManager.default
         self.stewardHome = env["STEWARD_HOME"] ?? (NSHomeDirectory() + "/.steward")
-        let plistRepo = Bundle.main.object(forInfoDictionaryKey: "StewardRepoRoot") as? String
-        let plistNode = Bundle.main.object(forInfoDictionaryKey: "StewardNodeBin") as? String
-        self.repoRoot = env["STEWARD_REPO_ROOT"] ?? plistRepo ?? FileManager.default.currentDirectoryPath
-        self.nodeBin = env["STEWARD_NODE_BIN"] ?? plistNode ?? "/opt/homebrew/bin/node"
-        if !FileManager.default.isExecutableFile(atPath: self.nodeBin) {
-            for c in ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/usr/bin/node"] {
-                if FileManager.default.isExecutableFile(atPath: c) {
-                    self.nodeBin = c
-                    break
-                }
+
+        // 1. Prefer 100% self-contained runtime bundled inside Steward.app/Contents/Resources/runtime
+        if let bundledRuntime = Bundle.main.resourceURL?.appendingPathComponent("runtime").path,
+           fm.fileExists(atPath: bundledRuntime + "/host.mjs") {
+            self.runtimeRoot = bundledRuntime
+            self.hostEntryRelPath = "host.mjs"
+            self.watchdogEntryRelPath = "watchdog.mjs"
+        } else {
+            // Fallback for running unpackaged in local repo development
+            self.runtimeRoot = env["STEWARD_REPO_ROOT"] ?? fm.currentDirectoryPath
+            self.hostEntryRelPath = "packages/host/dist/index.js"
+            self.watchdogEntryRelPath = "packages/watchdog/dist/index.js"
+        }
+
+        // Prefer bundled steward-helper binary inside Steward.app/Contents/MacOS/steward-helper
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path,
+           fm.isExecutableFile(atPath: execDir + "/steward-helper") {
+            self.helperBinPath = execDir + "/steward-helper"
+        } else {
+            self.helperBinPath = runtimeRoot + "/native/macos/bin/steward-helper"
+        }
+
+        // Auto-locate node dynamically on any Mac (Homebrew ARM/Intel, Volta, fnm, nvm, PATH)
+        var candidates: [String] = []
+        if let envNode = env["STEWARD_NODE_BIN"] { candidates.append(envNode) }
+        candidates.append(contentsOf: [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+            NSHomeDirectory() + "/.volta/bin/node",
+            "/usr/bin/node",
+        ])
+        if let found = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            self.nodeBin = found
+        } else {
+            let (_, whichOut, _) = Self.runCli("/bin/zsh", ["-lc", "which node"])
+            let trimmed = whichOut.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && fm.isExecutableFile(atPath: trimmed) {
+                self.nodeBin = trimmed
             }
         }
+
         let cfgPath = stewardHome + "/config.json"
-        if let data = FileManager.default.contents(atPath: cfgPath),
+        if let data = fm.contents(atPath: cfgPath),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let p = json["port"] as? Int {
             self.port = p
@@ -380,13 +447,14 @@ final class StewardStore: ObservableObject {
     private func launchNode(scriptRelPath: String, logFileName: String, onExit: @escaping @MainActor (Int32) -> Void) -> Process {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: nodeBin)
-        proc.arguments = [repoRoot + "/" + scriptRelPath]
-        proc.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
+        proc.arguments = [runtimeRoot + "/" + scriptRelPath]
+        proc.currentDirectoryURL = URL(fileURLWithPath: runtimeRoot)
 
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["STEWARD_HOME"] = stewardHome
-        env["STEWARD_REPO_ROOT"] = repoRoot
+        env["STEWARD_REPO_ROOT"] = runtimeRoot
+        env["STEWARD_HELPER_BIN"] = helperBinPath
         env["STEWARD_INTERNAL_TOKEN"] = internalToken
         env["STEWARD_LOCAL_URL"] = baseUrl
         proc.environment = env
@@ -416,7 +484,7 @@ final class StewardStore: ObservableObject {
 
     private func startWatchdog() {
         guard !isQuitting else { return }
-        let p = launchNode(scriptRelPath: "packages/watchdog/dist/index.js", logFileName: "watchdog.log") { [weak self] _ in
+        let p = launchNode(scriptRelPath: watchdogEntryRelPath, logFileName: "watchdog.log") { [weak self] _ in
             guard let self = self, !self.isQuitting else { return }
             self.watchdogRunning = false
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
@@ -429,7 +497,7 @@ final class StewardStore: ObservableObject {
 
     private func startHost() {
         guard !isQuitting else { return }
-        let p = launchNode(scriptRelPath: "packages/host/dist/index.js", logFileName: "host.log") { [weak self] code in
+        let p = launchNode(scriptRelPath: hostEntryRelPath, logFileName: "host.log") { [weak self] code in
             guard let self = self, !self.isQuitting else { return }
             self.hostRunning = false
             if code == 0 {
@@ -766,7 +834,35 @@ final class StewardStore: ObservableObject {
     }
 }
 
-// MARK: - Design System (Spacious Modern Dark + shadcn-style Controls)
+// MARK: - Design System (Spacious Modern Dark + shadcn-style Controls + Pointer Cursor)
+
+struct PointingHandModifier: ViewModifier {
+    @State private var isHovering = false
+    func body(content: Content) -> some View {
+        content
+            .onHover { inside in
+                if inside && !isHovering {
+                    isHovering = true
+                    NSCursor.pointingHand.push()
+                } else if !inside && isHovering {
+                    isHovering = false
+                    NSCursor.pop()
+                }
+            }
+            .onDisappear {
+                if isHovering {
+                    isHovering = false
+                    NSCursor.pop()
+                }
+            }
+    }
+}
+
+extension View {
+    func pointingHandCursor() -> some View {
+        modifier(PointingHandModifier())
+    }
+}
 
 enum Theme {
     static let canvas = Color(red: 0.035, green: 0.047, blue: 0.075)
@@ -841,6 +937,7 @@ struct ShadcnPillButton: View {
     var prominent: Bool = false
     var destructive: Bool = false
     var action: () -> Void
+    @State private var hovered = false
 
     var body: some View {
         Button(action: action) {
@@ -853,22 +950,63 @@ struct ShadcnPillButton: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .background(
-                prominent ? Theme.accent :
-                destructive ? Color.red.opacity(0.16) :
-                Color.white.opacity(0.07)
+                prominent ? Theme.accent.opacity(hovered ? 0.9 : 1.0) :
+                destructive ? Color.red.opacity(hovered ? 0.24 : 0.16) :
+                Color.white.opacity(hovered ? 0.12 : 0.07)
             )
             .foregroundColor(
                 prominent ? Color.black :
                 destructive ? Color.red.opacity(0.95) :
-                Color.white.opacity(0.92)
+                Color.white.opacity(0.94)
             )
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(destructive ? Color.red.opacity(0.35) : Color.white.opacity(prominent ? 0 : 0.08), lineWidth: 1)
+                    .stroke(destructive ? Color.red.opacity(0.35) : Color.white.opacity(prominent ? 0 : 0.09), lineWidth: 1)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .pointingHandCursor()
+    }
+}
+
+struct SidebarNavButton: View {
+    let tab: SidebarTab
+    let selected: Bool
+    let showDot: Bool
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: tab.icon)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .frame(width: 18)
+                Text(tab.rawValue)
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                Spacer(minLength: 0)
+                if showDot {
+                    Circle().fill(Color.orange).frame(width: 7, height: 7)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                selected ? Color.white.opacity(0.11) :
+                hovered ? Color.white.opacity(0.05) :
+                Color.clear
+            )
+            .foregroundColor(selected ? .white : .white.opacity(hovered ? 0.88 : 0.64))
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .pointingHandCursor()
     }
 }
 
@@ -941,6 +1079,9 @@ struct TopNudgesView: View {
                         ShadcnPillButton(title: "Screen Recording", icon: "record.circle", prominent: true) {
                             store.requestScreenRecordingPermission()
                         }
+                    }
+                    ShadcnPillButton(title: "Relaunch", icon: "arrow.clockwise") {
+                        store.relaunchApp()
                     }
                 }
                 .padding(.horizontal, 16)
@@ -1118,6 +1259,7 @@ struct DashboardView: View {
                                         .buttonStyle(.plain)
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundColor(Theme.accent)
+                                        .pointingHandCursor()
                                 }
 
                                 if let msg = store.tailscaleMessage {
@@ -1301,14 +1443,28 @@ struct PermissionsTabView: View {
                         Text("Permissions & Host Setup")
                             .font(.system(size: 24, weight: .bold))
                             .foregroundColor(.white)
-                        Text("Steward requires Accessibility and Screen Recording before it can start.")
+                        Text("Checked automatically every second and whenever you return from System Settings.")
                             .font(.system(size: 13))
                             .foregroundColor(.white.opacity(0.55))
                     }
                     Spacer()
-                    ShadcnPillButton(title: "Re-check", icon: "arrow.clockwise") {
-                        store.refreshPermissionsAndTools()
-                        store.refreshTailscaleStatus()
+                    if !store.allPermissionsGranted {
+                        ShadcnPillButton(title: "Relaunch Steward", icon: "arrow.clockwise", prominent: true) {
+                            store.relaunchApp()
+                        }
+                    }
+                }
+
+                if !store.allPermissionsGranted {
+                    StewardCard {
+                        HStack(spacing: 12) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundColor(Theme.accent)
+                                .font(.system(size: 16))
+                            Text("macOS note: Screen Recording (and Accessibility after a fresh app rebuild) only activates after clicking Relaunch Steward — or toggling Steward off & back on inside System Settings.")
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.75))
+                        }
                     }
                 }
 
@@ -1444,8 +1600,10 @@ struct AuditLogsTabView: View {
                     RoundedRectangle(cornerRadius: 9, style: .continuous)
                         .stroke(active ? Theme.accent.opacity(0.45) : Theme.border, lineWidth: 1)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)
+        .pointingHandCursor()
     }
 }
 
@@ -1519,8 +1677,10 @@ struct SettingsTabView: View {
                                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                                         .stroke(Color.white.opacity(0.11), lineWidth: 1)
                                 )
+                                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                             .menuStyle(.borderlessButton)
+                            .pointingHandCursor()
                         }
                     }
                 }
@@ -1593,8 +1753,10 @@ struct SettingsTabView: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(selected ? Theme.accent.opacity(0.5) : Color.white.opacity(0.11), lineWidth: 1)
                 )
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .pointingHandCursor()
     }
 }
 
@@ -1644,28 +1806,13 @@ struct MainContentView: View {
 
                 VStack(spacing: 4) {
                     ForEach(SidebarTab.allCases) { tab in
-                        let selected = store.selectedTab == tab
-                        Button {
+                        SidebarNavButton(
+                            tab: tab,
+                            selected: store.selectedTab == tab,
+                            showDot: tab == .permissions && !store.allPermissionsGranted
+                        ) {
                             store.selectedTab = tab
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: tab.icon)
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .frame(width: 18)
-                                Text(tab.rawValue)
-                                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                                Spacer()
-                                if tab == .permissions && !store.allPermissionsGranted {
-                                    Circle().fill(Color.orange).frame(width: 7, height: 7)
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 9)
-                            .background(selected ? Color.white.opacity(0.09) : Color.clear)
-                            .foregroundColor(selected ? .white : .white.opacity(0.62))
-                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
-                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 12)

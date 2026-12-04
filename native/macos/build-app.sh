@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the native macOS SwiftUI + AppKit Steward.app bundle at dist/Steward.app
+# Builds a 100% self-contained, shippable native macOS Steward.app bundle at dist/Steward.app
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -8,6 +8,7 @@ APP_DIR="$REPO_ROOT/dist/Steward.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
+RUNTIME_DIR="$RES_DIR/runtime"
 NODE_BIN="$(which node)"
 CACHE_DIR="${TMPDIR:-/tmp}/steward-swift-cache"
 
@@ -16,7 +17,8 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 0
 fi
 
-mkdir -p "$CACHE_DIR" "$MACOS_DIR" "$RES_DIR" "$SCRIPT_DIR/bin"
+rm -rf "$APP_DIR"
+mkdir -p "$CACHE_DIR" "$MACOS_DIR" "$RES_DIR" "$RUNTIME_DIR" "$SCRIPT_DIR/bin"
 
 echo "==> Generating high-resolution macOS squircle AppIcon..."
 swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/GenerateIcon.swift" \
@@ -55,6 +57,32 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/GenerateIcon.swift" \
 echo "==> Building Steward TypeScript packages & React PWA..."
 cd "$REPO_ROOT"
 npm run build
+
+echo "==> Bundling self-contained runtime (host.mjs, watchdog.mjs, PWA, scripts, skills) into Steward.app..."
+ESBUILD_BIN="$REPO_ROOT/node_modules/.bin/esbuild"
+CJS_BANNER='import { createRequire as __stewardCreateRequire } from "node:module"; const require = __stewardCreateRequire(import.meta.url);'
+
+"$ESBUILD_BIN" "$REPO_ROOT/packages/host/src/index.ts" \
+  --bundle \
+  --platform=node \
+  --format=esm \
+  --target=node20 \
+  --banner:js="$CJS_BANNER" \
+  --outfile="$RUNTIME_DIR/host.mjs"
+
+"$ESBUILD_BIN" "$REPO_ROOT/packages/watchdog/src/index.ts" \
+  --bundle \
+  --platform=node \
+  --format=esm \
+  --target=node20 \
+  --banner:js="$CJS_BANNER" \
+  --outfile="$RUNTIME_DIR/watchdog.mjs"
+
+mkdir -p "$RUNTIME_DIR/packages/pwa"
+cp -R "$REPO_ROOT/packages/pwa/dist" "$RUNTIME_DIR/packages/pwa/dist"
+cp -R "$REPO_ROOT/scripts" "$RUNTIME_DIR/scripts"
+cp -R "$REPO_ROOT/skills" "$RUNTIME_DIR/skills"
+chmod +x "$RUNTIME_DIR/scripts/steward-os.sh" "$RUNTIME_DIR/scripts/steward-tool-guard.mjs" "$RUNTIME_DIR/scripts/macos/"*.sh "$RUNTIME_DIR/scripts/linux/"*.sh
 
 echo "==> Building StewardHelper binary..."
 swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardHelper.swift" \
@@ -113,18 +141,18 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <string>Steward uses Accessibility to read coding agent chat outputs and relay your instructions.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Steward captures window and screen snapshots for live view and action verification.</string>
-  <key>StewardRepoRoot</key>
-  <string>${REPO_ROOT}</string>
-  <key>StewardNodeBin</key>
-  <string>${NODE_BIN}</string>
 </dict>
 </plist>
 EOF
 
-echo "==> Ad-hoc signing Steward.app..."
-codesign --force --deep --sign - "$APP_DIR"
+echo "==> Code-signing Steward.app..."
+# Prefer a stable local signing certificate if present (preserves macOS TCC permissions across rebuilds),
+# otherwise fall back to ad-hoc signing with a fixed bundle identifier.
+SIGN_ID="${STEWARD_CODESIGN_IDENTITY:--}"
+codesign --force --deep --identifier com.steward.app --sign "$SIGN_ID" "$APP_DIR"
 
 echo ""
-echo "Built native macOS app: $APP_DIR"
+echo "Built 100% self-contained macOS app: $APP_DIR"
+echo "Bundle size: $(du -sh "$APP_DIR" | awk '{print $1}')"
 echo "Launch with:  open \"$APP_DIR\""
-echo "Install to Applications:  cp -R \"$APP_DIR\" /Applications/Steward.app"
+echo "Ship/Install: cp -R \"$APP_DIR\" /Applications/Steward.app"
