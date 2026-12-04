@@ -1,0 +1,28 @@
+{
+  "name": "@steward/host",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "^13.1.1",
+    "@steward/shared": "*",
+    "cookie-parser": "^1.4.7",
+    "express": "^4.21.2",
+    "web-push": "^3.6.7",
+    "ws": "^8.18.0",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.8",
+    "@types/express": "^5.0.0",
+    "@types/supertest": "^6.0.2",
+    "@types/web-push": "^3.6.4",
+    "@types/ws": "^8.5.14",
+    "supertest": "^7.0.0"
+  }
+}

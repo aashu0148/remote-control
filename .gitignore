@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.DS_Store
+native/macos/bin/
+*.pem
+*.key
+*.crt
+.steward-dev/
+coverage/
+__pycache__/
+*.pyc

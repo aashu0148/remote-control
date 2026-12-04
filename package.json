@@ -1,0 +1,31 @@
+{
+  "name": "steward",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Steward: Personal Home Operator Agent",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build:native": "bash native/macos/build.sh",
+    "build:app": "bash native/macos/build-app.sh",
+    "build:shared": "npm -w @steward/shared run build",
+    "build:watchdog": "npm -w @steward/watchdog run build",
+    "build:host": "npm -w @steward/host run build",
+    "build:pwa": "npm -w @steward/pwa run build",
+    "build": "npm run build:shared && npm run build:watchdog && npm run build:host && npm run build:pwa",
+    "start:host": "node packages/host/dist/index.js",
+    "start:watchdog": "node packages/watchdog/dist/index.js",
+    "dev:host": "tsx watch packages/host/src/index.ts",
+    "dev:pwa": "npm -w @steward/pwa run dev",
+    "test": "vitest run",
+    "typecheck": "npm -w @steward/shared run typecheck && npm -w @steward/watchdog run typecheck && npm -w @steward/host run typecheck && npm -w @steward/pwa run typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.4"
+  }
+}
