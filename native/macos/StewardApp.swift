@@ -699,7 +699,7 @@ final class StewardStore: ObservableObject {
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             if enabled {
-                let (code, out, err) = Self.runCli(bin, ["serve", "--bg", "https", "/", target])
+                let (code, out, err) = Self.runCli(bin, ["serve", "--bg", target])
                 Task { @MainActor in
                     self?.tailscaleBusy = false
                     if code == 0 {

@@ -49,7 +49,7 @@ echo "       sudo pmset -a sleep 0 displaysleep 0 disksleep 0 autorestart 1 womp
 echo "  2. Enable macOS Screen Sharing (VNC on localhost:5900) for noVNC live view:"
 echo "       System Settings -> General -> Sharing -> Screen Sharing (ON)"
 echo "  3. Expose Steward over Tailscale HTTPS (required for PWA Install, Passkeys/Face ID & Web Push):"
-echo "       tailscale serve --bg https / http://127.0.0.1:8443"
+echo "       tailscale serve --bg http://127.0.0.1:8443"
 echo "  4. Grant Accessibility & Screen Recording permissions to:"
 echo "       $NODE_BIN and $REPO_ROOT/native/macos/bin/steward-helper"
 echo "  5. For a headless Mac, attach an HDMI/USB-C dummy display plug and enable Auto-Login for your dedicated non-admin steward user."

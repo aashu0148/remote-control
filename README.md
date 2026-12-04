@@ -50,7 +50,7 @@ npm run start:host     # host daemon
 
 ### Exposing Safely to Your Phone Over Tailscale HTTPS
 ```bash
-tailscale serve --bg https / http://127.0.0.1:8443
+tailscale serve --bg http://127.0.0.1:8443
 ```
 Open your Tailscale HTTPS URL on your phone, tap **Add to Home Screen** to install the PWA, pair with the 6-digit code, enroll Face ID / Passkey, and enable Push Notifications.
 
