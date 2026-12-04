@@ -786,17 +786,17 @@ final class StewardStore: ObservableObject {
                 guard let self = self else { return }
                 if let range = chunk.range(of: #"https://[a-z0-9-]+\.trycloudflare\.com"#, options: .regularExpression) {
                     let url = String(chunk[range])
-                    self.cloudflareQuickUrl = url
-                    self.cloudflareConnected = true
-                    self.cloudflareBusy = false
-                    self.cloudflareMessage = nil
-                    self.showToast("Cloudflare Quick Tunnel is live!")
+                    if self.cloudflareQuickUrl != url {
+                        self.cloudflareQuickUrl = url
+                        self.cloudflareMessage = nil
+                        self.waitForQuickTunnelReachable(url)
+                    }
                 }
                 if chunk.contains("Registered tunnel connection") {
-                    self.cloudflareConnected = true
-                    self.cloudflareBusy = false
-                    self.cloudflareMessage = nil
                     if self.cloudflareSubMode == "named" {
+                        self.cloudflareConnected = true
+                        self.cloudflareBusy = false
+                        self.cloudflareMessage = nil
                         self.showToast("Cloudflare Named Tunnel connected!")
                     }
                 }
@@ -841,6 +841,47 @@ final class StewardStore: ObservableObject {
         } catch {
             cloudflareBusy = false
             cloudflareMessage = "Failed to start cloudflared: \(error.localizedDescription)"
+        }
+    }
+
+    /// Polls the brand-new trycloudflare.com URL until Cloudflare DNS propagates and returns HTTP 200.
+    private func waitForQuickTunnelReachable(_ urlStr: String) {
+        guard let url = URL(string: urlStr) else { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 3.0
+            let session = URLSession(configuration: cfg)
+            for attempt in 0..<15 {
+                let sem = DispatchSemaphore(value: 0)
+                var ok = false
+                var req = URLRequest(url: url)
+                req.httpMethod = "HEAD"
+                session.dataTask(with: req) { _, resp, _ in
+                    if let http = resp as? HTTPURLResponse, (200...399).contains(http.statusCode) {
+                        ok = true
+                    }
+                    sem.signal()
+                }.resume()
+                _ = sem.wait(timeout: .now() + 3.5)
+                if ok {
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.cloudflareRunning, self.cloudflareQuickUrl == urlStr else { return }
+                        self.cloudflareConnected = true
+                        self.cloudflareBusy = false
+                        self.cloudflareMessage = nil
+                        self.showToast("Cloudflare link is ready!")
+                    }
+                    return
+                }
+                if attempt < 14 {
+                    Thread.sleep(forTimeInterval: 1.2)
+                }
+            }
+            Task { @MainActor [weak self] in
+                guard let self = self, self.cloudflareRunning, self.cloudflareQuickUrl == urlStr else { return }
+                self.cloudflareConnected = true
+                self.cloudflareBusy = false
+            }
         }
     }
 

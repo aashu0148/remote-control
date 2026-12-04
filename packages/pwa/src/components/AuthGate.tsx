@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Fingerprint, KeyRound, ShieldCheck, Smartphone } from 'lucide-react';
+import { Fingerprint, KeyRound, Smartphone } from 'lucide-react';
 import { api } from '../api';
 import type { AuthStatus } from '../types';
 
@@ -78,7 +78,10 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
       <div className="w-full max-w-sm rounded-2xl bg-[#111827] border border-slate-800 p-6 shadow-2xl">
         <div className="flex items-center gap-3 mb-5">
           <div className="h-11 w-11 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-            <ShieldCheck className="w-6 h-6" />
+            <svg viewBox="0 0 18 18" className="w-6 h-6" fill="none" aria-hidden="true">
+              <path d="M4.5 11.8 C7.5 13.8, 10.5 4.2, 13.5 6.2" stroke="currentColor" strokeOpacity="0.55" strokeWidth="1.25" strokeLinecap="round" />
+              <path d="M3 5.8 C7.5 2.2, 10.5 15.8, 15 12.2" stroke="currentColor" strokeWidth="2.0" strokeLinecap="round" />
+            </svg>
           </div>
           <div>
             <h1 className="text-lg font-semibold text-white">Steward</h1>

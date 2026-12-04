@@ -1,5 +1,5 @@
 import React from 'react';
-import { Battery, Cpu, MemoryStick, Pause, Play, Plug, Wifi, WifiOff } from 'lucide-react';
+import { Battery, Cpu, MemoryStick, Pause, Play, Plug } from 'lucide-react';
 import type { ControlStatus, HostHealth } from '../types';
 
 interface Props {
@@ -36,11 +36,13 @@ export const HostHeader: React.FC<Props> = ({
     <header className="safe-top sticky top-0 z-30 bg-[#0b0f17]/95 backdrop-blur border-b border-slate-800/90 px-3 pb-2">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
-          {connected ? (
-            <Wifi className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-          ) : (
-            <WifiOff className="w-3.5 h-3.5 text-rose-400 shrink-0 animate-pulse" />
-          )}
+          <div className="relative flex items-center justify-center w-6 h-6 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 shrink-0" title={connected ? 'Connected' : 'Disconnected'}>
+            <svg viewBox="0 0 18 18" className="w-4 h-4" fill="none" aria-hidden="true">
+              <path d="M4.5 11.8 C7.5 13.8, 10.5 4.2, 13.5 6.2" stroke="currentColor" strokeOpacity="0.55" strokeWidth="1.3" strokeLinecap="round" />
+              <path d="M3 5.8 C7.5 2.2, 10.5 15.8, 15 12.2" stroke="currentColor" strokeWidth="2.0" strokeLinecap="round" />
+            </svg>
+            <span className={`absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full border border-[#0b0f17] ${connected ? 'bg-emerald-400' : 'bg-rose-400 animate-pulse'}`} />
+          </div>
           <div className="flex items-center gap-2.5 text-[11px] font-medium text-slate-300 truncate">
             <span className={`flex items-center gap-1 ${levelColor}`}>
               <MemoryStick className="w-3.5 h-3.5" />

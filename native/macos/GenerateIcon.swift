@@ -50,63 +50,57 @@ func renderIcon(size: Int, outPath: String) {
     // Soft emerald radial glow at center
     let center = CGPoint(x: s * 0.5, y: s * 0.5)
     let glowColors = [
-        CGColor(red: 0.06, green: 0.78, blue: 0.55, alpha: 0.36),
+        CGColor(red: 0.06, green: 0.78, blue: 0.55, alpha: 0.34),
         CGColor(red: 0.06, green: 0.72, blue: 0.50, alpha: 0.10),
         CGColor(red: 0.06, green: 0.72, blue: 0.50, alpha: 0.0),
     ] as CFArray
-    if let glow = CGGradient(colorsSpace: colorSpace, colors: glowColors, locations: [0.0, 0.5, 1.0]) {
-        ctx.drawRadialGradient(glow, startCenter: center, startRadius: 0, endCenter: center, endRadius: rect.width * 0.48, options: [])
+    if let glow = CGGradient(colorsSpace: colorSpace, colors: glowColors, locations: [0.0, 0.55, 1.0]) {
+        ctx.drawRadialGradient(glow, startCenter: center, startRadius: 0, endCenter: center, endRadius: rect.width * 0.50, options: [])
     }
 
-    // Subtle concentric technical orbit ring
-    ctx.setStrokeColor(CGColor(red: 0.20, green: 0.85, blue: 0.62, alpha: 0.22))
-    ctx.setLineWidth(s * 0.008)
-    let outerR = rect.width * 0.345
-    ctx.strokeEllipse(in: CGRect(x: center.x - outerR, y: center.y - outerR, width: outerR * 2, height: outerR * 2))
-
-    // Four precision cardinal ticks
-    ctx.setStrokeColor(CGColor(red: 0.35, green: 0.92, blue: 0.72, alpha: 0.55))
-    ctx.setLineWidth(s * 0.014)
-    ctx.setLineCap(.round)
-    let tickIn = rect.width * 0.31
-    let tickOut = rect.width * 0.375
-    for angle in [0.0, Double.pi / 2, Double.pi, 3 * Double.pi / 2] {
-        let ca = CGFloat(cos(angle))
-        let sa = CGFloat(sin(angle))
-        ctx.move(to: CGPoint(x: center.x + ca * tickIn, y: center.y + sa * tickIn))
-        ctx.addLine(to: CGPoint(x: center.x + ca * tickOut, y: center.y + sa * tickOut))
-        ctx.strokePath()
+    // Helper to map the 18x18 menu bar curvy ribbon coordinate space into the squircle
+    let pad = rect.width * 0.17
+    let innerOriginX = rect.minX + pad
+    let innerOriginY = rect.minY + pad
+    let innerSize = rect.width - pad * 2
+    func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: innerOriginX + (x / 18.0) * innerSize, y: innerOriginY + (y / 18.0) * innerSize)
     }
 
-    // Primary emerald operator ring
-    let ringR = rect.width * 0.225
+    // Secondary harmonizing curve (soft mint)
     ctx.saveGState()
-    ctx.setShadow(offset: .zero, blur: s * 0.035, color: CGColor(red: 0.06, green: 0.85, blue: 0.56, alpha: 0.75))
-    ctx.setStrokeColor(CGColor(red: 0.12, green: 0.84, blue: 0.58, alpha: 1.0))
-    ctx.setLineWidth(s * 0.048)
-    ctx.strokeEllipse(in: CGRect(x: center.x - ringR, y: center.y - ringR, width: ringR * 2, height: ringR * 2))
+    ctx.setShadow(offset: .zero, blur: s * 0.03, color: CGColor(red: 0.10, green: 0.86, blue: 0.58, alpha: 0.45))
+    ctx.setStrokeColor(CGColor(red: 0.25, green: 0.88, blue: 0.66, alpha: 0.52))
+    ctx.setLineWidth(innerSize * 0.078)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    ctx.move(to: pt(4.2, 6.0))
+    ctx.addCurve(to: pt(13.8, 12.0), control1: pt(7.4, 3.8), control2: pt(10.6, 14.2))
+    ctx.strokePath()
     ctx.restoreGState()
 
-    // Glowing inner core beacon (bright mint-emerald to pure white center)
-    let coreR = rect.width * 0.092
-    let coreColors = [
-        CGColor(red: 0.85, green: 1.0, blue: 0.94, alpha: 1.0),
-        CGColor(red: 0.20, green: 0.90, blue: 0.64, alpha: 1.0),
-    ] as CFArray
-    if let coreGrad = CGGradient(colorsSpace: colorSpace, colors: coreColors, locations: [0.0, 1.0]) {
-        ctx.saveGState()
-        ctx.addEllipse(in: CGRect(x: center.x - coreR, y: center.y - coreR, width: coreR * 2, height: coreR * 2))
-        ctx.clip()
-        ctx.drawRadialGradient(
-            coreGrad,
-            startCenter: CGPoint(x: center.x - coreR * 0.22, y: center.y + coreR * 0.22),
-            startRadius: 0,
-            endCenter: center,
-            endRadius: coreR,
-            options: []
-        )
-        ctx.restoreGState()
-    }
+    // Primary smooth S-ribbon curve (vibrant emerald-mint with luminous glow)
+    ctx.saveGState()
+    ctx.setShadow(offset: .zero, blur: s * 0.045, color: CGColor(red: 0.12, green: 0.90, blue: 0.62, alpha: 0.80))
+    ctx.setStrokeColor(CGColor(red: 0.20, green: 0.88, blue: 0.63, alpha: 1.0))
+    ctx.setLineWidth(innerSize * 0.128)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    ctx.move(to: pt(2.6, 12.4))
+    ctx.addCurve(to: pt(15.4, 5.6), control1: pt(7.4, 16.4), control2: pt(10.6, 1.6))
+    ctx.strokePath()
+    ctx.restoreGState()
+
+    // Crisp bright highlight core along the primary curve
+    ctx.saveGState()
+    ctx.setStrokeColor(CGColor(red: 0.78, green: 1.0, blue: 0.92, alpha: 0.88))
+    ctx.setLineWidth(innerSize * 0.038)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    ctx.move(to: pt(2.6, 12.4))
+    ctx.addCurve(to: pt(15.4, 5.6), control1: pt(7.4, 16.4), control2: pt(10.6, 1.6))
+    ctx.strokePath()
+    ctx.restoreGState()
 
     // Crisp top specular rim inside squircle
     ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 0.16))
