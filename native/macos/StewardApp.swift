@@ -496,10 +496,12 @@ final class StewardStore: ObservableObject {
 
     private func startHost() {
         guard !isQuitting else { return }
+        let startedAt = Date()
         let p = launchNode(scriptRelPath: hostEntryRelPath, logFileName: "host.log") { [weak self] code in
             guard let self = self, !self.isQuitting else { return }
             self.hostRunning = false
-            if code == 0 {
+            // Only treat exit 0 as an intentional remote Quit if the host actually ran (> 2s).
+            if code == 0 && Date().timeIntervalSince(startedAt) > 2.0 {
                 self.isQuitting = true
                 self.stopChildProcesses()
                 NSApp.terminate(nil)

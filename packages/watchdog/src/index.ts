@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { StewardConfigSchema, type StewardConfig } from '@steward/shared';
 import { MemoryGuardianEngine, type GuardianActionEvent } from './guardian.js';
 import { sampleSystemMetrics } from './sampler.js';
@@ -122,6 +123,6 @@ export async function runWatchdogDaemon(): Promise<void> {
   process.on('SIGTERM', shutdown);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   void runWatchdogDaemon();
 }

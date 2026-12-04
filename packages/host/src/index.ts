@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { createStewardHost } from './server.js';
 
 export * from './config.js';
@@ -49,6 +51,6 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => void shutdown());
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   void main();
 }
