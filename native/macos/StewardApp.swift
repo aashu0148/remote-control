@@ -1199,10 +1199,6 @@ struct DashboardView: View {
                         .controlSize(.large)
                         .disabled(!store.allPermissionsGranted)
                         .opacity(store.allPermissionsGranted ? 1 : 0.45)
-
-                        ShadcnPillButton(title: "Quit", icon: "power", destructive: true) {
-                            store.shutdownAll()
-                        }
                     }
                 }
 
@@ -1917,6 +1913,7 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
             updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
         }
 #endif
+        setupMainMenu()
         setupMainWindow()
         setupMenuBar()
 
@@ -1938,6 +1935,42 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         store.stopChildProcesses()
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+        let appName = store.isDevBuild ? "Steward Dev" : "Steward"
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "About \(appName)", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: ""))
+        if !store.isDevBuild {
+            appMenu.addItem(NSMenuItem(title: "Check for Updates…", action: #selector(onCheckForUpdates), keyEquivalent: ""))
+        }
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "Hide \(appName)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "Quit \(appName)", action: #selector(onQuit), keyEquivalent: "q"))
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editMenu.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        editMenu.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        windowMenu.addItem(NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     private func setupMainWindow() {
