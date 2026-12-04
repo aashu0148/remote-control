@@ -21,7 +21,15 @@ To install into `/Applications`:
 ```bash
 cp -R dist/Steward.app /Applications/Steward.app
 ```
-Add **Steward.app** to **System Settings → General → Login Items** so it starts automatically on reboot. Click the **Steward** menu bar icon to copy your 6-digit pairing code, grant Accessibility/Screen Recording permissions, pause/resume, or quit Steward (cutting all remote access immediately).
+Add **Steward.app** to **System Settings → General → Login Items** so it starts automatically on reboot. Click the **Steward** menu bar icon to copy your 6-digit pairing code, grant Accessibility/Screen Recording permissions, pause/resume, check for updates, or quit Steward (cutting all remote access immediately).
+
+### One-Command macOS Release & Sparkle Auto-Updates
+Build, test, embed Sparkle 2, sign with your Apple Developer ID certificate, package a shareable drag-to-Applications `.dmg` + Sparkle `.zip`, and generate an EdDSA-signed `appcast.xml` in one command (with full timestamped progress logs in `dist/release/release-<version>.log`):
+```bash
+npm run release                                          # builds & signs dist/release/Steward-<version>.dmg, .zip, appcast.xml
+bash scripts/release-macos.sh --version 1.0.1 --publish  # bumps version, builds, signs, and publishes GitHub Release
+bash scripts/release-macos.sh --notarize --publish       # also notarizes & staples via xcrun notarytool (profile: steward-notary)
+```
 
 ### Running via CLI / Linux X11
 ```bash

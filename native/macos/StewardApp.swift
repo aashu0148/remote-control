@@ -6,6 +6,9 @@ import CoreImage.CIFilterBuiltins
 import Foundation
 import Network
 import SwiftUI
+#if canImport(Sparkle)
+import Sparkle
+#endif
 
 // MARK: - Models matching Steward Host /internal/dashboard
 
@@ -255,6 +258,12 @@ final class StewardStore: ObservableObject {
     private var tsTimer: Timer?
     private var activeObserver: NSObjectProtocol?
     var onBannerSync: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
+    var appVersionDisplay: String {
+        let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.0"
+        let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
+        return "v\(short) (\(build))"
+    }
 
     var allPermissionsGranted: Bool { axGranted && screenGranted }
 
@@ -1727,6 +1736,14 @@ struct SettingsTabView: View {
                 }
 
                 HStack {
+                    HStack(spacing: 10) {
+                        Text("Steward \(store.appVersionDisplay)")
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.45))
+                        ShadcnPillButton(title: "Check for Updates…", icon: "arrow.down.circle") {
+                            store.onCheckForUpdates?()
+                        }
+                    }
                     Spacer()
                     ShadcnPillButton(title: "Save Settings", icon: "checkmark", prominent: true) {
                         store.saveSettings()
@@ -1889,14 +1906,23 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
     private var menuToggleItem: NSMenuItem!
     private var menuTsItem: NSMenuItem!
     private var menuPairItem: NSMenuItem!
+#if canImport(Sparkle)
+    private var updaterController: SPUStandardUpdaterController!
+#endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+#if canImport(Sparkle)
+        updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+#endif
         setupMainWindow()
         setupFloatingBanner()
         setupMenuBar()
 
         store.onBannerSync = { [weak self] in
             self?.syncBannerAndMenu()
+        }
+        store.onCheckForUpdates = { [weak self] in
+            self?.onCheckForUpdates()
         }
         store.start()
         syncBannerAndMenu()
@@ -2002,6 +2028,7 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(menuTsItem)
         menuPairItem = NSMenuItem(title: "Copy Pairing Code", action: #selector(onCopyPairing), keyEquivalent: "")
         menu.addItem(menuPairItem)
+        menu.addItem(NSMenuItem(title: "Check for Updates…", action: #selector(onCheckForUpdates), keyEquivalent: "u"))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit Steward (Cut All Access)", action: #selector(onQuit), keyEquivalent: "q"))
         statusItem.menu = menu
@@ -2071,6 +2098,15 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
         if !store.pairingCode.isEmpty {
             store.copy(store.pairingCode, label: "pairing code")
         }
+    }
+
+    @objc private func onCheckForUpdates() {
+#if canImport(Sparkle)
+        NSApp.activate(ignoringOtherApps: true)
+        updaterController.checkForUpdates(nil)
+#else
+        store.showToast("Sparkle updates available in release builds (npm run release)")
+#endif
     }
 
     @objc private func onQuit() {

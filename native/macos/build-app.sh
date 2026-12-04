@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Builds a 100% self-contained, shippable native macOS Steward.app bundle at dist/Steward.app
+# Embeds Sparkle.framework automatically when present in .build-tools/sparkle (or SPARKLE_DIR).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -7,10 +8,17 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 APP_DIR="$REPO_ROOT/dist/Steward.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
+FRAMEWORKS_DIR="$CONTENTS/Frameworks"
 RES_DIR="$CONTENTS/Resources"
 RUNTIME_DIR="$RES_DIR/runtime"
 NODE_BIN="$(which node)"
-CACHE_DIR="${TMPDIR:-/tmp}/steward-swift-cache"
+CACHE_DIR="/tmp/steward-swift-cache"
+
+APP_VERSION="${STEWARD_VERSION:-$("$NODE_BIN" -e 'console.log(require(process.argv[1]).version)' "$REPO_ROOT/package.json")}"
+BUILD_NUMBER="${STEWARD_BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
+SPARKLE_DIR="${SPARKLE_DIR:-$REPO_ROOT/.build-tools/sparkle}"
+SPARKLE_FEED_URL="${SPARKLE_FEED_URL:-https://github.com/aashu0148/remote-control/releases/latest/download/appcast.xml}"
+SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "Steward.app bundle build is macOS-only."
@@ -18,7 +26,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 rm -rf "$APP_DIR"
-mkdir -p "$CACHE_DIR" "$MACOS_DIR" "$RES_DIR" "$RUNTIME_DIR" "$SCRIPT_DIR/bin"
+mkdir -p "$CACHE_DIR" "$MACOS_DIR" "$FRAMEWORKS_DIR" "$RES_DIR" "$RUNTIME_DIR" "$SCRIPT_DIR/bin"
 
 echo "==> Generating high-resolution macOS squircle AppIcon..."
 swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/GenerateIcon.swift" \
@@ -93,7 +101,20 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardHelper.swift" \
   -o "$SCRIPT_DIR/bin/steward-helper"
 cp "$SCRIPT_DIR/bin/steward-helper" "$MACOS_DIR/steward-helper"
 
-echo "==> Compiling native SwiftUI Steward.app executable..."
+SWIFT_EXTRA_FLAGS=()
+HAS_SPARKLE=0
+if [[ -d "$SPARKLE_DIR/Sparkle.framework" ]]; then
+  echo "==> Embedding Sparkle.framework for auto-updates..."
+  ditto "$SPARKLE_DIR/Sparkle.framework" "$FRAMEWORKS_DIR/Sparkle.framework"
+  SWIFT_EXTRA_FLAGS+=(
+    -F "$FRAMEWORKS_DIR"
+    -framework Sparkle
+    -Xlinker -rpath -Xlinker @executable_path/../Frameworks
+  )
+  HAS_SPARKLE=1
+fi
+
+echo "==> Compiling native SwiftUI Steward.app executable (v${APP_VERSION}, build ${BUILD_NUMBER})..."
 swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardApp.swift" \
   -framework SwiftUI \
   -framework AppKit \
@@ -102,9 +123,28 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardApp.swift" \
   -framework CoreImage \
   -framework Network \
   -framework Security \
+  ${SWIFT_EXTRA_FLAGS[@]+"${SWIFT_EXTRA_FLAGS[@]}"} \
   -o "$MACOS_DIR/Steward"
 
 chmod +x "$MACOS_DIR/Steward" "$MACOS_DIR/steward-helper"
+
+SPARKLE_PLIST_BLOCK=""
+if [[ "$HAS_SPARKLE" == "1" ]]; then
+  SPARKLE_PLIST_BLOCK=$(cat <<SPK
+  <key>SUFeedURL</key>
+  <string>${SPARKLE_FEED_URL}</string>
+  <key>SUEnableAutomaticChecks</key>
+  <true/>
+  <key>SUScheduledCheckInterval</key>
+  <integer>86400</integer>
+SPK
+)
+  if [[ -n "$SPARKLE_PUBLIC_ED_KEY" ]]; then
+    SPARKLE_PLIST_BLOCK="${SPARKLE_PLIST_BLOCK}
+  <key>SUPublicEDKey</key>
+  <string>${SPARKLE_PUBLIC_ED_KEY}</string>"
+  fi
+fi
 
 cat > "$CONTENTS/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -128,9 +168,9 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>${BUILD_NUMBER}</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
@@ -141,12 +181,12 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <string>Steward uses Accessibility to read coding agent chat outputs and relay your instructions.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Steward captures window and screen snapshots for live view and action verification.</string>
+${SPARKLE_PLIST_BLOCK}
 </dict>
 </plist>
 EOF
 
 echo "==> Code-signing Steward.app..."
-# Auto-detect Developer ID Application first, then Apple Development, else ad-hoc ("-")
 if [[ -n "${STEWARD_CODESIGN_IDENTITY:-}" ]]; then
   SIGN_ID="$STEWARD_CODESIGN_IDENTITY"
 else
@@ -160,6 +200,19 @@ fi
 ENTITLEMENTS="$SCRIPT_DIR/Steward.entitlements"
 if [[ "$SIGN_ID" != "-" ]]; then
   echo "    Using identity: $SIGN_ID (Hardened Runtime + Timestamp)"
+  if [[ "$HAS_SPARKLE" == "1" ]]; then
+    SPK_FW="$FRAMEWORKS_DIR/Sparkle.framework"
+    for item in \
+      "$SPK_FW/Versions/B/XPCServices/Installer.xpc" \
+      "$SPK_FW/Versions/B/XPCServices/Downloader.xpc" \
+      "$SPK_FW/Versions/B/Autoupdate" \
+      "$SPK_FW/Versions/B/Updater.app" \
+      "$SPK_FW"; do
+      if [[ -e "$item" ]]; then
+        codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$item"
+      fi
+    done
+  fi
   codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$MACOS_DIR/steward-helper"
   codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP_DIR"
 else
@@ -168,7 +221,5 @@ else
 fi
 
 echo ""
-echo "Built 100% self-contained macOS app: $APP_DIR"
+echo "Built 100% self-contained macOS app: $APP_DIR (v${APP_VERSION}, Sparkle=${HAS_SPARKLE})"
 echo "Bundle size: $(du -sh "$APP_DIR" | awk '{print $1}')"
-echo "Launch with:  open \"$APP_DIR\""
-echo "Ship/Install: cp -R \"$APP_DIR\" /Applications/Steward.app"

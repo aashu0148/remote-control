@@ -7,6 +7,7 @@ native/macos/bin/
 *.key
 *.crt
 .steward-dev/
+.build-tools/
 coverage/
 __pycache__/
 *.pyc
