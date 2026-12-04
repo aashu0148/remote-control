@@ -17,9 +17,14 @@ export type OsScriptAction =
   | 'close-app'
   | 'screenshot'
   | 'mouse-click'
+  | 'mouse-move'
+  | 'right-click'
+  | 'mouse-drag'
+  | 'mouse-scroll'
   | 'click-button'
   | 'type-text'
   | 'hotkey'
+  | 'chrome'
   | 'screen-bounds'
   | 'idle-time'
   | 'ocr'
@@ -31,9 +36,14 @@ const MUTATING_ACTIONS = new Set<OsScriptAction>([
   'open-app',
   'close-app',
   'mouse-click',
+  'mouse-move',
+  'right-click',
+  'mouse-drag',
+  'mouse-scroll',
   'click-button',
   'type-text',
   'hotkey',
+  'chrome',
 ]);
 
 export interface GlobalSkillInfo {
@@ -56,7 +66,9 @@ export class ScriptRunner {
     args: string[] = [],
     timeoutMs = 15000,
   ): Promise<string> {
-    const isMutating = MUTATING_ACTIONS.has(action);
+    // Allow read-only chrome inspection queries (windows/url/get) even while Paused
+    const isReadOnlyChrome = action === 'chrome' && ['windows', 'url', 'get', 'wait'].includes(args[0] ?? '');
+    const isMutating = MUTATING_ACTIONS.has(action) && !isReadOnlyChrome;
     if (isMutating) {
       this.control.assertCanAct();
       this.control.markSyntheticInput();
@@ -80,30 +92,55 @@ export class ScriptRunner {
     }
   }
 
+  /**
+   * Recursively discovers SKILL.md files up to 3 levels deep so both top-level global skills
+   * (~/.claude/skills/<name>/SKILL.md) and nested synced skill buckets
+   * (~/.claude/skills/synced/<bucket>/<name>/SKILL.md) plus bundled project skills are loaded.
+   */
   public async discoverGlobalSkills(globalSkillDirs: string[]): Promise<GlobalSkillInfo[]> {
     const discovered: GlobalSkillInfo[] = [];
-    for (const rawDir of globalSkillDirs) {
-      const dir = expandHome(rawDir);
+    const seen = new Set<string>();
+
+    const scanDir = async (dir: string, depth: number): Promise<void> => {
+      if (depth > 3) return;
+      let entries;
       try {
-        const entries = await fs.readdir(dir, { withFileTypes: true });
-        for (const ent of entries) {
-          if (!ent.isDirectory()) continue;
-          const skillMdPath = path.join(dir, ent.name, 'SKILL.md');
-          try {
-            const content = await fs.readFile(skillMdPath, 'utf8');
-            const descMatch = content.match(/description:\s*(.+)/i);
-            discovered.push({
-              name: ent.name,
-              path: skillMdPath,
-              description: descMatch?.[1]?.trim() || `Global skill ${ent.name}`,
-            });
-          } catch {
-            // Not a skill dir
-          }
-        }
+        entries = await fs.readdir(dir, { withFileTypes: true });
       } catch {
-        // Skill dir doesn't exist or isn't readable
+        return;
       }
+
+      for (const ent of entries) {
+        if (ent.name.startsWith('.') || ent.name === 'node_modules') continue;
+        const full = path.join(dir, ent.name);
+        if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+
+        const skillMdPath = path.join(full, 'SKILL.md');
+        try {
+          const content = await fs.readFile(skillMdPath, 'utf8');
+          const nameMatch = content.match(/^name:\s*["']?([^"'\n]+)["']?/m);
+          const descMatch = content.match(/^description:\s*["']?([^"'\n]+)["']?/m);
+          const skillName = (nameMatch?.[1] ?? ent.name).trim();
+          if (!seen.has(skillName)) {
+            seen.add(skillName);
+            discovered.push({
+              name: skillName,
+              path: skillMdPath,
+              description: descMatch?.[1]?.trim() || `Skill ${skillName}`,
+            });
+          }
+          continue;
+        } catch {
+          // Not a leaf skill folder; recurse into subdirectories (e.g. synced/<bucket>/)
+          await scanDir(full, depth + 1);
+        }
+      }
+    };
+
+    // Always include bundled project skills first, then user global skill directories
+    const bundledSkillsDir = path.join(this.paths.repoRoot, 'skills');
+    for (const rawDir of [bundledSkillsDir, ...globalSkillDirs]) {
+      await scanDir(expandHome(rawDir), 0);
     }
     return discovered;
   }

@@ -332,22 +332,87 @@ func idleTime() {
     print(String(format: "%.2f", minIdle))
 }
 
-func clickAt(x: Double, y: Double, doubleClick: Bool) {
+func moveCursor(x: Double, y: Double) {
+    let src = CGEventSource(stateID: .hidSystemState)
     let pt = CGPoint(x: x, y: y)
-    let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)
+    let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)
     move?.post(tap: .cghidEventTap)
-    usleep(30_000)
+    usleep(20_000)
+}
 
-    let clicks = doubleClick ? 2 : 1
+func clickAt(x: Double, y: Double, doubleClick: Bool, rightClick: Bool = false) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    let pt = CGPoint(x: x, y: y)
+    let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)
+    move?.post(tap: .cghidEventTap)
+    usleep(50_000)
+
+    let downType: CGEventType = rightClick ? .rightMouseDown : .leftMouseDown
+    let upType: CGEventType = rightClick ? .rightMouseUp : .leftMouseUp
+    let btn: CGMouseButton = rightClick ? .right : .left
+    let clicks = (doubleClick && !rightClick) ? 2 : 1
     for i in 1...clicks {
-        let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)
+        let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: btn)
         down?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-        let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)
+        down?.setDoubleValueField(.mouseEventPressure, value: 1.0)
+        down?.flags = []
+        let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn)
         up?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
+        up?.flags = []
         down?.post(tap: .cghidEventTap)
-        usleep(20_000)
+        usleep(40_000)
         up?.post(tap: .cghidEventTap)
         usleep(25_000)
+    }
+}
+
+func dragFromTo(x1: Double, y1: Double, x2: Double, y2: Double, steps: Int = 25) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    let p1 = CGPoint(x: x1, y: y1)
+    let p2 = CGPoint(x: x2, y: y2)
+    CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)
+    usleep(80_000)
+    CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)
+    usleep(120_000)
+    let count = max(2, steps)
+    for i in 1...count {
+        let t = Double(i) / Double(count)
+        let p = CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t)
+        CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+        usleep(16_000)
+    }
+    usleep(120_000)
+    CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left)?.post(tap: .cghidEventTap)
+}
+
+func scrollWheel(dy: Int32, x: Double? = nil, y: Double? = nil) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    if let x = x, let y = y {
+        moveCursor(x: x, y: y)
+        usleep(40_000)
+    }
+    let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0)
+    ev?.post(tap: .cghidEventTap)
+    usleep(15_000)
+}
+
+func typeUnicode(_ text: String, pressEnter: Bool) {
+    let src = CGEventSource(stateID: .hidSystemState)
+    for ch in text.utf16 {
+        var c = ch
+        let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true)
+        down?.flags = []
+        down?.keyboardSetUnicodeString(stringLength: 1, unicodeString: &c)
+        down?.post(tap: .cghidEventTap)
+        usleep(10_000)
+        let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
+        up?.flags = []
+        up?.keyboardSetUnicodeString(stringLength: 1, unicodeString: &c)
+        up?.post(tap: .cghidEventTap)
+        usleep(10_000)
+    }
+    if pressEnter {
+        sendKey(keyCode: 36, flags: [])
     }
 }
 
@@ -438,14 +503,37 @@ case "ocr":
     runOCR(imagePath: args[2])
 case "idle-time":
     idleTime()
+case "move":
+    guard args.count >= 4, let x = Double(args[2]), let y = Double(args[3]) else { exit(1) }
+    moveCursor(x: x, y: y)
 case "click":
     guard args.count >= 4, let x = Double(args[2]), let y = Double(args[3]) else { exit(1) }
     let dbl = args.count >= 5 && args[4] == "double"
     clickAt(x: x, y: y, doubleClick: dbl)
+case "right-click":
+    guard args.count >= 4, let x = Double(args[2]), let y = Double(args[3]) else { exit(1) }
+    clickAt(x: x, y: y, doubleClick: false, rightClick: true)
+case "drag":
+    guard args.count >= 6,
+          let x1 = Double(args[2]), let y1 = Double(args[3]),
+          let x2 = Double(args[4]), let y2 = Double(args[5]) else { exit(1) }
+    let steps = args.count >= 7 ? (Int(args[6]) ?? 25) : 25
+    dragFromTo(x1: x1, y1: y1, x2: x2, y2: y2, steps: steps)
+case "scroll":
+    guard args.count >= 3, let dy = Int32(args[2]) else { exit(1) }
+    if args.count >= 5, let x = Double(args[3]), let y = Double(args[4]) {
+        scrollWheel(dy: dy, x: x, y: y)
+    } else {
+        scrollWheel(dy: dy)
+    }
 case "type":
     guard args.count >= 3 else { exit(1) }
     let enter = args.contains("--enter")
     typeText(args[2], pressEnter: enter)
+case "type-unicode":
+    guard args.count >= 3 else { exit(1) }
+    let enter = args.contains("--enter")
+    typeUnicode(args[2], pressEnter: enter)
 case "hotkey":
     guard args.count >= 3 else { exit(1) }
     sendHotkey(args[2])

@@ -181,4 +181,28 @@ describe('Pass 3/4 Deep Verification (PreToolUse Hook, Reboot-Safe Review Cadenc
     const liveWindows = await host.inventory.refresh(false);
     expect(Array.isArray(liveWindows)).toBe(true);
   });
+
+  it('recursively discovers bundled skills (mac-control, chrome-control) and nested synced global skill buckets (A5)', async () => {
+    const homeDir = await makeTempDir('steward-p3-skills-');
+    const mockGlobalDir = await makeTempDir('steward-p3-global-');
+    const nestedBucketSkill = path.join(mockGlobalDir, 'synced', 'bucket-123', 'computer-use');
+    await fs.mkdir(nestedBucketSkill, { recursive: true });
+    await fs.writeFile(
+      path.join(nestedBucketSkill, 'SKILL.md'),
+      '---\nname: computer-use\ndescription: Global synced computer use skill\n---\n',
+      'utf8',
+    );
+
+    const host = await createStewardHost({ homeDir, port: 0, host: '127.0.0.1', disableBackgroundLoops: true });
+    runtimes.push(host);
+    const runner = (host.inventory as unknown as { runner: { discoverGlobalSkills: (dirs: string[]) => Promise<Array<{ name: string }>> } }).runner;
+    const found = await runner.discoverGlobalSkills([mockGlobalDir]);
+    const names = found.map((s) => s.name);
+
+    expect(names).toContain('mac-control');
+    expect(names).toContain('chrome-control');
+    expect(names).toContain('drive-coding-agent');
+    expect(names).toContain('summarize-away');
+    expect(names).toContain('computer-use');
+  });
 });
