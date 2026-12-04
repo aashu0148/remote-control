@@ -1557,14 +1557,17 @@ struct DashboardView: View {
 
                                     if store.cloudflareSubMode == "named" {
                                         VStack(alignment: .leading, spacing: 8) {
-                                            HStack(spacing: 10) {
+                                            HStack(spacing: 12) {
                                                 ShadcnTextField(
-                                                    placeholder: "Public URL (e.g. https://steward.yourdomain.com)",
+                                                    label: "Public URL",
+                                                    placeholder: "https://steward.yourdomain.com",
                                                     text: $store.cloudflareHostname
                                                 )
-                                                ShadcnSecureField(
-                                                    placeholder: "Tunnel Token (eyJ… or full cloudflared command)",
-                                                    text: $store.cloudflareToken
+                                                ShadcnTextField(
+                                                    label: "Tunnel Token",
+                                                    placeholder: "eyJ… (or full cloudflared command)",
+                                                    text: $store.cloudflareToken,
+                                                    isSecure: true
                                                 )
                                             }
                                             Text("In Cloudflare Zero Trust → Tunnels → Public Hostname, point your domain to http://127.0.0.1:\(store.port)")
