@@ -5,7 +5,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-APP_DIR="$REPO_ROOT/dist/Steward.app"
+APP_DISPLAY_NAME="${STEWARD_APP_NAME:-Steward}"
+APP_BUNDLE_ID="${STEWARD_BUNDLE_ID:-com.steward.app}"
+APP_DIR="${STEWARD_APP_OUT:-$REPO_ROOT/dist/Steward.app}"
 CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 FRAMEWORKS_DIR="$CONTENTS/Frameworks"
@@ -16,6 +18,8 @@ CACHE_DIR="/tmp/steward-swift-cache"
 
 APP_VERSION="${STEWARD_VERSION:-$("$NODE_BIN" -e 'console.log(require(process.argv[1]).version)' "$REPO_ROOT/package.json")}"
 BUILD_NUMBER="${STEWARD_BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
+EMBED_SPARKLE="${EMBED_SPARKLE:-1}"
+SKIP_NPM_BUILD="${SKIP_NPM_BUILD:-0}"
 SPARKLE_DIR="${SPARKLE_DIR:-$REPO_ROOT/.build-tools/sparkle}"
 SPARKLE_FEED_URL="${SPARKLE_FEED_URL:-https://github.com/aashu0148/remote-control/releases/latest/download/appcast.xml}"
 SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-}"
@@ -62,9 +66,14 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/GenerateIcon.swift" \
   fs.writeFileSync(process.argv[5], Buffer.concat([root, body]));
 ' "$CACHE_DIR/icon-128.png" "$CACHE_DIR/icon-256.png" "$REPO_ROOT/packages/pwa/public/icon-512.png" "$CACHE_DIR/icon-1024.png" "$RES_DIR/AppIcon.icns"
 
-echo "==> Building Steward TypeScript packages & React PWA..."
-cd "$REPO_ROOT"
-npm run build
+if [[ "$SKIP_NPM_BUILD" != "1" ]] || [[ ! -d "$REPO_ROOT/packages/pwa/dist" ]]; then
+  echo "==> Building Steward TypeScript packages & React PWA..."
+  cd "$REPO_ROOT"
+  npm run build
+else
+  echo "==> Skipping npm run build (SKIP_NPM_BUILD=1)..."
+  cd "$REPO_ROOT"
+fi
 
 echo "==> Bundling self-contained runtime (host.mjs, watchdog.mjs, PWA, scripts, skills) into Steward.app..."
 ESBUILD_BIN="$REPO_ROOT/node_modules/.bin/esbuild"
@@ -103,7 +112,7 @@ cp "$SCRIPT_DIR/bin/steward-helper" "$MACOS_DIR/steward-helper"
 
 SWIFT_EXTRA_FLAGS=()
 HAS_SPARKLE=0
-if [[ -d "$SPARKLE_DIR/Sparkle.framework" ]]; then
+if [[ "$EMBED_SPARKLE" == "1" ]] && [[ -d "$SPARKLE_DIR/Sparkle.framework" ]]; then
   echo "==> Embedding Sparkle.framework for auto-updates..."
   ditto "$SPARKLE_DIR/Sparkle.framework" "$FRAMEWORKS_DIR/Sparkle.framework"
   SWIFT_EXTRA_FLAGS+=(
@@ -154,17 +163,17 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>Steward</string>
+  <string>${APP_DISPLAY_NAME}</string>
   <key>CFBundleExecutable</key>
   <string>Steward</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>com.steward.app</string>
+  <string>${APP_BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
-  <string>Steward</string>
+  <string>${APP_DISPLAY_NAME}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -217,7 +226,7 @@ if [[ "$SIGN_ID" != "-" ]]; then
   codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP_DIR"
 else
   echo "    No Apple Developer certificate accessible; falling back to ad-hoc signature."
-  codesign --force --deep --identifier com.steward.app --sign - "$APP_DIR"
+  codesign --force --deep --identifier "$APP_BUNDLE_ID" --sign - "$APP_DIR"
 fi
 
 echo ""

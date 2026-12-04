@@ -235,6 +235,7 @@ final class StewardStore: ObservableObject {
 
     var baseUrl: String = "http://127.0.0.1:8443"
     var port: Int = 8443
+    let isDevBuild: Bool = (Bundle.main.bundleIdentifier ?? "").hasSuffix(".dev")
     var internalToken: String = ""
     var runtimeRoot: String = ""
     var hostEntryRelPath: String = "host.mjs"
@@ -345,7 +346,17 @@ final class StewardStore: ObservableObject {
     private func resolvePaths() {
         let env = ProcessInfo.processInfo.environment
         let fm = FileManager.default
-        self.stewardHome = env["STEWARD_HOME"] ?? (NSHomeDirectory() + "/.steward")
+        let defaultHome = isDevBuild ? (NSHomeDirectory() + "/.steward-dev") : (NSHomeDirectory() + "/.steward")
+        self.stewardHome = env["STEWARD_HOME"] ?? defaultHome
+        if isDevBuild {
+            self.port = 8444
+            self.baseUrl = "http://127.0.0.1:8444"
+            try? fm.createDirectory(atPath: stewardHome, withIntermediateDirectories: true)
+            let devCfg = stewardHome + "/config.json"
+            if !fm.fileExists(atPath: devCfg) {
+                try? Data("{\"port\": 8444}\n".utf8).write(to: URL(fileURLWithPath: devCfg))
+            }
+        }
 
         // 1. Prefer 100% self-contained runtime bundled inside Steward.app/Contents/Resources/runtime
         if let bundledRuntime = Bundle.main.resourceURL?.appendingPathComponent("runtime").path,
@@ -443,6 +454,7 @@ final class StewardStore: ObservableObject {
         env["STEWARD_REPO_ROOT"] = runtimeRoot
         env["STEWARD_HELPER_BIN"] = helperBinPath
         env["STEWARD_INTERNAL_TOKEN"] = internalToken
+        env["STEWARD_LOCAL_URL"] = baseUrl
         env["STEWARD_LOCAL_URL"] = baseUrl
         proc.environment = env
 
@@ -728,10 +740,30 @@ final class StewardStore: ObservableObject {
     func checkPermissionsLive() {
         let prev = allPermissionsGranted
         axGranted = AXIsProcessTrusted()
-        screenGranted = CGPreflightScreenCaptureAccess()
+        screenGranted = checkScreenRecordingLive()
         if prev != allPermissionsGranted {
             onBannerSync?()
         }
+    }
+
+    private func checkScreenRecordingLive() -> Bool {
+        if CGPreflightScreenCaptureAccess() { return true }
+        // Live fallback: macOS can cache CGPreflightScreenCaptureAccess()=false until restart,
+        // whereas WindowServer exposes other apps' window titles as soon as Screen Recording is granted.
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            for info in list {
+                guard let pid = info[kCGWindowOwnerPID as String] as? Int32, pid != myPid else { continue }
+                let layer = (info[kCGWindowLayer as String] as? Int) ?? 0
+                guard layer == 0 else { continue }
+                if let owner = info[kCGWindowOwnerName as String] as? String,
+                   owner != "Window Server" && owner != "Dock" && owner != "Control Center",
+                   let title = info[kCGWindowName as String] as? String, !title.isEmpty {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     func requestAccessibilityPermission() {
@@ -1760,9 +1792,20 @@ struct MainContentView: View {
                             .frame(width: 16, height: 16)
                     }
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Steward")
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundColor(.white)
+                        HStack(spacing: 6) {
+                            Text("Steward")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(.white)
+                            if store.isDevBuild {
+                                Text("DEV")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.black)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.orange)
+                                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            }
+                        }
                         Text(
                             !store.allPermissionsGranted ? "Permissions needed" :
                             store.control?.state == "active" ? "Active" : "Paused"
@@ -1863,12 +1906,14 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
     private var menuTsItem: NSMenuItem!
     private var menuPairItem: NSMenuItem!
 #if canImport(Sparkle)
-    private var updaterController: SPUStandardUpdaterController!
+    private var updaterController: SPUStandardUpdaterController?
 #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
 #if canImport(Sparkle)
-        updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+        if !store.isDevBuild {
+            updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+        }
 #endif
         setupMainWindow()
         setupMenuBar()
@@ -2023,8 +2068,12 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func onCheckForUpdates() {
 #if canImport(Sparkle)
-        NSApp.activate(ignoringOtherApps: true)
-        updaterController.checkForUpdates(nil)
+        if let updater = updaterController {
+            NSApp.activate(ignoringOtherApps: true)
+            updater.checkForUpdates(nil)
+        } else {
+            store.showToast("Auto-updates are disabled in Steward Dev builds")
+        }
 #else
         store.showToast("Sparkle updates available in release builds (npm run release)")
 #endif

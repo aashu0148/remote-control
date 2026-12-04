@@ -23,12 +23,21 @@ cp -R dist/Steward.app /Applications/Steward.app
 ```
 Add **Steward.app** to **System Settings → General → Login Items** so it starts automatically on reboot. Click the **Steward** menu bar icon to copy your 6-digit pairing code, grant Accessibility/Screen Recording permissions, pause/resume, check for updates, or quit Steward (cutting all remote access immediately).
 
-### One-Command macOS Release & Sparkle Auto-Updates
-Build, test, embed Sparkle 2, sign with your Apple Developer ID certificate, package a shareable drag-to-Applications `.dmg` + Sparkle `.zip`, and generate an EdDSA-signed `appcast.xml` in one command (with full timestamped progress logs in `dist/release/release-<version>.log`):
+### Fast Local Development (`./run.sh`)
+Build and launch an isolated `/Applications/Steward Dev.app` (`com.steward.app.dev`, port `8444`, data in `~/.steward-dev`) that never touches your installed release `/Applications/Steward.app`:
 ```bash
-npm run release                                          # builds & signs dist/release/Steward-<version>.dmg, .zip, appcast.xml
-bash scripts/release-macos.sh --version 1.0.1 --publish  # bumps version, builds, signs, and publishes GitHub Release
-bash scripts/release-macos.sh --notarize --publish       # also notarizes & staples via xcrun notarytool (profile: steward-notary)
+./run.sh          # full build + sign + launch Steward Dev
+./run.sh --fast   # Swift-only UI rebuild (~3s) + relaunch
+./run.sh stop     # stop Steward Dev
+./run.sh clean    # remove Steward Dev & dev artifacts (spares release)
+```
+
+### One-Command macOS Release & Sparkle Auto-Updates
+Build, test, embed Sparkle 2, Developer-ID sign, Apple-notarize & staple (using Keychain profile `diurnal`), package a compact ULMO APFS `.dmg` + Sparkle `.zip`, and generate an EdDSA-signed `appcast.xml` with zero Keychain prompts:
+```bash
+npm run release                                                # signed + notarized DMG, ZIP, appcast.xml
+bash scripts/release-macos.sh --bump --publish --install       # bump version, release, publish GitHub Release & install DMG
+bash scripts/release-macos.sh --no-notarize --skip-tests       # fast local signed build without notarization
 ```
 
 ### Running via CLI / Linux X11

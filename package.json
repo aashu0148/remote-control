@@ -1,6 +1,6 @@
 {
   "name": "steward",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "description": "Steward: Personal Home Operator Agent",
   "type": "module",
@@ -10,6 +10,7 @@
   "scripts": {
     "build:native": "bash native/macos/build.sh",
     "build:app": "bash native/macos/build-app.sh",
+    "dev:app": "bash run.sh",
     "release": "bash scripts/release-macos.sh",
     "build:shared": "npm -w @steward/shared run build",
     "build:watchdog": "npm -w @steward/watchdog run build",

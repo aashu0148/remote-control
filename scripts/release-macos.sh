@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Steward One-Command macOS Release Pipeline (Build + Sparkle + Sign + DMG/ZIP + Appcast + Publish)
+# Steward One-Command macOS Release Pipeline
+# (Bump + Build + Sparkle 2 + Developer ID Sign + Apple Notarize & Staple + ULMO DMG/ZIP + Appcast + Publish + Install)
 #
 # Usage:
-#   npm run release                         # builds, signs, packages DMG+ZIP + Sparkle appcast.xml
-#   bash scripts/release-macos.sh --version 1.0.1 --publish
-#   bash scripts/release-macos.sh --skip-tests --notarize
+#   npm run release                                          # builds, signs, notarizes & staples DMG+ZIP + appcast.xml
+#   bash scripts/release-macos.sh --bump --publish --install # bumps patch version, releases, publishes & installs DMG
+#   bash scripts/release-macos.sh --version 1.1.0 --publish
+#   bash scripts/release-macos.sh --no-notarize --skip-tests
+#
+# Defaults:
+#   DEVELOPER_ID   = Developer ID Application: Anshul . (XU2ACNS4J6)
+#   NOTARY_PROFILE = diurnal (Keychain notarytool profile)
 #
 # Flags:
 #   --version <x.y.z>    Set release version (default: version in package.json)
-#   --bump               Auto-increment the patch version in package.json (e.g. 1.0.0 -> 1.0.1)
+#   --bump               Auto-increment the patch version in package.json (e.g. 1.0.1 -> 1.0.2)
 #   --skip-tests         Skip vitest test run
-#   --notarize           Submit to Apple Notary Service (requires NOTARY_PROFILE in Keychain)
+#   --no-notarize        Skip Apple notarization & stapling (on by default)
 #   --publish            Create/update GitHub Release v<version> with DMG, ZIP, and appcast.xml
+#   --install            Install the newly built DMG into /Applications/Steward.app and launch it
 # ==============================================================================
 set -euo pipefail
 
@@ -22,12 +29,15 @@ cd "$REPO_ROOT"
 VERSION=""
 AUTO_BUMP=0
 SKIP_TESTS=0
-DO_NOTARIZE=0
+DO_NOTARIZE=1
 DO_PUBLISH=0
+DO_INSTALL=0
 SPARKLE_VERSION="${SPARKLE_VERSION:-2.7.0}"
 SPARKLE_DIR="$REPO_ROOT/.build-tools/sparkle"
 RELEASE_DIR="$REPO_ROOT/dist/release"
 GITHUB_REPO="${GITHUB_REPO:-aashu0148/remote-control}"
+DEVELOPER_ID="${STEWARD_CODESIGN_IDENTITY:-${DEVELOPER_ID:-Developer ID Application: Anshul . (XU2ACNS4J6)}}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-diurnal}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -35,8 +45,10 @@ while [[ $# -gt 0 ]]; do
     --bump) AUTO_BUMP=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
     --notarize) DO_NOTARIZE=1; shift ;;
+    --no-notarize) DO_NOTARIZE=0; shift ;;
     --publish) DO_PUBLISH=1; shift ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    --install) DO_INSTALL=1; shift ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
@@ -65,10 +77,18 @@ log_info() {
 
 echo "=================================================================="
 echo " Steward macOS Release Pipeline · v${VERSION} (build ${BUILD_NUMBER})"
+echo " Signing:  $DEVELOPER_ID"
+echo " Notarize: $([[ "$DO_NOTARIZE" == "1" ]] && echo "ON (profile: $NOTARY_PROFILE)" || echo "OFF")"
 echo " Log file: $LOG_FILE"
 echo "=================================================================="
 
-# [1/9] Sync package.json version if --version was bumped
+# Preflight publish credentials up front (before spending time building & notarizing)
+if [[ "$DO_PUBLISH" == "1" ]]; then
+  command -v gh >/dev/null || { echo "error: gh CLI not installed" >&2; exit 1; }
+  gh auth status >/dev/null 2>&1 || { echo "error: gh CLI not authenticated (run gh auth login)" >&2; exit 1; }
+fi
+
+# [1/9] Sync package.json version if --version / --bump changed it
 log_step 1 "Preparing version v${VERSION} (build ${BUILD_NUMBER})"
 CURRENT_PKG_VER="$(node -e 'console.log(require("./package.json").version)')"
 if [[ "$CURRENT_PKG_VER" != "$VERSION" ]]; then
@@ -83,8 +103,8 @@ else
   log_info "Using package.json version: ${VERSION}"
 fi
 
-# [2/9] Ensure Sparkle 2 framework & EdDSA signing tools are cached
-log_step 2 "Ensuring Sparkle ${SPARKLE_VERSION} framework & EdDSA signing tools"
+# [2/9] Ensure Sparkle 2 framework & zero-prompt Ed25519 signing key file
+log_step 2 "Ensuring Sparkle ${SPARKLE_VERSION} framework & zero-prompt Ed25519 key"
 if [[ ! -d "$SPARKLE_DIR/Sparkle.framework" ]] || [[ ! -x "$SPARKLE_DIR/bin/sign_update" ]]; then
   SPARKLE_URL="https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
   TAR_PATH="/tmp/Sparkle-${SPARKLE_VERSION}.tar.xz"
@@ -99,9 +119,7 @@ else
   log_info "Using cached Sparkle in ${SPARKLE_DIR}"
 fi
 
-# Ensure Sparkle Ed25519 signing key file exists (stored chmod 600 in ~/.steward, zero Keychain password prompts)
 SPARKLE_KEY_FILE="${SPARKLE_KEY_FILE:-$HOME/.steward/sparkle-ed25519.key}"
-SPARKLE_PUBLIC_ED_KEY=""
 mkdir -p "$(dirname "$SPARKLE_KEY_FILE")"
 SPARKLE_PUBLIC_ED_KEY="$(node -e '
   const crypto = require("node:crypto");
@@ -148,12 +166,13 @@ log_step 4 "Building & Developer-ID signing self-contained Steward.app"
 FEED_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/appcast.xml"
 STEWARD_VERSION="$VERSION" \
 STEWARD_BUILD_NUMBER="$BUILD_NUMBER" \
+STEWARD_CODESIGN_IDENTITY="$DEVELOPER_ID" \
 SPARKLE_DIR="$SPARKLE_DIR" \
 SPARKLE_FEED_URL="$FEED_URL" \
 SPARKLE_PUBLIC_ED_KEY="$SPARKLE_PUBLIC_ED_KEY" \
   bash "$REPO_ROOT/native/macos/build-app.sh"
 
-# Mark dist/ as never-index so Spotlight only shows the installed /Applications/Steward.app
+# Mark dist/ as never-index so Spotlight only shows /Applications/Steward.app
 touch "$REPO_ROOT/dist/.metadata_never_index"
 
 # [5/9] Strict Code Signature Verification
@@ -161,45 +180,49 @@ log_step 5 "Verifying code signature & Hardened Runtime"
 codesign --verify --deep --strict --verbose=2 "$REPO_ROOT/dist/Steward.app"
 codesign -dv --verbose=2 "$REPO_ROOT/dist/Steward.app" 2>&1 | grep -E "Authority=|Identifier=|TeamIdentifier=|Timestamp=" || true
 
-# [6/9] Create Sparkle ZIP & Shareable Drag-to-Applications DMG
-log_step 6 "Packaging shareable DMG and Sparkle ZIP archive"
+# [6/9] Create Sparkle ZIP & Notarize/Staple Steward.app
+log_step 6 "Packaging Sparkle ZIP & Apple Notarization for Steward.app"
 ZIP_FILE="$RELEASE_DIR/Steward-${VERSION}.zip"
 DMG_FILE="$RELEASE_DIR/Steward-${VERSION}.dmg"
 rm -f "$ZIP_FILE" "$DMG_FILE"
 
 log_info "Creating Sparkle ZIP: $ZIP_FILE"
-ditto -c -k --keepParent "$REPO_ROOT/dist/Steward.app" "$ZIP_FILE"
+/usr/bin/ditto -c -k --keepParent --sequesterRsrc "$REPO_ROOT/dist/Steward.app" "$ZIP_FILE"
 
+if [[ "$DO_NOTARIZE" == "1" ]]; then
+  log_info "Submitting Steward.app ZIP to Apple Notary Service (profile: $NOTARY_PROFILE)..."
+  xcrun notarytool submit "$ZIP_FILE" --keychain-profile "$NOTARY_PROFILE" --wait
+  log_info "Stapling notarization ticket to Steward.app..."
+  xcrun stapler staple "$REPO_ROOT/dist/Steward.app"
+  xcrun stapler validate "$REPO_ROOT/dist/Steward.app"
+  spctl --assess --type execute --verbose=2 "$REPO_ROOT/dist/Steward.app"
+  # Re-zip the stapled .app so Sparkle updates also carry the stapled ticket
+  rm -f "$ZIP_FILE"
+  /usr/bin/ditto -c -k --keepParent --sequesterRsrc "$REPO_ROOT/dist/Steward.app" "$ZIP_FILE"
+  log_info "Notarized, stapled, and Gatekeeper-verified Steward.app!"
+else
+  log_info "Skipping notarization (--no-notarize)."
+fi
+
+# [7/9] Build ULMO APFS DMG, Sign, Notarize & Staple DMG
+log_step 7 "Creating signed drag-to-Applications DMG (APFS + ULMO)"
 DMG_STAGE="/tmp/steward-dmg-stage-${VERSION}"
 rm -rf "$DMG_STAGE"
 mkdir -p "$DMG_STAGE"
-ditto "$REPO_ROOT/dist/Steward.app" "$DMG_STAGE/Steward.app"
+/usr/bin/ditto "$REPO_ROOT/dist/Steward.app" "$DMG_STAGE/Steward.app"
 ln -s /Applications "$DMG_STAGE/Applications"
-log_info "Creating drag-to-Applications DMG: $DMG_FILE"
-hdiutil create -volname "Steward ${VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_FILE" >/dev/null
+hdiutil create -volname "Steward ${VERSION}" -srcfolder "$DMG_STAGE" -ov -fs APFS -format ULMO "$DMG_FILE" >/dev/null
 rm -rf "$DMG_STAGE"
 
-# Sign the DMG with Developer ID if available
-SIGN_ID="${STEWARD_CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ {print $2; exit}' || true)}"
-if [[ -n "$SIGN_ID" ]]; then
-  codesign --force --timestamp --sign "$SIGN_ID" "$DMG_FILE"
-  log_info "Signed DMG with: $SIGN_ID"
-fi
+codesign --force --timestamp --sign "$DEVELOPER_ID" "$DMG_FILE"
+log_info "Signed DMG with: $DEVELOPER_ID"
 
-# [7/9] Optional Apple Notarization & Stapling
-log_step 7 "Apple Notarization check"
 if [[ "$DO_NOTARIZE" == "1" ]]; then
-  PROFILE="${NOTARY_PROFILE:-steward-notary}"
-  log_info "Submitting $DMG_FILE to Apple Notary Service (profile: $PROFILE)..."
-  xcrun notarytool submit "$DMG_FILE" --keychain-profile "$PROFILE" --wait
-  xcrun stapler staple "$REPO_ROOT/dist/Steward.app"
+  log_info "Submitting DMG to Apple Notary Service (profile: $NOTARY_PROFILE)..."
+  xcrun notarytool submit "$DMG_FILE" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$DMG_FILE"
-  # Re-zip the stapled app so Sparkle updates also carry the stapled ticket
-  rm -f "$ZIP_FILE"
-  ditto -c -k --keepParent "$REPO_ROOT/dist/Steward.app" "$ZIP_FILE"
-  log_info "Notarized and stapled Steward.app, DMG, and ZIP!"
-else
-  log_info "Skipping notarization (pass --notarize once notarytool profile 'steward-notary' is stored)."
+  xcrun stapler validate "$DMG_FILE"
+  log_info "Notarized and stapled DMG!"
 fi
 
 # [8/9] Sign Sparkle update archive & generate appcast.xml
@@ -251,7 +274,7 @@ cat > "$APPCAST_FILE" <<EOF
 EOF
 log_info "Wrote Sparkle appcast: $APPCAST_FILE"
 
-# [9/9] Optional GitHub Release Publishing
+# [9/9] Optional GitHub Release Publishing & Local DMG Install
 log_step 9 "Finalizing release artifacts"
 if [[ "$DO_PUBLISH" == "1" ]]; then
   TAG="v${VERSION}"
@@ -262,11 +285,26 @@ if [[ "$DO_PUBLISH" == "1" ]]; then
     gh release create "$TAG" "$DMG_FILE" "$ZIP_FILE" "$APPCAST_FILE" \
       --repo "$GITHUB_REPO" \
       --title "Steward ${VERSION}" \
-      --notes "Steward ${VERSION} — Self-contained signed macOS app with Sparkle auto-updates, Memory Guardian watchdog, and mobile PWA."
+      --notes "Steward ${VERSION} — Signed & notarized self-contained macOS app with Sparkle auto-updates, Memory Guardian watchdog, and mobile PWA."
   fi
   log_info "Published release ${TAG}: https://github.com/${GITHUB_REPO}/releases/tag/${TAG}"
 else
   log_info "Local release ready (pass --publish to upload DMG, ZIP, and appcast.xml to GitHub Releases)."
+fi
+
+if [[ "$DO_INSTALL" == "1" ]]; then
+  log_info "Installing $DMG_FILE into /Applications/Steward.app..."
+  pkill -f "^/Applications/Steward\.app/Contents/MacOS/Steward$" 2>/dev/null || true
+  sleep 0.4
+  MNT_DIR="/tmp/steward-dmg-install-${VERSION}"
+  rm -rf "$MNT_DIR" && mkdir -p "$MNT_DIR"
+  hdiutil attach -nobrowse -readonly -quiet -mountpoint "$MNT_DIR" "$DMG_FILE"
+  rm -rf /Applications/Steward.app
+  /usr/bin/ditto "$MNT_DIR/Steward.app" /Applications/Steward.app
+  hdiutil detach -quiet "$MNT_DIR" || true
+  rmdir "$MNT_DIR" 2>/dev/null || true
+  open /Applications/Steward.app
+  log_info "Installed and launched /Applications/Steward.app!"
 fi
 
 echo ""
@@ -276,5 +314,6 @@ echo "   App:     $REPO_ROOT/dist/Steward.app"
 echo "   DMG:     $DMG_FILE ($(du -sh "$DMG_FILE" | awk '{print $1}'))"
 echo "   ZIP:     $ZIP_FILE ($(du -sh "$ZIP_FILE" | awk '{print $1}'))"
 echo "   Appcast: $APPCAST_FILE"
+echo "   SHA256:  $(shasum -a 256 "$DMG_FILE" | cut -d' ' -f1)"
 echo "   Log:     $LOG_FILE"
 echo "=================================================================="
