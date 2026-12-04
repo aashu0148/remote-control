@@ -9,6 +9,7 @@
 #
 # Flags:
 #   --version <x.y.z>    Set release version (default: version in package.json)
+#   --bump               Auto-increment the patch version in package.json (e.g. 1.0.0 -> 1.0.1)
 #   --skip-tests         Skip vitest test run
 #   --notarize           Submit to Apple Notary Service (requires NOTARY_PROFILE in Keychain)
 #   --publish            Create/update GitHub Release v<version> with DMG, ZIP, and appcast.xml
@@ -19,6 +20,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 VERSION=""
+AUTO_BUMP=0
 SKIP_TESTS=0
 DO_NOTARIZE=0
 DO_PUBLISH=0
@@ -30,16 +32,21 @@ GITHUB_REPO="${GITHUB_REPO:-aashu0148/remote-control}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version) VERSION="$2"; shift 2 ;;
+    --bump) AUTO_BUMP=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
     --notarize) DO_NOTARIZE=1; shift ;;
     --publish) DO_PUBLISH=1; shift ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
 
 if [[ -z "$VERSION" ]]; then
-  VERSION="$(node -e 'console.log(require("./package.json").version)')"
+  if [[ "$AUTO_BUMP" == "1" ]]; then
+    VERSION="$(node -e 'const [a,b,c] = require("./package.json").version.split(".").map(Number); console.log(`${a}.${b}.${(c||0)+1}`)')"
+  else
+    VERSION="$(node -e 'console.log(require("./package.json").version)')"
+  fi
 fi
 BUILD_NUMBER="$(date +%Y%m%d%H%M)"
 
@@ -96,13 +103,15 @@ fi
 SPARKLE_PUBLIC_ED_KEY=""
 if [[ -x "$SPARKLE_DIR/bin/generate_keys" ]]; then
   KEY_OUT="$("$SPARKLE_DIR/bin/generate_keys" -p 2>/dev/null || true)"
-  if [[ -z "$KEY_OUT" ]]; then
+  CANDIDATE="$(echo "$KEY_OUT" | tail -n1 | tr -d '[:space:]')"
+  if [[ ! "$CANDIDATE" =~ ^[A-Za-z0-9+/=]{40,}$ ]]; then
     log_info "No Sparkle EdDSA key in Keychain yet — generating one now..."
     "$SPARKLE_DIR/bin/generate_keys" >/dev/null 2>&1 || true
     KEY_OUT="$("$SPARKLE_DIR/bin/generate_keys" -p 2>/dev/null || true)"
+    CANDIDATE="$(echo "$KEY_OUT" | tail -n1 | tr -d '[:space:]')"
   fi
-  SPARKLE_PUBLIC_ED_KEY="$(echo "$KEY_OUT" | tail -n1 | tr -d '[:space:]')"
-  if [[ -n "$SPARKLE_PUBLIC_ED_KEY" ]]; then
+  if [[ "$CANDIDATE" =~ ^[A-Za-z0-9+/=]{40,}$ ]]; then
+    SPARKLE_PUBLIC_ED_KEY="$CANDIDATE"
     log_info "Sparkle EdDSA public key loaded from Keychain (${SPARKLE_PUBLIC_ED_KEY:0:14}…)"
   else
     log_info "Warning: Could not read Sparkle EdDSA public key from Keychain."

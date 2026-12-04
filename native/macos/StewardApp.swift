@@ -170,12 +170,6 @@ func makeCurvyMenuBarIcon(active: Bool) -> NSImage {
             controlPoint2: NSPoint(x: 10.5, y: 13.8)
         )
         sub.stroke()
-
-        // Tiny solid dot when Steward is actively running
-        if active {
-            let dot = NSBezierPath(ovalIn: NSRect(x: 13.6, y: 12.6, width: 3.2, height: 3.2))
-            dot.fill()
-        }
         return true
     }
     image.isTemplate = true
@@ -207,7 +201,6 @@ final class StewardStore: ObservableObject {
     @Published var pairingCode: String = ""
     @Published var hostRunning: Bool = false
     @Published var watchdogRunning: Bool = false
-    @Published var showFloatingBanner: Bool = true
 
     // Tailscale state (managed directly inside Steward.app)
     @Published var tailscaleBin: String?
@@ -326,21 +319,6 @@ final class StewardStore: ObservableObject {
             self?.stopChildProcesses()
             NSApp.terminate(nil)
         }
-    }
-
-    /// Cleanly relaunches Steward.app so macOS TCC picks up newly granted Screen Recording / Accessibility permissions.
-    func relaunchApp() {
-        isQuitting = true
-        pollTimer?.invalidate()
-        permTimer?.invalidate()
-        tsTimer?.invalidate()
-        stopChildProcesses()
-        let appPath = Bundle.main.bundlePath
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", "sleep 0.35 && open -n \"\(appPath)\""]
-        try? task.run()
-        NSApp.terminate(nil)
     }
 
     func stopChildProcesses() {
@@ -1089,8 +1067,8 @@ struct TopNudgesView: View {
                             store.requestScreenRecordingPermission()
                         }
                     }
-                    ShadcnPillButton(title: "Relaunch", icon: "arrow.clockwise") {
-                        store.relaunchApp()
+                    ShadcnPillButton(title: "Refresh", icon: "arrow.clockwise") {
+                        store.refreshPermissionsAndTools()
                     }
                 }
                 .padding(.horizontal, 16)
@@ -1352,11 +1330,6 @@ struct DashboardView: View {
                                     highlight: true
                                 )
                             }
-                            Toggle("Show floating \"Steward has control\" banner", isOn: $store.showFloatingBanner)
-                                .toggleStyle(.switch)
-                                .font(.system(size: 12))
-                                .foregroundColor(.white.opacity(0.75))
-                                .onChange(of: store.showFloatingBanner) { _, _ in store.onBannerSync?() }
                         }
                     }
                 }
@@ -1457,23 +1430,8 @@ struct PermissionsTabView: View {
                             .foregroundColor(.white.opacity(0.55))
                     }
                     Spacer()
-                    if !store.allPermissionsGranted {
-                        ShadcnPillButton(title: "Relaunch Steward", icon: "arrow.clockwise", prominent: true) {
-                            store.relaunchApp()
-                        }
-                    }
-                }
-
-                if !store.allPermissionsGranted {
-                    StewardCard {
-                        HStack(spacing: 12) {
-                            Image(systemName: "info.circle.fill")
-                                .foregroundColor(Theme.accent)
-                                .font(.system(size: 16))
-                            Text("macOS note: Screen Recording (and Accessibility after a fresh app rebuild) only activates after clicking Relaunch Steward — or toggling Steward off & back on inside System Settings.")
-                                .font(.system(size: 12))
-                                .foregroundColor(.white.opacity(0.75))
-                        }
+                    ShadcnPillButton(title: "Refresh", icon: "arrow.clockwise") {
+                        store.refreshPermissionsAndTools()
                     }
                 }
 
@@ -1892,17 +1850,15 @@ struct MainContentView: View {
     }
 }
 
-// MARK: - AppKit Delegate (Window + Curvy Menu Bar Icon + Floating Banner)
+// MARK: - AppKit Delegate (Window + Curvy Menu Bar Icon with Live Status Dot)
 
 @MainActor
 final class StewardAppDelegate: NSObject, NSApplicationDelegate {
     private let store = StewardStore()
     private var mainWindow: NSWindow!
-    private var bannerPanel: NSPanel!
-    private var bannerDot: NSView!
-    private var bannerLabel: NSTextField!
-    private var bannerToggleBtn: NSButton!
     private var statusItem: NSStatusItem!
+    private var statusDotView: NSView?
+    private var menuStatusItem: NSMenuItem!
     private var menuToggleItem: NSMenuItem!
     private var menuTsItem: NSMenuItem!
     private var menuPairItem: NSMenuItem!
@@ -1915,17 +1871,16 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
         updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
 #endif
         setupMainWindow()
-        setupFloatingBanner()
         setupMenuBar()
 
         store.onBannerSync = { [weak self] in
-            self?.syncBannerAndMenu()
+            self?.syncStatusAndMenu()
         }
         store.onCheckForUpdates = { [weak self] in
             self?.onCheckForUpdates()
         }
         store.start()
-        syncBannerAndMenu()
+        syncStatusAndMenu()
         showMainWindow()
     }
 
@@ -1952,75 +1907,35 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
         mainWindow.center()
     }
 
-    private func setupFloatingBanner() {
-        let width: CGFloat = 420
-        let height: CGFloat = 38
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-
-        bannerPanel = NSPanel(
-            contentRect: NSRect(x: screenFrame.midX - width / 2, y: screenFrame.maxY - height - 8, width: width, height: height),
-            styleMask: [.nonactivatingPanel, .borderless],
-            backing: .buffered,
-            defer: false
-        )
-        bannerPanel.level = .floating
-        bannerPanel.isOpaque = false
-        bannerPanel.backgroundColor = .clear
-        bannerPanel.hasShadow = true
-        bannerPanel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-        bannerPanel.isMovableByWindowBackground = true
-
-        let container = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        container.material = .hudWindow
-        container.blendingMode = .behindWindow
-        container.state = .active
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 19
-        container.layer?.borderWidth = 1
-        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.15).cgColor
-
-        bannerDot = NSView(frame: NSRect(x: 14, y: 14, width: 10, height: 10))
-        bannerDot.wantsLayer = true
-        bannerDot.layer?.cornerRadius = 5
-        bannerDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-
-        bannerLabel = NSTextField(labelWithString: "Permissions required")
-        bannerLabel.frame = NSRect(x: 32, y: 9, width: 205, height: 20)
-        bannerLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-        bannerLabel.textColor = .white
-
-        bannerToggleBtn = NSButton(title: "Setup", target: self, action: #selector(onToggleControl))
-        bannerToggleBtn.frame = NSRect(x: 241, y: 6, width: 76, height: 26)
-        bannerToggleBtn.bezelStyle = .rounded
-        bannerToggleBtn.controlSize = .small
-
-        let openBtn = NSButton(title: "Open", target: self, action: #selector(showMainWindow))
-        openBtn.frame = NSRect(x: 321, y: 6, width: 42, height: 26)
-        openBtn.bezelStyle = .rounded
-        openBtn.controlSize = .small
-
-        let quitBtn = NSButton(title: "Quit", target: self, action: #selector(onQuit))
-        quitBtn.frame = NSRect(x: 367, y: 6, width: 44, height: 26)
-        quitBtn.bezelStyle = .rounded
-        quitBtn.controlSize = .small
-
-        container.addSubview(bannerDot)
-        container.addSubview(bannerLabel)
-        container.addSubview(bannerToggleBtn)
-        container.addSubview(openBtn)
-        container.addSubview(quitBtn)
-
-        bannerPanel.contentView = container
-        bannerPanel.orderFrontRegardless()
-    }
-
     private func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.title = ""
-        statusItem.button?.image = makeCurvyMenuBarIcon(active: false)
-        statusItem.button?.toolTip = "Steward"
+        if let btn = statusItem.button {
+            btn.title = ""
+            btn.image = makeCurvyMenuBarIcon(active: false)
+            btn.toolTip = "Steward"
+
+            let dot = NSView()
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = 3.25
+            dot.layer?.backgroundColor = NSColor.systemYellow.cgColor
+            dot.layer?.borderWidth = 0.75
+            dot.layer?.borderColor = NSColor.black.withAlphaComponent(0.45).cgColor
+            btn.addSubview(dot)
+            NSLayoutConstraint.activate([
+                dot.widthAnchor.constraint(equalToConstant: 6.5),
+                dot.heightAnchor.constraint(equalToConstant: 6.5),
+                dot.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -3.5),
+                dot.bottomAnchor.constraint(equalTo: btn.bottomAnchor, constant: -3.0),
+            ])
+            statusDotView = dot
+        }
 
         let menu = NSMenu()
+        menuStatusItem = NSMenuItem(title: "Status: Checking…", action: nil, keyEquivalent: "")
+        menuStatusItem.isEnabled = false
+        menu.addItem(menuStatusItem)
+        menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Open Steward", action: #selector(showMainWindow), keyEquivalent: "o"))
         menuToggleItem = NSMenuItem(title: "Permissions Required…", action: #selector(onToggleControl), keyEquivalent: "p")
         menu.addItem(menuToggleItem)
@@ -2034,7 +1949,7 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
-    private func syncBannerAndMenu() {
+    private func syncStatusAndMenu() {
         let permsOk = store.allPermissionsGranted
         let state = store.control?.state ?? "paused"
         let human = store.control?.humanActive ?? false
@@ -2042,33 +1957,39 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
 
         statusItem.button?.image = makeCurvyMenuBarIcon(active: isActive)
 
-        if store.showFloatingBanner {
-            bannerPanel.orderFrontRegardless()
-        } else {
-            bannerPanel.orderOut(nil)
-        }
-
+        let dotColor: NSColor
         if !permsOk {
-            bannerDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-            bannerLabel.stringValue = "Steward needs permissions"
-            bannerToggleBtn.title = "Grant"
+            dotColor = NSColor.systemYellow
+            statusItem.button?.toolTip = "Steward — Permissions Required"
+            menuStatusItem.title = "● Permissions Required"
             menuToggleItem.title = "Grant Permissions to Start…"
+        } else if !store.claudeHealthy {
+            dotColor = NSColor.systemYellow
+            statusItem.button?.toolTip = "Steward — Claude CLI Needs Attention"
+            menuStatusItem.title = "● Claude CLI Issue"
+            menuToggleItem.title = isActive ? "Pause Steward (Read-Only)" : "Resume Steward"
         } else if isActive && human {
-            bannerDot.layer?.backgroundColor = NSColor.systemBlue.cgColor
-            bannerLabel.stringValue = "Steward yielded (you are active)"
-            bannerToggleBtn.title = "Hand Back"
+            dotColor = NSColor.systemBlue
+            statusItem.button?.toolTip = "Steward — Yielded (You Are Active)"
+            menuStatusItem.title = "● Yielded · You are active"
             menuToggleItem.title = "Hand Back Control"
         } else if isActive {
-            bannerDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
-            bannerLabel.stringValue = "Steward has control"
-            bannerToggleBtn.title = "Pause"
+            dotColor = NSColor.systemGreen
+            statusItem.button?.toolTip = "Steward — Active"
+            menuStatusItem.title = "● Active · Steward has control"
             menuToggleItem.title = "Pause Steward (Read-Only)"
+        } else if !store.hostRunning {
+            dotColor = NSColor.systemRed
+            statusItem.button?.toolTip = "Steward — Host Offline"
+            menuStatusItem.title = "● Host Offline"
+            menuToggleItem.title = "Resume Steward"
         } else {
-            bannerDot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-            bannerLabel.stringValue = "Steward paused (read-only)"
-            bannerToggleBtn.title = "Resume"
+            dotColor = NSColor.systemYellow
+            statusItem.button?.toolTip = "Steward — Paused (Read-Only)"
+            menuStatusItem.title = "● Paused · Read-only"
             menuToggleItem.title = "Resume Steward"
         }
+        statusDotView?.layer?.backgroundColor = dotColor.cgColor
 
         menuTsItem.title = store.tailscaleServeEnabled ? "✓ Tailscale HTTPS: ON" : "Tailscale HTTPS: OFF"
         if !store.pairingCode.isEmpty {
