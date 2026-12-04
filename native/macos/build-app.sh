@@ -146,10 +146,26 @@ cat > "$CONTENTS/Info.plist" <<EOF
 EOF
 
 echo "==> Code-signing Steward.app..."
-# Prefer a stable local signing certificate if present (preserves macOS TCC permissions across rebuilds),
-# otherwise fall back to ad-hoc signing with a fixed bundle identifier.
-SIGN_ID="${STEWARD_CODESIGN_IDENTITY:--}"
-codesign --force --deep --identifier com.steward.app --sign "$SIGN_ID" "$APP_DIR"
+# Auto-detect Developer ID Application first, then Apple Development, else ad-hoc ("-")
+if [[ -n "${STEWARD_CODESIGN_IDENTITY:-}" ]]; then
+  SIGN_ID="$STEWARD_CODESIGN_IDENTITY"
+else
+  DETECTED_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Developer ID Application:/ {print $2; exit}' || true)"
+  if [[ -z "$DETECTED_ID" ]]; then
+    DETECTED_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/ {print $2; exit}' || true)"
+  fi
+  SIGN_ID="${DETECTED_ID:--}"
+fi
+
+ENTITLEMENTS="$SCRIPT_DIR/Steward.entitlements"
+if [[ "$SIGN_ID" != "-" ]]; then
+  echo "    Using identity: $SIGN_ID (Hardened Runtime + Timestamp)"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$MACOS_DIR/steward-helper"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP_DIR"
+else
+  echo "    No Apple Developer certificate accessible; falling back to ad-hoc signature."
+  codesign --force --deep --identifier com.steward.app --sign - "$APP_DIR"
+fi
 
 echo ""
 echo "Built 100% self-contained macOS app: $APP_DIR"
