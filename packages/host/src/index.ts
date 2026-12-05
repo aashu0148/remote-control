@@ -5,15 +5,19 @@ import { createStewardHost } from './server.js';
 export * from './config.js';
 export * from './control.js';
 export * from './audit.js';
+export * from './debug-log.js';
 export * from './scripts-runner.js';
+export * from './window-context.js';
 export * from './inventory.js';
 export * from './relay.js';
 export * from './agent.js';
 export * from './evolution.js';
 export * from './scheduler.js';
+export * from './tasks.js';
 export * from './auth.js';
 export * from './push.js';
 export * from './vnc-proxy.js';
+export * from './screen-stream.js';
 export * from './server.js';
 
 async function main(): Promise<void> {

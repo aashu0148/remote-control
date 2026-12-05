@@ -187,7 +187,7 @@ describe('Steward Host End-to-End (Auth, Control States, Glance, Relay, V3 Scree
       expect(resumeRes.body.state).toBe('active');
       expect(resumeRes.body.effectiveActing).toBe(true);
 
-      // J5 / R1 / V3: Active relay succeeds, confirms delivery, and returns before/after screenshots!
+      // J5 / R1 / V3: Active routine relay succeeds & confirms delivery WITHOUT spamming before/after screenshots
       const tRelay = Date.now();
       const relayRes = await request(host.app)
         .post('/api/windows/mac-101/relay')
@@ -196,15 +196,26 @@ describe('Steward Host End-to-End (Auth, Control States, Glance, Relay, V3 Scree
       expect(Date.now() - tRelay).toBeLessThan(3000);
       expect(relayRes.status).toBe(200);
       expect(relayRes.body.delivered).toBe(true);
-      expect(relayRes.body.screenshots.beforeUrl).toMatch(/^\/api\/screenshots\/shot_/);
-      expect(relayRes.body.screenshots.afterUrl).toMatch(/^\/api\/screenshots\/shot_/);
+      expect(relayRes.body.screenshots).toBeUndefined();
+      expect(relayRes.body.screenshotUrl).toBeUndefined();
 
-      // Verify screenshot artifact is actually downloadable
+      // Explicit before/after request DOES capture and return compressed before/after screenshots
+      const relayBeforeAfterRes = await request(host.app)
+        .post('/api/windows/mac-101/relay')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ message: 'patch the test and show before and after screenshots', liveViewActive: false });
+      expect(relayBeforeAfterRes.status).toBe(200);
+      expect(relayBeforeAfterRes.body.delivered).toBe(true);
+      expect(relayBeforeAfterRes.body.screenshots.beforeUrl).toMatch(/^\/api\/screenshots\/shot_.*\.webp$/);
+      expect(relayBeforeAfterRes.body.screenshots.afterUrl).toMatch(/^\/api\/screenshots\/shot_.*\.webp$/);
+
+      // Verify screenshot artifact is actually downloadable with immutable cache header
       const shotRes = await request(host.app)
-        .get(relayRes.body.screenshots.afterUrl)
+        .get(relayBeforeAfterRes.body.screenshots.afterUrl)
         .set('Authorization', `Bearer ${token}`);
       expect(shotRes.status).toBe(200);
-      expect(shotRes.headers['content-type']).toContain('image/png');
+      expect(shotRes.headers['content-type']).toContain('image/webp');
+      expect(shotRes.headers['cache-control']).toContain('immutable');
 
       // Local human input yield (J8 / Control): Steward stops acting when user types/moves mouse at host
       host.control.updateIdleSeconds(0.4, Date.now() + 5000);

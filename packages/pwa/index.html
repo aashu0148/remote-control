@@ -1,18 +1,39 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
-    <meta name="theme-color" content="#0b0f17" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#06080c" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Steward" />
+    <meta name="format-detection" content="telephone=no" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png" />
     <title>Steward</title>
+    <script>
+      (function () {
+        try {
+          var pref = localStorage.getItem('steward.theme');
+          var dark =
+            pref === 'dark' ||
+            (pref !== 'light' &&
+              window.matchMedia &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var root = document.documentElement;
+          root.classList.toggle('dark', dark);
+          root.dataset.theme = dark ? 'dark' : 'light';
+          root.style.colorScheme = dark ? 'dark' : 'light';
+          var tc = document.querySelector('meta[name="theme-color"]');
+          if (tc) tc.setAttribute('content', dark ? '#06080c' : '#f4f6f9');
+          var sb = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+          if (sb) sb.setAttribute('content', dark ? 'black-translucent' : 'default');
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#0b0f17] text-slate-100 antialiased selection:bg-emerald-500/30">
+  <body class="bg-[#f4f6f9] text-slate-900 dark:bg-[#06080c] dark:text-slate-100 antialiased selection:bg-emerald-500/25 dark:selection:bg-emerald-500/30">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

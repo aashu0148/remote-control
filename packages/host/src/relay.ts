@@ -1,12 +1,23 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { ScreenshotPair, StructuredOutput } from '@steward/shared';
+import {
+  isIdeQuickActionKind,
+  type IdeActionKind,
+  type IdeActionResult,
+  type ScreenshotPair,
+  type StewardConfig,
+  type StructuredOutput,
+  type WindowFocusResponse,
+  type WindowFocusVerification,
+} from '@steward/shared';
 import type { AuditAndJournalStore } from './audit.js';
 import type { StewardPaths } from './config.js';
 import type { ControlManager } from './control.js';
 import type { WindowInventory } from './inventory.js';
 import type { ScriptRunner } from './scripts-runner.js';
+
+export type ScreenshotMode = 'none' | 'single' | 'before_after';
 
 export interface RelayResult {
   delivered: boolean;
@@ -15,23 +26,69 @@ export interface RelayResult {
   message: string;
   reply?: StructuredOutput | null;
   screenshots?: ScreenshotPair;
+  screenshotUrl?: string;
   modalHandled?: string;
+}
+
+/**
+ * Detects whether a user's message explicitly requests a screenshot, a before/after
+ * comparison, or explicitly opts out of screenshots.
+ */
+export function detectScreenshotIntent(text: string): ScreenshotMode {
+  const trimmed = text.trim();
+  if (!trimmed) return 'none';
+
+  // Explicit opt-out ("no screenshot", "don't send a screenshot", "without screenshots")
+  if (
+    /\b(?:no|don't|dont|do not|without|skip|never)\s+(?:send|take|attach|include|show)?\s*(?:me\s+)?(?:a\s+|any\s+)?(?:before\s*(?:and|&|\/|\+)\s*after\s+)?(?:screenshots?|screen\s*shots?)\b/i.test(
+      trimmed,
+    )
+  ) {
+    return 'none';
+  }
+
+  // Explicit before/after visual comparison request
+  if (/\b(?:before\s*(?:and|&|\/|\+)\s*after|after\s*(?:and|&|\/)\s*before)\b/i.test(trimmed)) {
+    return 'before_after';
+  }
+
+  // Explicit screenshot / screen-view request
+  if (
+    /\b(?:screenshots?|screen\s*shots?|screen\s*cap|capture\s+(?:the\s+|my\s+|a\s+)?(?:screen|window|desktop)|show\s+(?:me\s+)?(?:the\s+|my\s+)?(?:screen|desktop|window)|send\s+(?:me\s+)?(?:a\s+)?(?:pic|picture|image|snap|snapshot|screenshot)|let\s+me\s+see\s+(?:the\s+|my\s+)?(?:screen|window|desktop)|visual\s+(?:proof|check|confirmation))\b/i.test(
+      trimmed,
+    )
+  ) {
+    return 'single';
+  }
+
+  return 'none';
 }
 
 /**
  * Normalizes natural phone relay phrasing (J5) before typing into the target coding agent:
  * e.g., "tell it to fix the failing login test, and send me a screenshot"
- * -> { cleanMessage: "fix the failing login test", wantsScreenshot: true }
+ * -> { cleanMessage: "fix the failing login test", wantsScreenshot: true, screenshotMode: "single" }
  */
-export function cleanRelayMessage(raw: string): { cleanMessage: string; wantsScreenshot: boolean } {
+export function cleanRelayMessage(raw: string): {
+  cleanMessage: string;
+  wantsScreenshot: boolean;
+  screenshotMode: ScreenshotMode;
+} {
   let text = raw.trim();
-  const wantsScreenshot = /\b(?:and\s+)?(?:send|take|show)(?:\s+me)?\s+(?:a\s+)?screenshot\b/i.test(text);
+  const screenshotMode = detectScreenshotIntent(text);
+  const wantsScreenshot = screenshotMode !== 'none';
   text = text.replace(/^(?:please\s+)?(?:tell|ask)\s+(?:it|them|the agent|claude|codex|antigravity|chatgpt|cursor)\s+to\s+/i, '');
   text = text.replace(/^(?:please\s+)?have\s+it\s+/i, '');
   if (wantsScreenshot) {
-    text = text.replace(/[,.;]?\s*\b(?:and\s+)?(?:send|take|show)(?:\s+me)?\s+(?:a\s+)?screenshot\b\.?/gi, '').trim();
+    text = text
+      .replace(
+        /[,.;]?\s*\b(?:and\s+|with\s+)?(?:send|take|show|include|attach)(?:\s+me)?\s+(?:a\s+)?(?:before\s*(?:and|&|\/|\+)\s*after\s+)?screenshots?\b\.?/gi,
+        '',
+      )
+      .replace(/[,.;]?\s*\b(?:and\s+|with\s+)?before\s*(?:and|&|\/|\+)\s*after(?:\s+screenshots?)?\b\.?/gi, '')
+      .trim();
   }
-  return { cleanMessage: text || raw.trim(), wantsScreenshot };
+  return { cleanMessage: text || raw.trim(), wantsScreenshot, screenshotMode };
 }
 
 export class RelayEngine {
@@ -40,6 +97,7 @@ export class RelayEngine {
   private readonly inventory: WindowInventory;
   private readonly control: ControlManager;
   private readonly store: AuditAndJournalStore;
+  private readonly getScreenshotConfig?: () => StewardConfig['screenshots'];
 
   constructor(
     paths: StewardPaths,
@@ -47,25 +105,351 @@ export class RelayEngine {
     inventory: WindowInventory,
     control: ControlManager,
     store: AuditAndJournalStore,
+    getScreenshotConfig?: () => StewardConfig['screenshots'],
   ) {
     this.paths = paths;
     this.runner = runner;
     this.inventory = inventory;
     this.control = control;
     this.store = store;
+    this.getScreenshotConfig = getScreenshotConfig;
   }
 
-  public async takeScreenshot(windowId?: string): Promise<{ filename: string; url: string; filePath: string }> {
+  public async takeScreenshot(
+    windowId?: string,
+    opts?: { format?: 'auto' | 'webp' | 'jpeg' | 'png'; maxDimension?: number; quality?: number; autoFocus?: boolean },
+  ): Promise<{ filename: string; url: string; filePath: string; windowId?: string; focused?: boolean }> {
     await fs.mkdir(this.paths.screenshotsDir, { recursive: true });
-    const filename = `shot_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.png`;
-    const filePath = path.join(this.paths.screenshotsDir, filename);
-    const args = windowId ? [filePath, windowId] : [filePath];
-    await this.runner.runOsScript('screenshot', args, 10000);
+    const cfg = this.getScreenshotConfig?.() ?? { format: 'auto', maxDimension: 1600, quality: 80 };
+    const format = opts?.format ?? cfg.format ?? 'auto';
+    const maxDimension = opts?.maxDimension ?? cfg.maxDimension ?? 1600;
+    const quality = opts?.quality ?? cfg.quality ?? 80;
+    const ext = format === 'png' ? 'png' : format === 'jpeg' ? 'jpg' : 'webp';
+    const targetWinId = windowId && windowId !== 'fullscreen' ? windowId : undefined;
+    let focusedByUs = false;
+
+    if (targetWinId && opts?.autoFocus !== false) {
+      const win = await this.inventory.resolveWindow(targetWinId);
+      if (win && (win.onCurrentSpace === false || win.minimized)) {
+        if (this.control.getStatus().effectiveActing) {
+          const focusRes = await this.focusWindow(targetWinId, {
+            captureScreenshot: false,
+            readOutput: false,
+            actor: 'phone',
+          });
+          if (!focusRes.verified) {
+            throw new Error(
+              focusRes.error ||
+                `Could not switch to ${win.app} on another Desktop before capturing its screenshot.`,
+            );
+          }
+          focusedByUs = true;
+        }
+      }
+    }
+
+    const requestedName = `shot_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.${ext}`;
+    const requestedPath = path.join(this.paths.screenshotsDir, requestedName);
+    const args = [requestedPath, targetWinId ?? '', String(maxDimension), String(quality)];
+    let rawOut: string;
+    try {
+      rawOut = await this.runner.runOsScript('screenshot', args, 10000);
+    } catch (err) {
+      if (targetWinId) {
+        const win = this.inventory.getWindow(targetWinId);
+        const appLabel = win?.app ?? targetWinId;
+        if (win && (win.onCurrentSpace === false || win.minimized) && !this.control.getStatus().effectiveActing) {
+          throw new Error(
+            `${appLabel} is on another macOS Desktop or minimized while Steward is paused. Resume Steward to switch to it and capture its screenshot.`,
+          );
+        }
+        throw new Error(
+          err instanceof Error && err.message
+            ? `Screenshot of ${appLabel} failed: ${err.message}`
+            : `Could not capture ${appLabel} (${targetWinId}).`,
+        );
+      }
+      throw err;
+    }
+
+    // The OS screenshot script echoes the actual written path (e.g. if .webp fell back to .jpg)
+    const returnedPath = rawOut.split('\n').pop()?.trim() || requestedPath;
+    const resolvedDir = path.resolve(this.paths.screenshotsDir);
+    const resolvedReturned = path.resolve(returnedPath);
+    const filePath = resolvedReturned.startsWith(resolvedDir + path.sep) ? resolvedReturned : requestedPath;
+    const filename = path.basename(filePath);
     return {
       filename,
       url: `/api/screenshots/${filename}`,
       filePath,
+      windowId: targetWinId,
+      focused: focusedByUs || this.inventory.getWindow(targetWinId ?? '')?.focused,
     };
+  }
+
+  /**
+   * Switches macOS focus to the exact target window (including across Spaces/Desktops and unminimizing),
+   * verifies that the target app/window is genuinely frontmost and on the current Space, refreshes
+   * window inventory, and optionally captures a verified screenshot + latest output of THAT window.
+   */
+  public async focusWindow(
+    windowId: string,
+    options: {
+      captureScreenshot?: boolean;
+      readOutput?: boolean;
+      actor?: 'phone' | 'agent';
+    } = {},
+  ): Promise<WindowFocusResponse> {
+    this.control.assertCanAct();
+    const win = await this.inventory.resolveWindow(windowId);
+    if (!win) {
+      throw new Error(`Window ${windowId} not found (it may have been closed).`);
+    }
+
+    let raw = '';
+    let scriptError: string | undefined;
+    try {
+      raw = await this.runner.runOsScript(
+        'focus-window',
+        [String(win.pid), win.app, win.id, win.bundleId ?? ''],
+        10000,
+      );
+    } catch (err) {
+      const execErr = err as { stdout?: string; stderr?: string; message?: string };
+      raw = (execErr.stdout ?? '').trim();
+      scriptError = (execErr.stderr ?? execErr.message ?? 'Focus command failed').trim();
+    }
+
+    let focusInfo: WindowFocusVerification | undefined;
+    if (raw) {
+      try {
+        const lastLine = raw.split('\n').filter((l) => l.trim().startsWith('{')).pop() ?? raw;
+        focusInfo = JSON.parse(lastLine) as WindowFocusVerification;
+      } catch {
+        // non-JSON output from older or mocked script
+      }
+    }
+
+    // Refresh window inventory right after focus so Glance reflects the real live focused/space state
+    await this.inventory.refresh(false);
+    const updatedWin = this.inventory.getWindow(win.id) ?? win;
+
+    // Strict verification:
+    // - If focus script returned explicit verified/focused flags, honor them AND cross-check inventory
+    // - If focus script returned empty/{} (e.g. simple mock), check live inventory focused state
+    const helperReportedFalse = focusInfo ? focusInfo.verified === false || focusInfo.focused === false : false;
+    const helperReportedTrue = focusInfo ? focusInfo.verified === true && focusInfo.focused === true : false;
+    const inventoryConfirms =
+      updatedWin.focused === true &&
+      updatedWin.onCurrentSpace !== false &&
+      updatedWin.minimized !== true;
+
+    const verified = !helperReportedFalse && (helperReportedTrue || (!scriptError && inventoryConfirms));
+
+    if (!verified) {
+      const frontApp = focusInfo?.frontmostApp || this.inventory.getWindows().find((w) => w.focused)?.app;
+      const reasonDetail = focusInfo?.reason
+        ? ` (${focusInfo.reason.replace(/_/g, ' ')})`
+        : frontApp && frontApp !== win.app
+          ? ` (frontmost window is still ${frontApp})`
+          : scriptError
+            ? ` (${scriptError})`
+            : '';
+      const errorMsg = `Could not switch to ${win.app}${reasonDetail}.`;
+
+      await this.store.logAudit({
+        actor: options.actor ?? 'phone',
+        action: 'focus_window',
+        target: `${win.app} — ${win.title}`,
+        summary: errorMsg,
+        details: { windowId: win.id, pid: win.pid, focusInfo },
+        outcome: 'error',
+        controlState: this.control.getState(),
+      });
+
+      return {
+        ok: false,
+        focused: false,
+        verified: false,
+        window: updatedWin,
+        focus: focusInfo ?? {
+          focused: false,
+          verified: false,
+          targetPid: win.pid,
+          targetWindowId: win.id,
+          frontmostApp: frontApp,
+          reason: scriptError || 'focus_not_verified',
+        },
+        error: errorMsg,
+      };
+    }
+
+    let screenshotUrl: string | undefined;
+    let screenshotError: string | undefined;
+    if (options.captureScreenshot) {
+      try {
+        const shot = await this.takeScreenshot(win.id, { autoFocus: false });
+        screenshotUrl = shot.url;
+      } catch (err) {
+        screenshotError = err instanceof Error ? err.message : 'Screenshot failed after switching window';
+      }
+    }
+
+    let output: StructuredOutput | null | undefined;
+    if (options.readOutput) {
+      output = await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null);
+    }
+
+    await this.store.logAudit({
+      actor: options.actor ?? 'phone',
+      action: 'focus_window',
+      target: `${updatedWin.app} — ${updatedWin.title}`,
+      summary: `Switched focus to ${updatedWin.app} (${updatedWin.title})`,
+      details: { windowId: updatedWin.id, pid: updatedWin.pid, verified: true, hasScreenshot: Boolean(screenshotUrl) },
+      outcome: 'ok',
+      controlState: this.control.getState(),
+      screenshots: screenshotUrl ? { afterUrl: screenshotUrl, capturedAt: new Date().toISOString() } : undefined,
+    });
+
+    return {
+      ok: true,
+      focused: true,
+      verified: true,
+      window: updatedWin,
+      screenshotUrl,
+      screenshotError,
+      output,
+      focus: focusInfo ?? {
+        focused: true,
+        verified: true,
+        targetPid: updatedWin.pid,
+        targetWindowId: updatedWin.id,
+        onCurrentSpace: true,
+        minimized: false,
+        windowTitle: updatedWin.title,
+      },
+    };
+  }
+
+  /**
+   * Executes a direct per-app IDE quick action (new-chat, list-chats, switch-chat, send-message, read-reply)
+   * using scripts/steward-os.sh ide-action (NO AI agent!). Verifies the action succeeded, captures a fresh
+   * verified window screenshot & output, and logs the action to the audit log.
+   */
+  public async runIdeQuickAction(
+    windowId: string,
+    params: {
+      action: IdeActionKind;
+      panel?: string;
+      chatTitle?: string;
+      chatIndex?: number;
+      message?: string;
+      captureScreenshot?: boolean;
+      actor?: 'phone' | 'agent';
+    },
+  ): Promise<IdeActionResult> {
+    const isReadOnly = params.action === 'read-reply';
+    if (!isReadOnly) {
+      this.control.assertCanAct();
+    }
+
+    const win = await this.inventory.resolveWindow(windowId);
+    if (!win) {
+      throw new Error(`Window ${windowId} not found (it may have been closed).`);
+    }
+
+    if (!isIdeQuickActionKind(win.agentKind)) {
+      return {
+        ok: false,
+        verified: false,
+        action: params.action,
+        adapter: win.agentKind,
+        windowId: win.id,
+        app: win.app,
+        error: `IDE quick actions are not available for ${win.app}.`,
+      };
+    }
+
+    const extra: Record<string, unknown> = {};
+    if (params.panel) extra.panel = params.panel;
+    if (params.chatTitle !== undefined) extra.chatTitle = params.chatTitle;
+    if (params.chatIndex !== undefined) extra.chatIndex = params.chatIndex;
+    if (params.message !== undefined) extra.message = params.message;
+
+    let raw = '';
+    let execErrMsg: string | undefined;
+    try {
+      raw = await this.runner.runOsScript(
+        'ide-action',
+        [params.action, win.agentKind, String(win.pid), win.app, win.id, win.bundleId ?? '', JSON.stringify(extra)],
+        20000,
+      );
+    } catch (err) {
+      const execErr = err as { stdout?: string; stderr?: string; message?: string };
+      raw = (execErr.stdout ?? '').trim();
+      execErrMsg = (execErr.stderr ?? execErr.message ?? 'IDE action failed').trim();
+    }
+
+    let parsed: IdeActionResult;
+    try {
+      const jsonLine = raw.split('\n').filter((l) => l.trim().startsWith('{')).pop() ?? raw;
+      parsed = JSON.parse(jsonLine) as IdeActionResult;
+    } catch {
+      parsed = {
+        ok: false,
+        verified: false,
+        action: params.action,
+        adapter: win.agentKind,
+        windowId: win.id,
+        app: win.app,
+        error: execErrMsg || `IDE action "${params.action}" returned invalid response.`,
+      };
+    }
+
+    // Refresh window inventory after mutating IDE actions so window title & focused state stay fresh
+    if (!isReadOnly) {
+      await this.inventory.refresh(false).catch(() => undefined);
+    }
+
+    // Read updated window output (zero-OCR fast read)
+    const output = await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null);
+
+    // Capture a fresh verified screenshot of THAT exact window so the phone immediately sees the result
+    let screenshotUrl: string | undefined;
+    if (params.captureScreenshot !== false) {
+      const shot = await this.takeScreenshot(win.id, { autoFocus: false }).catch(() => null);
+      screenshotUrl = shot?.url;
+    }
+
+    const finalResult: IdeActionResult = {
+      ...parsed,
+      windowId: win.id,
+      app: win.app,
+      screenshotUrl: screenshotUrl ?? parsed.screenshotUrl,
+      output,
+    };
+
+    await this.store.logAudit({
+      actor: params.actor ?? 'phone',
+      action: `ide_${params.action.replace(/-/g, '_')}`,
+      target: `${win.app} — ${win.title}`,
+      summary: finalResult.ok && finalResult.verified
+        ? finalResult.detail || `IDE ${params.action} succeeded in ${win.app}`
+        : finalResult.error || `IDE ${params.action} failed in ${win.app}`,
+      details: {
+        windowId: win.id,
+        adapter: finalResult.adapter,
+        panel: finalResult.panel,
+        verified: finalResult.verified,
+        buttonClicked: finalResult.buttonClicked,
+        selectedChat: finalResult.selectedChat,
+      },
+      outcome: finalResult.ok && finalResult.verified ? 'ok' : 'error',
+      controlState: this.control.getState(),
+      screenshots: screenshotUrl ? { afterUrl: screenshotUrl, capturedAt: new Date().toISOString() } : undefined,
+    });
+
+    return finalResult;
   }
 
   /**
@@ -75,7 +459,9 @@ export class RelayEngine {
    * 3) Holds & reports sensitive login/password/keychain prompts (never auto-bypasses credentials).
    * 4) Dismisses benign update/info/permission dialogs via Escape/click and logs exactly what was done.
    */
-  private async handleBlockingModalIfPresent(windowId: string): Promise<string | undefined> {
+  private async handleBlockingModalIfPresent(
+    windowId: string,
+  ): Promise<{ note: string; screenshots?: ScreenshotPair } | undefined> {
     const dialogs = [...this.inventory.getDialogs(windowId)];
     const systemModalWin = this.inventory
       .getWindows()
@@ -94,6 +480,7 @@ export class RelayEngine {
 
     const joined = `${dialogs.join(', ')} ${ocrSnippet}`.trim();
     if (/\b(password|sign in|log in|keychain|touch id|authenticate|passphrase|2fa|two-factor)\b/i.test(joined)) {
+      const screenshots = modalShot ? { beforeUrl: modalShot.url, capturedAt: new Date().toISOString() } : undefined;
       await this.store.logAudit({
         actor: 'agent',
         action: 'modal_sensitive_blocked',
@@ -101,9 +488,12 @@ export class RelayEngine {
         summary: `Sensitive auth/login modal detected (${dialogs.join(', ')}) — paused for user`,
         outcome: 'blocked',
         controlState: this.control.getState(),
-        screenshots: modalShot ? { beforeUrl: modalShot.url, capturedAt: new Date().toISOString() } : undefined,
+        screenshots,
       });
-      return `Blocked by sensitive login/auth dialog (${dialogs.join(', ')}) — user action required via Live View or at the host.`;
+      return {
+        note: `Blocked by sensitive login/auth dialog (${dialogs.join(', ')}) — user action required via Live View or at the host.`,
+        screenshots,
+      };
     }
 
     const targetWin = systemModalWin ?? this.inventory.getWindow(windowId);
@@ -130,6 +520,10 @@ export class RelayEngine {
         clickedMethod = `Escape/click at (${clickX}, ${clickY})`;
       }
       const afterShot = await this.takeScreenshot(targetWin.id).catch(() => null);
+      const screenshots =
+        modalShot || afterShot
+          ? { beforeUrl: modalShot?.url, afterUrl: afterShot?.url, capturedAt: new Date().toISOString() }
+          : undefined;
       await this.store.logAudit({
         actor: 'agent',
         action: 'modal_fallback_click',
@@ -137,12 +531,12 @@ export class RelayEngine {
         summary: `Dismissed unexpected dialog "${dialogs.join(', ')}" via ${clickedMethod}`,
         outcome: 'ok',
         controlState: this.control.getState(),
-        screenshots:
-          modalShot || afterShot
-            ? { beforeUrl: modalShot?.url, afterUrl: afterShot?.url, capturedAt: new Date().toISOString() }
-            : undefined,
+        screenshots,
       });
-      return `Detected and dismissed unexpected dialog (${dialogs.join(', ')}) — ${clickedMethod}`;
+      return {
+        note: `Detected and dismissed unexpected dialog (${dialogs.join(', ')}) — ${clickedMethod}`,
+        screenshots,
+      };
     }
     return undefined;
   }
@@ -150,7 +544,11 @@ export class RelayEngine {
   public async relayToWindow(
     windowId: string,
     message: string,
-    options: { liveViewActive?: boolean; actor?: 'phone' | 'agent' | 'watchdog' | 'scheduler' } = {},
+    options: {
+      liveViewActive?: boolean;
+      actor?: 'phone' | 'agent' | 'watchdog' | 'scheduler';
+      screenshotMode?: 'auto' | ScreenshotMode;
+    } = {},
   ): Promise<RelayResult> {
     this.control.assertCanAct();
     const win = this.inventory.getWindow(windowId);
@@ -159,22 +557,31 @@ export class RelayEngine {
     }
 
     const liveViewActive = Boolean(options.liveViewActive);
+    const { cleanMessage, screenshotMode: detectedMode } = cleanRelayMessage(message);
+    const requestedMode: ScreenshotMode =
+      options.screenshotMode && options.screenshotMode !== 'auto'
+        ? options.screenshotMode
+        : detectedMode;
+
     let beforeUrl: string | undefined;
     let afterUrl: string | undefined;
 
-    // V3: capture before screenshot when live view is off
-    if (!liveViewActive) {
+    // Only capture a "before" screenshot when explicitly asked for before/after comparison
+    if (!liveViewActive && requestedMode === 'before_after') {
       const before = await this.takeScreenshot(win.id).catch(() => null);
       beforeUrl = before?.url;
     }
 
     const beforeOut = await this.inventory.readWindowOutput(win.id).catch(() => null);
-    const modalHandled = await this.handleBlockingModalIfPresent(win.id);
+    const modalResult = await this.handleBlockingModalIfPresent(win.id);
+    const modalHandled = modalResult?.note;
 
-    const { cleanMessage } = cleanRelayMessage(message);
-
-    // Dispatch relay script (focus -> focus-chat-input -> paste/type -> Enter)
-    await this.runner.runOsScript('relay-message', [String(win.pid), win.app, cleanMessage], 12000);
+    // Dispatch relay script (focus exact window -> focus-chat-input -> paste/type -> Enter)
+    await this.runner.runOsScript(
+      'relay-message',
+      [String(win.pid), win.app, cleanMessage, win.id, win.bundleId ?? ''],
+      12000,
+    );
 
     // Wait briefly for target app to accept input & reflect delivery
     await new Promise((r) => setTimeout(r, 450));
@@ -188,13 +595,28 @@ export class RelayEngine {
       beforeOut.contentHash !== afterOut.contentHash ||
       afterOut.rawText.toLowerCase().includes(snippet);
 
+    let screenshots: ScreenshotPair | undefined;
+    let screenshotUrl: string | undefined;
+
     if (!liveViewActive) {
-      const after = await this.takeScreenshot(win.id).catch(() => null);
-      afterUrl = after?.url;
+      if (requestedMode === 'before_after') {
+        const after = await this.takeScreenshot(win.id).catch(() => null);
+        afterUrl = after?.url;
+        if (beforeUrl || afterUrl) {
+          screenshots = { beforeUrl, afterUrl, capturedAt: new Date().toISOString() };
+        }
+      } else if (modalResult?.screenshots) {
+        // Unexpected modal/auth dialog encountered — visual evidence is necessary
+        screenshots = modalResult.screenshots;
+      } else if (requestedMode === 'single' || !delivered) {
+        // User explicitly asked for a screenshot, or delivery couldn't be confirmed via text
+        const after = await this.takeScreenshot(win.id).catch(() => null);
+        screenshotUrl = after?.url;
+      }
     }
 
-    const screenshots: ScreenshotPair | undefined =
-      beforeUrl || afterUrl ? { beforeUrl, afterUrl, capturedAt: new Date().toISOString() } : undefined;
+    const auditScreenshots: ScreenshotPair | undefined =
+      screenshots ?? (screenshotUrl ? { afterUrl: screenshotUrl, capturedAt: new Date().toISOString() } : undefined);
 
     await this.store.logAudit({
       actor: options.actor ?? 'phone',
@@ -204,7 +626,7 @@ export class RelayEngine {
       details: { windowId: win.id, pid: win.pid, delivered, modalHandled },
       outcome: 'ok',
       controlState: this.control.getState(),
-      screenshots,
+      screenshots: auditScreenshots,
     });
 
     await this.store.logJournal({
@@ -227,6 +649,7 @@ export class RelayEngine {
       message,
       reply: afterOut,
       screenshots,
+      screenshotUrl,
       modalHandled,
     };
   }
@@ -284,13 +707,14 @@ export class RelayEngine {
   public async openApp(
     appName: string,
     folderPath?: string,
-    options: { liveViewActive?: boolean; actor?: 'phone' | 'agent' } = {},
-  ): Promise<{ opened: boolean; screenshots?: ScreenshotPair }> {
+    options: { liveViewActive?: boolean; actor?: 'phone' | 'agent'; screenshotMode?: ScreenshotMode } = {},
+  ): Promise<{ opened: boolean; screenshots?: ScreenshotPair; screenshotUrl?: string }> {
     this.control.assertCanAct();
+    const screenshotMode = options.screenshotMode ?? 'none';
     let beforeUrl: string | undefined;
     let afterUrl: string | undefined;
 
-    if (!options.liveViewActive) {
+    if (!options.liveViewActive && screenshotMode === 'before_after') {
       beforeUrl = (await this.takeScreenshot().catch(() => null))?.url;
     }
 
@@ -299,12 +723,19 @@ export class RelayEngine {
     await new Promise((r) => setTimeout(r, 700));
     await this.inventory.refresh(false);
 
-    if (!options.liveViewActive) {
-      afterUrl = (await this.takeScreenshot().catch(() => null))?.url;
-    }
+    let screenshots: ScreenshotPair | undefined;
+    let screenshotUrl: string | undefined;
 
-    const screenshots: ScreenshotPair | undefined =
-      beforeUrl || afterUrl ? { beforeUrl, afterUrl, capturedAt: new Date().toISOString() } : undefined;
+    if (!options.liveViewActive) {
+      if (screenshotMode === 'before_after') {
+        afterUrl = (await this.takeScreenshot().catch(() => null))?.url;
+        if (beforeUrl || afterUrl) {
+          screenshots = { beforeUrl, afterUrl, capturedAt: new Date().toISOString() };
+        }
+      } else if (screenshotMode === 'single') {
+        screenshotUrl = (await this.takeScreenshot().catch(() => null))?.url;
+      }
+    }
 
     if (folderPath) {
       const projectName = path.basename(folderPath.replace(/\/+$/, '')) || folderPath;
@@ -319,7 +750,8 @@ export class RelayEngine {
       summary: folderPath ? `Opened ${appName} on ${folderPath}` : `Opened ${appName}`,
       outcome: 'ok',
       controlState: this.control.getState(),
-      screenshots,
+      screenshots:
+        screenshots ?? (screenshotUrl ? { afterUrl: screenshotUrl, capturedAt: new Date().toISOString() } : undefined),
     });
 
     await this.store.logJournal({
@@ -334,19 +766,20 @@ export class RelayEngine {
     });
 
     await this.store.appendWorkingMemory(`Opened ${appName}${folderPath ? ` on ${folderPath}` : ''}`);
-    return { opened: true, screenshots };
+    return { opened: true, screenshots, screenshotUrl };
   }
 
   public async closeApp(
     appName: string,
     pid?: number,
-    options: { liveViewActive?: boolean; actor?: 'phone' | 'agent' } = {},
-  ): Promise<{ closed: boolean; screenshots?: ScreenshotPair }> {
+    options: { liveViewActive?: boolean; actor?: 'phone' | 'agent'; screenshotMode?: ScreenshotMode } = {},
+  ): Promise<{ closed: boolean; screenshots?: ScreenshotPair; screenshotUrl?: string }> {
     this.control.assertCanAct();
+    const screenshotMode = options.screenshotMode ?? 'none';
     let beforeUrl: string | undefined;
     let afterUrl: string | undefined;
 
-    if (!options.liveViewActive) {
+    if (!options.liveViewActive && screenshotMode === 'before_after') {
       beforeUrl = (await this.takeScreenshot().catch(() => null))?.url;
     }
 
@@ -355,12 +788,19 @@ export class RelayEngine {
     await new Promise((r) => setTimeout(r, 500));
     await this.inventory.refresh(false);
 
-    if (!options.liveViewActive) {
-      afterUrl = (await this.takeScreenshot().catch(() => null))?.url;
-    }
+    let screenshots: ScreenshotPair | undefined;
+    let screenshotUrl: string | undefined;
 
-    const screenshots: ScreenshotPair | undefined =
-      beforeUrl || afterUrl ? { beforeUrl, afterUrl, capturedAt: new Date().toISOString() } : undefined;
+    if (!options.liveViewActive) {
+      if (screenshotMode === 'before_after') {
+        afterUrl = (await this.takeScreenshot().catch(() => null))?.url;
+        if (beforeUrl || afterUrl) {
+          screenshots = { beforeUrl, afterUrl, capturedAt: new Date().toISOString() };
+        }
+      } else if (screenshotMode === 'single') {
+        screenshotUrl = (await this.takeScreenshot().catch(() => null))?.url;
+      }
+    }
 
     await this.store.logAudit({
       actor: options.actor ?? 'phone',
@@ -369,7 +809,8 @@ export class RelayEngine {
       summary: `Closed ${appName}`,
       outcome: 'ok',
       controlState: this.control.getState(),
-      screenshots,
+      screenshots:
+        screenshots ?? (screenshotUrl ? { afterUrl: screenshotUrl, capturedAt: new Date().toISOString() } : undefined),
     });
 
     await this.store.logJournal({
@@ -384,6 +825,6 @@ export class RelayEngine {
     });
 
     await this.store.appendWorkingMemory(`Closed ${appName}`);
-    return { closed: true, screenshots };
+    return { closed: true, screenshots, screenshotUrl };
   }
 }

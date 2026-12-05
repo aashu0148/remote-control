@@ -18,6 +18,13 @@ export interface JournalRecord {
   durationMs: number;
 }
 
+const MEMORY_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'what', 'can', 'you',
+  'are', 'was', 'were', 'not', 'but', 'all', 'any', 'into', 'out', 'about', 'then',
+  'need', 'want', 'just', 'like', 'one', 'both', 'some', 'please', 'check', 'run',
+  'tell', 'show', 'see', 'get', 'make', 'let', 'okay', 'hey', 'there', 'here',
+]);
+
 export class AuditAndJournalStore extends EventEmitter {
   private readonly paths: StewardPaths;
   private readonly confirmations = new Map<string, ConfirmationRequest>();
@@ -25,6 +32,7 @@ export class AuditAndJournalStore extends EventEmitter {
     onApprove?: () => Promise<void>;
     onDeny?: () => Promise<void>;
   }>();
+  private readonly lastProjectSigByPath = new Map<string, string>();
 
   constructor(paths: StewardPaths) {
     super();
@@ -98,6 +106,139 @@ export class AuditAndJournalStore extends EventEmitter {
     const ts = new Date().toISOString();
     const line = `- [${ts}] ${note.replace(/\n+/g, ' ').trim()}\n`;
     await fs.appendFile(this.paths.workingMemoryPath, line, 'utf8');
+  }
+
+  /**
+   * Deduplicated upsert of an observed or used project into `memory/projects.md`.
+   * Throttled by signature so background window polling never rewrites disk unnecessarily.
+   */
+  public async upsertProjectMemory(input: {
+    name: string;
+    projectPath: string;
+    tool: string;
+    branch?: string;
+    rootEntries?: string[];
+    state?: string;
+  }): Promise<void> {
+    const normPath = path.resolve(input.projectPath);
+    const sig = `${input.tool}|${input.branch ?? ''}|${(input.rootEntries ?? []).slice(0, 6).join(',')}|${input.state ?? ''}`;
+    if (this.lastProjectSigByPath.get(normPath) === sig) return;
+    this.lastProjectSigByPath.set(normPath, sig);
+
+    const stateParts: string[] = [];
+    if (input.branch) stateParts.push(`branch=${input.branch}`);
+    if (input.rootEntries && input.rootEntries.length > 0) {
+      stateParts.push(`root=[${input.rootEntries.slice(0, 8).join(', ')}]`);
+    }
+    if (input.state) stateParts.push(input.state);
+    const stateDesc = stateParts.join('; ') || 'observed open';
+    const newLine = `- ${input.name}: ${normPath} | ${input.tool} | ${stateDesc} | updated: ${new Date().toISOString()}`;
+
+    try {
+      await fs.mkdir(this.paths.memoryDir, { recursive: true });
+      const raw = await fs.readFile(this.paths.projectsMemoryPath, 'utf8').catch(
+        () => `# Steward Projects\n\n<!-- Format: - project-name: /path/to/repo | Tool | last known state | updated: ISO -->\n`,
+      );
+      const lines = raw.split('\n');
+      let replaced = false;
+      const updated = lines.map((line) => {
+        if (line.startsWith('- ') && line.includes(`: ${normPath} |`)) {
+          replaced = true;
+          return newLine;
+        }
+        return line;
+      });
+      if (!replaced) {
+        const trimmed = updated.join('\n').trimEnd();
+        await fs.writeFile(this.paths.projectsMemoryPath, `${trimmed}\n${newLine}\n`, 'utf8');
+      } else {
+        await fs.writeFile(this.paths.projectsMemoryPath, updated.join('\n').trimEnd() + '\n', 'utf8');
+      }
+    } catch {
+      // ignore disk errors
+    }
+  }
+
+  public async appendContextMemory(note: string): Promise<void> {
+    const clean = note.replace(/\n+/g, ' ').trim();
+    if (!clean) return;
+    try {
+      await fs.mkdir(this.paths.memoryDir, { recursive: true });
+      const existing = await fs.readFile(this.paths.contextMemoryPath, 'utf8').catch(
+        () => `# Steward Long-Term Context\n\n_Durable facts, active repos/branches, and recurring workflows Steward remembers across sessions._\n`,
+      );
+      if (existing.includes(clean)) return;
+      const line = `- [${new Date().toISOString().slice(0, 10)}] ${clean}\n`;
+      await fs.writeFile(this.paths.contextMemoryPath, existing.trimEnd() + '\n' + line, 'utf8');
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Retrieves relevant past requests, projects, and outcomes from recent journals & memory
+   * matching keywords in the user's current request so Steward remembers ongoing work.
+   */
+  public async searchRelevantPastWork(query: string, lookbackDays = 14, limit = 8): Promise<string[]> {
+    const tokens = Array.from(
+      new Set(
+        query
+          .toLowerCase()
+          .split(/[^a-z0-9_./-]+/)
+          .filter((t) => t.length >= 3 && !MEMORY_STOPWORDS.has(t)),
+      ),
+    );
+    if (tokens.length === 0) return [];
+
+    const scored: Array<{ score: number; ts: number; line: string }> = [];
+    const cutoffMs = Date.now() - lookbackDays * 86_400_000;
+
+    try {
+      const files = (await fs.readdir(this.paths.journalDir).catch(() => []))
+        .filter((f) => f.endsWith('.jsonl'))
+        .sort()
+        .slice(-lookbackDays);
+
+      for (const file of files) {
+        const raw = await fs.readFile(path.join(this.paths.journalDir, file), 'utf8').catch(() => '');
+        for (const line of raw.split('\n')) {
+          if (!line.trim()) continue;
+          try {
+            const rec = JSON.parse(line) as JournalRecord;
+            const recMs = new Date(rec.timestamp).getTime();
+            if (Number.isFinite(recMs) && recMs < cutoffMs) continue;
+            const hay = `${rec.request} ${rec.summary} ${(rec.steps ?? []).join(' ')} ${(rec.skillsUsed ?? []).join(' ')}`.toLowerCase();
+            let hits = 0;
+            for (const tok of tokens) {
+              if (hay.includes(tok)) hits += 1;
+            }
+            if (hits > 0) {
+              const score = hits * 10 + (rec.outcome === 'ok' ? 3 : 0);
+              scored.push({
+                score,
+                ts: Number.isFinite(recMs) ? recMs : 0,
+                line: `- [${rec.timestamp.slice(0, 16)}] (${rec.outcome}) "${rec.request.slice(0, 90)}" -> ${rec.summary.replace(/\n+/g, ' ').slice(0, 160)}`,
+              });
+            }
+          } catch {
+            // skip corrupt line
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : b.ts - a.ts));
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const item of scored) {
+      if (deduped.length >= limit) break;
+      if (seen.has(item.line)) continue;
+      seen.add(item.line);
+      deduped.push(item.line);
+    }
+    return deduped;
   }
 
   public createConfirmation(input: {

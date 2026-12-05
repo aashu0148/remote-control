@@ -12,6 +12,7 @@ import {
   type WindowStatus,
 } from '@steward/shared';
 import type { ScriptRunner } from './scripts-runner.js';
+import type { WindowContextEnricher } from './window-context.js';
 
 interface RawWindowRow {
   id: string;
@@ -24,6 +25,9 @@ interface RawWindowRow {
   width: number;
   height: number;
   focused: boolean;
+  onCurrentSpace?: boolean;
+  minimized?: boolean;
+  documentPath?: string | null;
 }
 
 export interface WindowTransitionEvent {
@@ -35,6 +39,8 @@ export interface WindowTransitionEvent {
 
 export class WindowInventory extends EventEmitter {
   private readonly runner: ScriptRunner;
+  private readonly contextEnricher?: WindowContextEnricher;
+  private readonly onProjectObserved?: (win: WindowEntry) => void;
   private windows: WindowEntry[] = [];
   private screenBounds: { width: number; height: number } = { width: 1440, height: 900 };
   private readonly outputs = new Map<string, StructuredOutput>();
@@ -44,11 +50,20 @@ export class WindowInventory extends EventEmitter {
   private readonly lastDialogsByWin = new Map<string, string[]>();
   private pollTimer: NodeJS.Timeout | null = null;
   private pollCount = 0;
-  private isRefreshing = false;
+  private listInFlight: Promise<WindowEntry[]> | null = null;
+  private isReadingOutputs = false;
 
-  constructor(runner: ScriptRunner) {
+  constructor(
+    runner: ScriptRunner,
+    options: {
+      contextEnricher?: WindowContextEnricher;
+      onProjectObserved?: (win: WindowEntry) => void;
+    } = {},
+  ) {
     super();
     this.runner = runner;
+    this.contextEnricher = options.contextEnricher;
+    this.onProjectObserved = options.onProjectObserved;
   }
 
   public getWindows(): WindowEntry[] {
@@ -61,6 +76,13 @@ export class WindowInventory extends EventEmitter {
 
   public getWindow(windowId: string): WindowEntry | undefined {
     return this.windows.find((w) => w.id === windowId);
+  }
+
+  public async resolveWindow(windowId: string): Promise<WindowEntry | undefined> {
+    const cached = this.getWindow(windowId);
+    if (cached) return cached;
+    await this.refresh(false);
+    return this.getWindow(windowId);
   }
 
   public findWindowByApp(appQuery: string): WindowEntry | undefined {
@@ -420,8 +442,32 @@ export class WindowInventory extends EventEmitter {
   }
 
   public async refresh(readAgentOutputs = false): Promise<WindowEntry[]> {
-    if (this.isRefreshing) return this.windows;
-    this.isRefreshing = true;
+    // Coalesce concurrent list-windows calls so rapid focus/refresh callers never receive stale cached data
+    if (!this.listInFlight) {
+      this.listInFlight = this.refreshWindowList().finally(() => {
+        this.listInFlight = null;
+      });
+    }
+    const latest = await this.listInFlight;
+
+    if (readAgentOutputs && !this.isReadingOutputs) {
+      this.isReadingOutputs = true;
+      try {
+        const agentWins = this.windows.filter((w) => w.isAgentApp).slice(0, 6);
+        for (const w of agentWins) {
+          // Background polls strictly use zero-screenshot text/AX/DOM/terminal reads (no OCR cost)
+          await this.readWindowOutput(w.id, { allowOcr: false }).catch(() => undefined);
+        }
+        this.emit('update', this.windows);
+      } finally {
+        this.isReadingOutputs = false;
+      }
+    }
+
+    return latest;
+  }
+
+  private async refreshWindowList(): Promise<WindowEntry[]> {
     try {
       const rawJson = await this.runner.runOsScript('list-windows', [], 8000);
       const parsed = (rawJson ? JSON.parse(rawJson) : []) as RawWindowRow[];
@@ -448,6 +494,9 @@ export class WindowInventory extends EventEmitter {
           title: row.title,
           bounds: { x: row.x, y: row.y, width: row.width, height: row.height },
           focused: row.focused,
+          onCurrentSpace: row.onCurrentSpace ?? true,
+          minimized: row.minimized ?? false,
+          documentPath: row.documentPath || undefined,
           isAgentApp: cls.isAgentApp,
           agentKind: cls.agentKind,
           status,
@@ -459,14 +508,26 @@ export class WindowInventory extends EventEmitter {
         };
       });
 
-      nextList.sort((a, b) => {
+      const enrichedList = this.contextEnricher
+        ? await this.contextEnricher.enrichWindows(nextList).catch(() => nextList)
+        : nextList;
+
+      enrichedList.sort((a, b) => {
         if (a.needsAttention !== b.needsAttention) return a.needsAttention ? -1 : 1;
         if (a.isAgentApp !== b.isAgentApp) return a.isAgentApp ? -1 : 1;
         if (a.focused !== b.focused) return a.focused ? -1 : 1;
-        return a.app.localeCompare(b.app);
+        return a.app.localeCompare(b.app) || a.id.localeCompare(b.id);
       });
 
-      this.windows = nextList;
+      this.windows = enrichedList;
+
+      if (this.onProjectObserved) {
+        for (const w of enrichedList) {
+          if (w.projectPath) {
+            this.onProjectObserved(w);
+          }
+        }
+      }
 
       for (const id of this.outputs.keys()) {
         if (!seenIds.has(id)) {
@@ -477,20 +538,10 @@ export class WindowInventory extends EventEmitter {
         }
       }
 
-      if (readAgentOutputs) {
-        const agentWins = this.windows.filter((w) => w.isAgentApp).slice(0, 6);
-        for (const w of agentWins) {
-          // Background polls strictly use zero-screenshot text/AX/DOM/terminal reads (no OCR cost)
-          await this.readWindowOutput(w.id, { allowOcr: false }).catch(() => undefined);
-        }
-      }
-
       this.emit('update', this.windows);
       return this.windows;
     } catch {
       return this.windows;
-    } finally {
-      this.isRefreshing = false;
     }
   }
 }

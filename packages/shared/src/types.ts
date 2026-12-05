@@ -46,9 +46,17 @@ export const WindowEntrySchema = z.object({
   title: z.string(),
   bounds: WindowBoundsSchema,
   focused: z.boolean(),
+  onCurrentSpace: z.boolean().optional(),
+  minimized: z.boolean().optional(),
+  documentPath: z.string().optional(),
+  projectPath: z.string().optional(),
+  projectName: z.string().optional(),
+  gitBranch: z.string().optional(),
+  rootEntries: z.array(z.string()).optional(),
+  activeWorkspaces: z.array(z.string()).optional(),
   isAgentApp: z.boolean(),
   agentKind: z
-    .enum(['antigravity', 'claude', 'codex', 'chatgpt', 'cursor', 'vscode', 'terminal', 'other'])
+    .enum(['antigravity', 'claude', 'codex', 'chatgpt', 'cursor', 'vscode', 'conductor', 'terminal', 'other'])
     .default('other'),
   status: WindowStatusSchema,
   oneLineStatus: z.string(),
@@ -74,6 +82,80 @@ export const StructuredOutputSchema = z.object({
   contentHash: z.string(),
 });
 export type StructuredOutput = z.infer<typeof StructuredOutputSchema>;
+
+export const WindowFocusVerificationSchema = z.object({
+  focused: z.boolean(),
+  verified: z.boolean(),
+  frontmostPid: z.number().optional(),
+  frontmostApp: z.string().optional(),
+  targetPid: z.number().optional(),
+  targetWindowId: z.string().nullable().optional(),
+  windowExists: z.boolean().optional(),
+  onCurrentSpace: z.boolean().optional(),
+  minimized: z.boolean().optional(),
+  windowTitle: z.string().optional(),
+  reason: z.string().nullable().optional(),
+});
+export type WindowFocusVerification = z.infer<typeof WindowFocusVerificationSchema>;
+
+export const WindowFocusResponseSchema = z.object({
+  ok: z.boolean(),
+  focused: z.boolean(),
+  verified: z.boolean(),
+  window: WindowEntrySchema.optional(),
+  screenshotUrl: z.string().optional(),
+  screenshotError: z.string().optional(),
+  output: StructuredOutputSchema.nullable().optional(),
+  focus: WindowFocusVerificationSchema.optional(),
+  error: z.string().optional(),
+});
+export type WindowFocusResponse = z.infer<typeof WindowFocusResponseSchema>;
+
+export const IdeChatItemSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  subtitle: z.string().optional(),
+  active: z.boolean().optional(),
+  index: z.number().int().min(0),
+  role: z.string().optional(),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  width: z.number().optional(),
+  height: z.number().optional(),
+});
+export type IdeChatItem = z.infer<typeof IdeChatItemSchema>;
+
+export const IdeActionKindSchema = z.enum([
+  'new-chat',
+  'list-chats',
+  'switch-chat',
+  'send-message',
+  'read-reply',
+]);
+export type IdeActionKind = z.infer<typeof IdeActionKindSchema>;
+
+export const IdeActionResultSchema = z.object({
+  ok: z.boolean(),
+  verified: z.boolean(),
+  action: IdeActionKindSchema,
+  adapter: z.string(),
+  panel: z.string().optional(),
+  windowId: z.string(),
+  app: z.string(),
+  detail: z.string().optional(),
+  error: z.string().optional(),
+  buttonClicked: z.string().optional(),
+  method: z.string().optional(),
+  historyVisible: z.boolean().optional(),
+  chats: z.array(IdeChatItemSchema).optional(),
+  selectedChat: z.string().optional(),
+  delivered: z.boolean().optional(),
+  replyText: z.string().optional(),
+  screenshotUrl: z.string().optional(),
+  output: StructuredOutputSchema.nullable().optional(),
+  focus: WindowFocusVerificationSchema.optional(),
+});
+export type IdeActionResult = z.infer<typeof IdeActionResultSchema>;
 
 export const ProcessMemInfoSchema = z.object({
   pid: z.number(),
@@ -117,6 +199,7 @@ export const ControlStatusSchema = z.object({
   updatedAt: z.string(),
   updatedBy: z.enum(['host', 'phone', 'system', 'idle']),
   startupState: z.enum(['active', 'paused']),
+  autoYieldOnHumanInput: z.boolean().default(true),
 });
 export type ControlStatus = z.infer<typeof ControlStatusSchema>;
 
@@ -155,6 +238,194 @@ export const ConfirmationRequestSchema = z.object({
 });
 export type ConfirmationRequest = z.infer<typeof ConfirmationRequestSchema>;
 
+export const ChatTraceItemSchema = z.object({
+  id: z.string(),
+  kind: z.enum(['status', 'thinking', 'tool', 'text', 'error']),
+  title: z.string(),
+  detail: z.string().optional(),
+  toolName: z.string().optional(),
+  toolUseId: z.string().optional(),
+  output: z.string().optional(),
+  status: z.enum(['running', 'done', 'error']).default('done'),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+});
+export type ChatTraceItem = z.infer<typeof ChatTraceItemSchema>;
+
+export const ChatRunStateSchema = z.object({
+  runId: z.string(),
+  channel: z.string(),
+  status: z.enum(['running', 'done', 'error']),
+  phase: z.enum(['starting', 'thinking', 'tool', 'responding', 'capturing', 'done', 'error']),
+  statusText: z.string(),
+  model: z.string().optional(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+  durationMs: z.number().optional(),
+  trace: z.array(ChatTraceItemSchema),
+  streamingMarkdown: z.string().default(''),
+});
+export type ChatRunState = z.infer<typeof ChatRunStateSchema>;
+
+export const InteractiveOptionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  description: z.string().optional(),
+  recommended: z.boolean().optional(),
+  value: z.string().optional(),
+});
+export type InteractiveOption = z.infer<typeof InteractiveOptionSchema>;
+
+export const InteractivePromptSchema = z.object({
+  id: z.string(),
+  question: z.string(),
+  context: z.string().optional(),
+  multiSelect: z.boolean().default(false),
+  allowCustom: z.boolean().default(true),
+  submitLabel: z.string().optional(),
+  taskId: z.string().optional(),
+  options: z.array(InteractiveOptionSchema).min(1),
+  answered: z.boolean().optional(),
+  selectedOptionIds: z.array(z.string()).optional(),
+  customAnswer: z.string().optional(),
+  answeredAt: z.string().optional(),
+});
+export type InteractivePrompt = z.infer<typeof InteractivePromptSchema>;
+
+export const SuggestedActionSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  prompt: z.string().optional(),
+  kind: z.enum(['prompt', 'delegate', 'view_task', 'run_task', 'focus_window']).default('prompt'),
+  taskId: z.string().optional(),
+  windowId: z.string().optional(),
+});
+export type SuggestedAction = z.infer<typeof SuggestedActionSchema>;
+
+export const ProactiveAlertSchema = z.object({
+  id: z.string(),
+  severity: z.enum(['info', 'warning', 'blocker']).default('info'),
+  title: z.string(),
+  detail: z.string(),
+  taskId: z.string().optional(),
+  windowId: z.string().optional(),
+  suggestedPrompt: z.string().optional(),
+  suggestedLabel: z.string().optional(),
+});
+export type ProactiveAlert = z.infer<typeof ProactiveAlertSchema>;
+
+export const TaskStatusSchema = z.enum([
+  'active',
+  'waiting_user',
+  'blocked',
+  'paused',
+  'completed',
+  'failed',
+]);
+export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+
+export const TaskPrioritySchema = z.enum(['low', 'normal', 'high']);
+export type TaskPriority = z.infer<typeof TaskPrioritySchema>;
+
+export const TaskMilestoneSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  done: z.boolean().default(false),
+  completedAt: z.string().optional(),
+});
+export type TaskMilestone = z.infer<typeof TaskMilestoneSchema>;
+
+export const TaskScheduleSchema = z.object({
+  enabled: z.boolean().default(true),
+  mode: z.enum(['interval', 'cron', 'once']).default('interval'),
+  intervalMinutes: z.number().int().min(1).max(1440).optional(),
+  cron: z.string().optional(),
+  runAt: z.string().optional(),
+  nextCheckAt: z.string().optional(),
+  lastCheckAt: z.string().optional(),
+  checkCount: z.number().int().min(0).default(0),
+  maxChecks: z.number().int().min(1).optional(),
+});
+export type TaskSchedule = z.infer<typeof TaskScheduleSchema>;
+
+export const TaskActivityKindSchema = z.enum([
+  'created',
+  'check_started',
+  'observation',
+  'decision',
+  'instructed_window',
+  'review_result',
+  'blocker',
+  'question_asked',
+  'user_answered',
+  'user_updated',
+  'schedule_updated',
+  'milestone_done',
+  'paused',
+  'resumed',
+  'completed',
+  'error',
+]);
+export type TaskActivityKind = z.infer<typeof TaskActivityKindSchema>;
+
+export const TaskActivityEntrySchema = z.object({
+  id: z.string(),
+  timestamp: z.string(),
+  kind: TaskActivityKindSchema,
+  summary: z.string(),
+  detail: z.string().optional(),
+  decision: z.string().optional(),
+  actionTaken: z.string().optional(),
+  blocker: z.string().optional(),
+  windowId: z.string().optional(),
+  windowApp: z.string().optional(),
+  screenshotUrl: z.string().optional(),
+});
+export type TaskActivityEntry = z.infer<typeof TaskActivityEntrySchema>;
+
+export const AgentTaskSchema = z.object({
+  id: z.string(),
+  shortId: z.string(), // e.g. T1, T2
+  title: z.string(),
+  objective: z.string(),
+  instructions: z.string(),
+  acceptanceCriteria: z.array(z.string()).default([]),
+  status: TaskStatusSchema.default('active'),
+  priority: TaskPrioritySchema.default('normal'),
+  progress: z.number().min(0).max(100).default(0),
+  milestones: z.array(TaskMilestoneSchema).default([]),
+  windowId: z.string().optional(),
+  windowApp: z.string().optional(),
+  windowTitle: z.string().optional(),
+  projectPath: z.string().optional(),
+  queuePosition: z.number().int().min(1).optional(),
+  isChecking: z.boolean().default(false),
+  schedule: TaskScheduleSchema,
+  currentBlocker: z.string().optional(),
+  nextPlannedAction: z.string().optional(),
+  lastSummary: z.string().optional(),
+  lastDecision: z.string().optional(),
+  pendingQuestion: InteractivePromptSchema.optional(),
+  activity: z.array(TaskActivityEntrySchema).default([]),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  completedAt: z.string().optional(),
+});
+export type AgentTask = z.infer<typeof AgentTaskSchema>;
+
+export const TaskUpdateSummarySchema = z.object({
+  taskId: z.string(),
+  shortId: z.string(),
+  title: z.string(),
+  action: z.enum(['created', 'updated', 'paused', 'resumed', 'completed', 'deleted', 'checked']),
+  status: TaskStatusSchema,
+  progress: z.number().min(0).max(100),
+  nextCheckAt: z.string().optional(),
+  windowApp: z.string().optional(),
+  summary: z.string().optional(),
+});
+export type TaskUpdateSummary = z.infer<typeof TaskUpdateSummarySchema>;
+
 export const ChatMessageSchema = z.object({
   id: z.string(),
   channel: z.string(), // 'general' or `window:${windowId}`
@@ -166,6 +437,14 @@ export const ChatMessageSchema = z.object({
   confirmationId: z.string().optional(),
   deliveryConfirmed: z.boolean().optional(),
   steps: z.array(z.string()).optional(),
+  trace: z.array(ChatTraceItemSchema).optional(),
+  durationMs: z.number().optional(),
+  model: z.string().optional(),
+  interactivePrompt: InteractivePromptSchema.optional(),
+  suggestedActions: z.array(SuggestedActionSchema).optional(),
+  proactiveAlerts: z.array(ProactiveAlertSchema).optional(),
+  taskUpdates: z.array(TaskUpdateSummarySchema).optional(),
+  referencedTaskIds: z.array(z.string()).optional(),
 });
 export type ChatMessage = z.infer<typeof ChatMessageSchema>;
 
@@ -179,7 +458,9 @@ export const ScheduleItemSchema = z.object({
   enabled: z.boolean(),
   createdAt: z.string(),
   lastRunAt: z.string().optional(),
+  nextRunAt: z.string().optional(),
   lastResult: z.string().optional(),
+  taskId: z.string().optional(),
 });
 export type ScheduleItem = z.infer<typeof ScheduleItemSchema>;
 
@@ -230,6 +511,7 @@ export const StewardConfigSchema = z.object({
   tlsCertPath: z.string().optional(),
   tlsKeyPath: z.string().optional(),
   startupState: z.enum(['active', 'paused']).default('paused'),
+  autoYieldOnHumanInput: z.boolean().default(true),
   humanIdleResumeSeconds: z.number().default(60),
   pollIntervalMs: z.number().default(2500),
   vncHost: z.string().default('127.0.0.1'),
@@ -238,7 +520,7 @@ export const StewardConfigSchema = z.object({
   claude: z.object({
     binary: z.string().default('claude'),
     provider: z.enum(['anthropic', 'bedrock', 'vertex', 'custom']).default('anthropic'),
-    model: z.string().default('opus-5.5'),
+    model: z.string().default('opus').transform((m) => (m === 'opus-5.5' ? 'opus' : m)),
     baseUrl: z.string().optional(),
     skipPermissions: z.boolean().default(true),
     extraArgs: z.array(z.string()).default([]),
@@ -289,6 +571,11 @@ export const StewardConfigSchema = z.object({
     cloudflareHostname: z.string().default(''),
     cloudflareTunnelId: z.string().default(''),
   }).default({}),
+  screenshots: z.object({
+    format: z.enum(['auto', 'webp', 'jpeg', 'png']).default('auto'),
+    maxDimension: z.number().int().min(640).max(3840).default(1600),
+    quality: z.number().int().min(40).max(95).default(80),
+  }).default({}),
   rpId: z.string().default('localhost'),
   rpOrigin: z.string().default('http://localhost:8443'),
 });
@@ -300,18 +587,38 @@ export const WsEventSchema = z.discriminatedUnion('type', [
     health: HostHealthSchema,
     windows: z.array(WindowEntrySchema),
     confirmations: z.array(ConfirmationRequestSchema),
+    activeRuns: z.array(ChatRunStateSchema).optional(),
+    tasks: z.array(AgentTaskSchema).optional(),
+    schedules: z.array(ScheduleItemSchema).optional(),
   }) }),
   z.object({ type: z.literal('windows'), payload: z.array(WindowEntrySchema) }),
   z.object({ type: z.literal('health'), payload: HostHealthSchema }),
   z.object({ type: z.literal('control'), payload: ControlStatusSchema }),
   z.object({ type: z.literal('chat_message'), payload: ChatMessageSchema }),
+  z.object({ type: z.literal('chat_progress'), payload: ChatRunStateSchema }),
+  z.object({ type: z.literal('tasks'), payload: z.array(AgentTaskSchema) }),
+  z.object({ type: z.literal('task_updated'), payload: AgentTaskSchema }),
+  z.object({ type: z.literal('schedules'), payload: z.array(ScheduleItemSchema) }),
   z.object({ type: z.literal('audit_entry'), payload: AuditEntrySchema }),
   z.object({ type: z.literal('confirmation'), payload: ConfirmationRequestSchema }),
   z.object({ type: z.literal('notification'), payload: z.object({
-    kind: z.enum(['agent_waiting', 'agent_finished', 'agent_error', 'memory_alert', 'confirmation', 'reminder', 'review']),
+    kind: z.enum([
+      'agent_waiting',
+      'agent_finished',
+      'agent_error',
+      'memory_alert',
+      'confirmation',
+      'reminder',
+      'review',
+      'task_progress',
+      'task_blocked',
+      'task_waiting',
+      'task_completed',
+    ]),
     title: z.string(),
     body: z.string(),
     windowId: z.string().optional(),
+    taskId: z.string().optional(),
     timestamp: z.string(),
   }) }),
 ]);

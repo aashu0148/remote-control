@@ -135,8 +135,16 @@ export class VncProxyManager {
 
     const filter = new RfbViewOnlyFilter();
     let serverChunks = 0;
+    let tcpPaused = false;
+    let resumeTimer: NodeJS.Timeout | null = null;
+    const rawWsSock = (ws as unknown as { _socket?: { setNoDelay?: (noDelay?: boolean) => void } })._socket;
+    rawWsSock?.setNoDelay?.(true);
 
     const cleanup = () => {
+      if (resumeTimer) {
+        clearInterval(resumeTimer);
+        resumeTimer = null;
+      }
       this.activeSockets.delete(tcp);
       this.activeClients.delete(ws);
       if (!tcp.destroyed) tcp.destroy();
@@ -144,6 +152,14 @@ export class VncProxyManager {
         ws.close();
       }
     };
+
+    // Backpressure pump: pause upstream VNC TCP reads when WebSocket send buffer backs up on slow networks
+    resumeTimer = setInterval(() => {
+      if (tcpPaused && !tcp.destroyed && ws.bufferedAmount < 128 * 1024) {
+        tcpPaused = false;
+        tcp.resume();
+      }
+    }, 60);
 
     tcp.on('data', (chunk: Buffer) => {
       serverChunks++;
@@ -153,6 +169,10 @@ export class VncProxyManager {
       }
       if (ws.readyState === ws.OPEN) {
         ws.send(chunk, { binary: true });
+        if (!tcpPaused && ws.bufferedAmount > 512 * 1024) {
+          tcpPaused = true;
+          tcp.pause();
+        }
       }
     });
 

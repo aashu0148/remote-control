@@ -38,7 +38,7 @@ fi
 
 # 2. Accessibility API via Swift helper
 if [[ -x "$HELPER" && -n "$PID" ]]; then
-  AX_JSON="$("$HELPER" read-ax "$PID" 2>/dev/null || true)"
+  AX_JSON="$("$HELPER" read-ax "$PID" "$WIN_ID" 2>/dev/null || true)"
   if [[ -n "$AX_JSON" ]]; then
     HAS_TEXT="$(node -e 'try{const d=JSON.parse(process.argv[1]); console.log((d.text||"").trim().length > 10 || (d.dialogs||[]).length > 0 ? "1" : "0")}catch{console.log("0")}' "$AX_JSON")"
     if [[ "$HAS_TEXT" == "1" ]]; then

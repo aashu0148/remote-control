@@ -18,6 +18,7 @@ struct ControlStatusDTO: Codable {
     let humanIdleSeconds: Int
     let effectiveActing: Bool
     let startupState: String
+    let autoYieldOnHumanInput: Bool?
 }
 
 struct ProcessMemDTO: Codable, Identifiable {
@@ -95,6 +96,7 @@ struct RemoteAccessConfigDTO: Codable {
 struct StewardConfigDTO: Codable {
     let port: Int
     let startupState: String
+    let autoYieldOnHumanInput: Bool?
     let vncPort: Int
     let vncPassword: String?
     let claude: ClaudeConfigDTO
@@ -111,6 +113,16 @@ struct DashboardResponseDTO: Codable {
     let pairingCode: String
     let audit: [AuditEntryDTO]
     let config: StewardConfigDTO
+}
+
+struct ToastItem: Equatable, Identifiable {
+    let id: UUID
+    let message: String
+
+    init(id: UUID = UUID(), message: String) {
+        self.id = id
+        self.message = message
+    }
 }
 
 enum SidebarTab: String, CaseIterable, Identifiable {
@@ -140,8 +152,7 @@ struct ModelOption: Identifiable, Hashable {
 }
 
 let CLAUDE_MODEL_OPTIONS: [ModelOption] = [
-    ModelOption(id: "opus-5.5", label: "Claude Opus 5.5", subtitle: "Default · Most capable"),
-    ModelOption(id: "opus", label: "Claude Opus (Latest)", subtitle: "Latest Opus alias"),
+    ModelOption(id: "opus", label: "Claude Opus", subtitle: "Default · Most capable"),
     ModelOption(id: "sonnet", label: "Claude Sonnet", subtitle: "Fast & balanced"),
     ModelOption(id: "haiku", label: "Claude Haiku", subtitle: "Ultra-fast, lowest cost"),
 ]
@@ -225,14 +236,16 @@ final class StewardStore: ObservableObject {
     // Permissions & Claude CLI health
     @Published var axGranted: Bool = false
     @Published var screenGranted: Bool = false
+    @Published var fullDiskGranted: Bool = false
     @Published var vncReachable: Bool = false
     @Published var claudeVersion: String = "Checking…"
     @Published var claudeHealthy: Bool = true
     @Published var claudeIssueReason: String?
 
     // Editable Settings form (Anthropic Claude CLI only — default Opus 5.5)
-    @Published var cfgModel: String = "opus-5.5"
+    @Published var cfgModel: String = "opus"
     @Published var cfgStartupState: String = "paused"
+    @Published var cfgAutoYieldOnHumanInput: Bool = true
     @Published var cfgWatchPct: String = "25"
     @Published var cfgWarnPct: String = "15"
     @Published var cfgActPct: String = "8"
@@ -243,7 +256,12 @@ final class StewardStore: ObservableObject {
     // Logs & UI feedback
     @Published var hostLogTail: String = ""
     @Published var watchdogLogTail: String = ""
-    @Published var toastMessage: String?
+    @Published var toast: ToastItem?
+
+    private static let toastAutoDismissDuration: TimeInterval = 3.5
+    private var toastDismissWorkItem: DispatchWorkItem?
+    private var toastDeadline: Date?
+    private var toastRemainingInterval: TimeInterval?
 
     var baseUrl: String = "http://127.0.0.1:8443"
     var port: Int = 8443
@@ -253,6 +271,7 @@ final class StewardStore: ObservableObject {
     var hostEntryRelPath: String = "host.mjs"
     var watchdogEntryRelPath: String = "watchdog.mjs"
     var helperBinPath: String = ""
+    var streamBinPath: String = ""
     var stewardHome: String = ""
     var nodeBin: String = "/opt/homebrew/bin/node"
 
@@ -264,6 +283,13 @@ final class StewardStore: ObservableObject {
     private var permTimer: Timer?
     private var tsTimer: Timer?
     private var activeObserver: NSObjectProtocol?
+    private var claudeAlertCutoff: Date = Date()
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoFormatterPlain = ISO8601DateFormatter()
     var onBannerSync: (() -> Void)?
     var onCheckForUpdates: (() -> Void)?
     var appVersionDisplay: String {
@@ -360,12 +386,51 @@ final class StewardStore: ObservableObject {
     }
 
     func showToast(_ msg: String) {
-        toastMessage = msg
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
-            if self?.toastMessage == msg {
-                self?.toastMessage = nil
+        let item = ToastItem(message: msg)
+        withAnimation(.easeOut(duration: 0.2)) {
+            toast = item
+        }
+        scheduleToastAutoDismiss(after: Self.toastAutoDismissDuration, for: item.id)
+    }
+
+    func dismissToast(id: UUID? = nil) {
+        if let id = id, toast?.id != id { return }
+        toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+        toastDeadline = nil
+        toastRemainingInterval = nil
+        withAnimation(.easeOut(duration: 0.16)) {
+            toast = nil
+        }
+    }
+
+    func pauseToastAutoDismiss(for id: UUID) {
+        guard toast?.id == id else { return }
+        toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+        if let deadline = toastDeadline {
+            toastRemainingInterval = max(0.6, deadline.timeIntervalSinceNow)
+        }
+        toastDeadline = nil
+    }
+
+    func resumeToastAutoDismiss(for id: UUID) {
+        guard toast?.id == id else { return }
+        let remaining = toastRemainingInterval ?? Self.toastAutoDismissDuration
+        toastRemainingInterval = nil
+        scheduleToastAutoDismiss(after: remaining, for: id)
+    }
+
+    private func scheduleToastAutoDismiss(after interval: TimeInterval, for id: UUID) {
+        toastDismissWorkItem?.cancel()
+        toastDeadline = Date().addingTimeInterval(interval)
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                self?.dismissToast(id: id)
             }
         }
+        toastDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
     }
 
     private func resolvePaths() {
@@ -396,12 +461,18 @@ final class StewardStore: ObservableObject {
             self.watchdogEntryRelPath = "packages/watchdog/dist/index.js"
         }
 
-        // Prefer bundled steward-helper binary inside Steward.app/Contents/MacOS/steward-helper
+        // Prefer bundled steward-helper & steward-stream binaries inside Steward.app/Contents/MacOS/
         if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path,
            fm.isExecutableFile(atPath: execDir + "/steward-helper") {
             self.helperBinPath = execDir + "/steward-helper"
         } else {
             self.helperBinPath = runtimeRoot + "/native/macos/bin/steward-helper"
+        }
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path,
+           fm.isExecutableFile(atPath: execDir + "/steward-stream") {
+            self.streamBinPath = execDir + "/steward-stream"
+        } else {
+            self.streamBinPath = runtimeRoot + "/native/macos/bin/steward-stream"
         }
 
         // Auto-locate node dynamically on any Mac (Homebrew ARM/Intel, Volta, fnm, nvm, PATH)
@@ -464,6 +535,7 @@ final class StewardStore: ObservableObject {
         env["STEWARD_HOME"] = stewardHome
         env["STEWARD_REPO_ROOT"] = runtimeRoot
         env["STEWARD_HELPER_BIN"] = helperBinPath
+        env["STEWARD_STREAM_BIN"] = streamBinPath
         env["STEWARD_INTERNAL_TOKEN"] = internalToken
         env["STEWARD_LOCAL_URL"] = baseUrl
         env["STEWARD_LOCAL_URL"] = baseUrl
@@ -553,17 +625,29 @@ final class StewardStore: ObservableObject {
                     self.postInternal("/internal/control/pause")
                 }
 
-                // Detect recent Claude CLI runtime errors in audit trail to nudge the user immediately
+                // Detect ONLY new Claude CLI runtime errors (after app launch or last Re-check)
                 if let latestAi = decoded.audit.first(where: { $0.action == "claude_cli_request" }) {
-                    if latestAi.outcome == "error" {
-                        self.claudeHealthy = false
-                        self.claudeIssueReason = "Claude CLI hit an error: \(latestAi.summary). Check that Claude Code is logged in."
+                    let entryDate = Self.isoFormatter.date(from: latestAi.timestamp)
+                        ?? Self.isoFormatterPlain.date(from: latestAi.timestamp)
+                    if let entryDate, entryDate > self.claudeAlertCutoff {
+                        if latestAi.outcome == "error" {
+                            var clean = latestAi.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                            while clean.hasPrefix("Error:") {
+                                clean = String(clean.dropFirst("Error:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                            }
+                            self.claudeHealthy = false
+                            self.claudeIssueReason = "Claude CLI error: \(clean). Check that Claude Code is logged in."
+                        } else if latestAi.outcome == "ok" && !self.claudeHealthy {
+                            self.claudeHealthy = true
+                            self.claudeIssueReason = nil
+                        }
                     }
                 }
 
                 if !self.settingsLoaded {
                     self.cfgModel = decoded.config.claude.model
                     self.cfgStartupState = decoded.config.startupState
+                    self.cfgAutoYieldOnHumanInput = decoded.config.autoYieldOnHumanInput ?? true
                     self.cfgWatchPct = String(Int(decoded.config.guardian.watchFreePercent))
                     self.cfgWarnPct = String(Int(decoded.config.guardian.warnFreePercent))
                     self.cfgActPct = String(Int(decoded.config.guardian.actFreePercent))
@@ -640,6 +724,7 @@ final class StewardStore: ObservableObject {
 
         var payload: [String: Any] = [
             "startupState": cfgStartupState,
+            "autoYieldOnHumanInput": cfgAutoYieldOnHumanInput,
             "claude": [
                 "model": cfgModel,
                 "provider": "anthropic",
@@ -909,9 +994,27 @@ final class StewardStore: ObservableObject {
         let prev = allPermissionsGranted
         axGranted = AXIsProcessTrusted()
         screenGranted = checkScreenRecordingLive()
+        fullDiskGranted = checkFullDiskAccessLive()
         if prev != allPermissionsGranted {
             onBannerSync?()
         }
+    }
+
+    /// Silent read-only probe against TCC-protected path (never triggers a folder popup).
+    private func checkFullDiskAccessLive() -> Bool {
+        let probes = [
+            NSHomeDirectory() + "/Library/Application Support/com.apple.TCC/TCC.db",
+            NSHomeDirectory() + "/Library/Safari/CloudTabs.db",
+            NSHomeDirectory() + "/Library/Safari/Bookmarks.plist",
+        ]
+        for path in probes {
+            let fd = open(path, O_RDONLY)
+            if fd >= 0 {
+                close(fd)
+                return true
+            }
+        }
+        return false
     }
 
     private func checkScreenRecordingLive() -> Bool {
@@ -943,6 +1046,10 @@ final class StewardStore: ObservableObject {
     func requestScreenRecordingPermission() {
         _ = CGRequestScreenCaptureAccess()
         openUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+    }
+
+    func requestFullDiskAccessPermission() {
+        openUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
     }
 
     func refreshPermissionsAndTools() {
@@ -992,6 +1099,9 @@ final class StewardStore: ObservableObject {
                 self?.claudeVersion = ver
                 self?.claudeHealthy = healthy
                 self?.claudeIssueReason = reason
+                if healthy {
+                    self?.claudeAlertCutoff = Date()
+                }
             }
         }
     }
@@ -1278,6 +1388,32 @@ struct TopNudgesView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .stroke(Color.orange.opacity(0.32), lineWidth: 1)
+                )
+            } else if !store.fullDiskGranted {
+                HStack(spacing: 12) {
+                    Image(systemName: "externaldrive.badge.checkmark")
+                        .foregroundColor(.blue)
+                        .font(.system(size: 15))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Eliminate macOS folder & iCloud popups")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text("Grant Full Disk Access once so macOS never interrupts Steward with Desktop, Documents, Downloads, or iCloud Drive prompts.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.65))
+                    }
+                    Spacer()
+                    ShadcnPillButton(title: "Full Disk Access", icon: "lock.open.fill", prominent: true) {
+                        store.requestFullDiskAccessPermission()
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .background(Color.blue.opacity(0.10))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.blue.opacity(0.28), lineWidth: 1)
                 )
             }
         }
@@ -1704,6 +1840,13 @@ struct PermissionsTabView: View {
                 ) { store.requestScreenRecordingPermission() }
 
                 permRow(
+                    title: "Full Disk Access (Recommended)",
+                    subtitle: "Grants complete file access once so macOS stops showing Desktop, Documents, Downloads, and iCloud Drive popups.",
+                    ok: store.fullDiskGranted,
+                    btnTitle: store.fullDiskGranted ? "Granted" : "Grant Full Disk Access"
+                ) { store.requestFullDiskAccessPermission() }
+
+                permRow(
                     title: "macOS Screen Sharing (VNC Port 5900)",
                     subtitle: "Powers low-latency noVNC live view on your phone.",
                     ok: store.vncReachable,
@@ -1925,6 +2068,23 @@ struct SettingsTabView: View {
                             }
                         }
 
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Auto-yield on Mac keyboard/mouse")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(.white)
+                                Text("Automatically hand control back when physical keyboard or mouse input is detected on this Mac. Turn off for manual Take Back / hand off only.")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.white.opacity(0.55))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            Toggle("", isOn: $store.cfgAutoYieldOnHumanInput)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .tint(Theme.accent)
+                        }
+
                         ShadcnTextField(
                             label: "VNC Screen Sharing Password (optional)",
                             placeholder: "Leave blank if local Screen Sharing has no password",
@@ -2032,11 +2192,13 @@ struct MainContentView: View {
                         }
                         Text(
                             !store.allPermissionsGranted ? "Permissions needed" :
+                            (store.control?.state == "active" && (store.control?.humanActive ?? false)) ? "Yielded · Mac active" :
                             store.control?.state == "active" ? "Active" : "Paused"
                         )
                         .font(.system(size: 11))
                         .foregroundColor(
                             !store.allPermissionsGranted ? .orange :
+                            (store.control?.state == "active" && (store.control?.humanActive ?? false)) ? .blue :
                             store.control?.state == "active" ? Theme.accent : .white.opacity(0.45)
                         )
                     }
@@ -2098,22 +2260,121 @@ struct MainContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Theme.canvas)
 
-                if let toast = store.toastMessage {
-                    Text(toast)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(Theme.accent)
-                        .foregroundColor(.black)
-                        .clipShape(Capsule())
-                        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-                        .padding(.bottom, 18)
+                if let toast = store.toast {
+                    StewardToastView(
+                        toast: toast,
+                        onDismiss: { store.dismissToast(id: toast.id) },
+                        onPauseTimer: { store.pauseToastAutoDismiss(for: toast.id) },
+                        onResumeTimer: { store.resumeToastAutoDismiss(for: toast.id) }
+                    )
+                    .id(toast.id)
+                    .padding(.bottom, 18)
+                    .transition(.asymmetric(
+                        insertion: .move(edge: .bottom).combined(with: .opacity),
+                        removal: .opacity
+                    ))
+                    .zIndex(10)
                 }
             }
+            .clipped()
         }
         .ignoresSafeArea(.all, edges: .top)
         .preferredColorScheme(.dark)
         .frame(minWidth: 920, minHeight: 620)
+    }
+}
+
+struct StewardToastView: View {
+    let toast: ToastItem
+    let onDismiss: () -> Void
+    let onPauseTimer: () -> Void
+    let onResumeTimer: () -> Void
+
+    @State private var dragOffsetX: CGFloat = 0
+    @State private var isDragging: Bool = false
+    @State private var isDismissing: Bool = false
+    @State private var closeHovered: Bool = false
+
+    private var currentOpacity: Double {
+        if isDismissing { return 0 }
+        let progress = min(1.0, abs(dragOffsetX) / 160.0)
+        return max(0.15, 1.0 - progress * 0.85)
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(toast.message)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundColor(.black)
+                .lineLimit(2)
+
+            Button(action: {
+                guard !isDismissing else { return }
+                isDismissing = true
+                onDismiss()
+            }) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundColor(.black.opacity(closeHovered ? 0.95 : 0.65))
+                    .frame(width: 22, height: 22)
+                    .background(
+                        Circle()
+                            .fill(Color.black.opacity(closeHovered ? 0.16 : 0.08))
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+            .accessibilityLabel("Dismiss notification")
+            .accessibilityIdentifier("steward-toast-close")
+            .pointingHandCursor()
+            .onHover { closeHovered = $0 }
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .background(Theme.accent)
+        .clipShape(Capsule())
+        .contentShape(Capsule())
+        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+        .offset(x: dragOffsetX)
+        .opacity(currentOpacity)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("steward-toast")
+        .gesture(
+            DragGesture(minimumDistance: 6, coordinateSpace: .global)
+                .onChanged { value in
+                    guard !isDismissing else { return }
+                    if !isDragging {
+                        isDragging = true
+                        onPauseTimer()
+                    }
+                    dragOffsetX = value.translation.width
+                }
+                .onEnded { value in
+                    guard !isDismissing else { return }
+                    let translation = value.translation.width
+                    let predicted = value.predictedEndTranslation.width
+                    let shouldDismiss = abs(translation) >= 65 || abs(predicted) >= 140
+
+                    if shouldDismiss {
+                        isDismissing = true
+                        let dir: CGFloat = (translation != 0 ? translation : predicted) >= 0 ? 1 : -1
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            dragOffsetX = dir * 260
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                            onDismiss()
+                        }
+                    } else {
+                        isDragging = false
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
+                            dragOffsetX = 0
+                        }
+                        onResumeTimer()
+                    }
+                }
+        )
     }
 }
 

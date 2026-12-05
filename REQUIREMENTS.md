@@ -27,7 +27,7 @@ Steward is an always-on personal agent that lives on my home machine, has full c
 - **R3**: Works with any app on screen, not only apps that offer remote control.
 - **V1**: Takes a screenshot of a window or the full screen on request.
 - **V2**: Streams a window or the full screen live to the phone, with low latency and pinch to zoom.
-- **V3**: Shows the result of an action (before and after screenshot) when live view is off.
+- **V3**: Shows screenshots (or before/after comparison) in chat only when requested or visually necessary (e.g., unexpected modal, unconfirmed delivery, blind GUI action), compressed for readable text with low mobile bandwidth.
 - **M1**: Connects to my device in one tap and reconnects automatically.
 - **M2**: Glance home screen: window list, one-line statuses, host health header.
 - **M3**: Window detail screen: latest output, a chat box to Steward, and View, Screenshot and Close buttons.
@@ -43,7 +43,8 @@ Steward is an always-on personal agent that lives on my home machine, has full c
 - **H1**: Runs on both macOS and Linux (X11 session), with one implementation per OS behind the same scripts.
 
 ## Decisions
-- **Phone app stack**: React PWA served by the host app over Tailscale HTTPS and installed to the home screen (Web Push, Passkeys for Face ID, live video).
+- **Strict Mobile-Only Web App**: The web app (`packages/pwa`) is strictly and exclusively designed for mobile phones (portrait phone viewports, touch-first thumb ergonomics, `44px+` tap targets, `16px+` inputs, bottom sheets, `100dvh` safe-area shell). Never design for desktop or tablet.
+- **Phone app stack**: React PWA served by the host app over HTTPS (Cloudflare Tunnel / Tailscale) and installed to the home screen (Web Push, Passkeys for Face ID, live video).
 - **Live view transport**: VNC (macOS built-in Screen Sharing, x11vnc on Linux), shown in the PWA through noVNC in view-only mode. Window view zooms to that window's bounds from the inventory.
 - **Product name**: Steward.
 - **Paused state**: Read-only (glance, latest output, screenshots, live view; no clicks, typing or app changes).

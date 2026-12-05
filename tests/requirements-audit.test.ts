@@ -288,4 +288,31 @@ describe('Audit Fix Verifications (A2, A6, W2, J5, S1, S2, G1)', () => {
     expect(cfgPatch.body.claude.baseUrl).toBe('https://proxy.tailnet.ts.net');
     expect(cfgPatch.body.guardian.watchFreePercent).toBe(30);
   });
+
+  it('pipes prompt via stdin to Claude CLI so variadic --tools/--add-dir flags never swallow it', async () => {
+    const homeDir = await makeTempDir('steward-claude-stdin-');
+    const mockBin = path.join(homeDir, 'mock-claude.sh');
+    await fs.writeFile(
+      mockBin,
+      [
+        '#!/usr/bin/env node',
+        'const fs = require("node:fs");',
+        'const stdin = fs.readFileSync(0, "utf8");',
+        'const args = process.argv.slice(2);',
+        'if (!stdin.trim()) { console.error("Error: Input must be provided either through stdin or as a prompt argument when using --print"); process.exit(1); }',
+        'if (args.includes(stdin)) { console.error("Prompt leaked into argv"); process.exit(1); }',
+        'console.log(JSON.stringify({ type: "result", result: "OK:" + stdin.trim() }));',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const host = await createStewardHost({ homeDir, port: 0, host: '127.0.0.1', disableBackgroundLoops: true });
+    runtimes.push(host);
+    host.config.claude.binary = mockBin;
+    // Paused state triggers --tools Read,Grep,Glob variadic flag
+    host.control.pause('test');
+
+    const res = await host.agent.invokeClaudeCli('- check running agents', 'sys');
+    expect(res.text).toBe('OK:- check running agents');
+  });
 });

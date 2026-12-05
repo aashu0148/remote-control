@@ -14,16 +14,20 @@ export interface StewardPaths {
   memoryDir: string;
   workingMemoryPath: string;
   projectsMemoryPath: string;
+  contextMemoryPath: string;
   journalDir: string;
   skillsDir: string;
   reviewsDir: string;
   auditDir: string;
   auditLogPath: string;
+  logsDir: string;
+  tracesLogPath: string;
   screenshotsDir: string;
   authPath: string;
   vapidPath: string;
   pushSubsPath: string;
   schedulesPath: string;
+  tasksPath: string;
   internalTokenPath: string;
   repoRoot: string;
   scriptsDir: string;
@@ -40,16 +44,20 @@ export function resolveStewardPaths(customHome?: string, customRepoRoot?: string
     memoryDir: path.join(homeDir, 'memory'),
     workingMemoryPath: path.join(homeDir, 'memory', 'working.md'),
     projectsMemoryPath: path.join(homeDir, 'memory', 'projects.md'),
+    contextMemoryPath: path.join(homeDir, 'memory', 'context.md'),
     journalDir: path.join(homeDir, 'journal'),
     skillsDir: path.join(homeDir, 'skills'),
     reviewsDir: path.join(homeDir, 'reviews'),
     auditDir: path.join(homeDir, 'audit'),
     auditLogPath: path.join(homeDir, 'audit', 'audit.jsonl'),
+    logsDir: path.join(homeDir, 'logs'),
+    tracesLogPath: path.join(homeDir, 'logs', 'traces.jsonl'),
     screenshotsDir: path.join(homeDir, 'screenshots'),
     authPath: path.join(homeDir, 'auth.json'),
     vapidPath: path.join(homeDir, 'vapid.json'),
     pushSubsPath: path.join(homeDir, 'push-subscriptions.json'),
     schedulesPath: path.join(homeDir, 'schedules.json'),
+    tasksPath: path.join(homeDir, 'tasks.json'),
     internalTokenPath: path.join(homeDir, '.internal-token'),
     repoRoot,
     scriptsDir: path.join(repoRoot, 'scripts'),
@@ -76,6 +84,7 @@ export async function initializeStewardHome(paths: StewardPaths): Promise<{
     fs.mkdir(paths.skillsDir, { recursive: true }),
     fs.mkdir(paths.reviewsDir, { recursive: true }),
     fs.mkdir(paths.auditDir, { recursive: true }),
+    fs.mkdir(paths.logsDir, { recursive: true }),
     fs.mkdir(paths.screenshotsDir, { recursive: true }),
   ]);
 
@@ -93,6 +102,13 @@ export async function initializeStewardHome(paths: StewardPaths): Promise<{
       'utf8',
     );
   }
+  if (!(await exists(paths.contextMemoryPath))) {
+    await fs.writeFile(
+      paths.contextMemoryPath,
+      `# Steward Long-Term Context\n\n_Durable facts, active repos/branches, and recurring workflows Steward remembers across sessions._\n`,
+      'utf8',
+    );
+  }
 
   // Ensure .gitignore inside Steward home ignores transient secrets/screenshots while versioning memory, skills, journal, reviews
   const gitignorePath = path.join(paths.homeDir, '.gitignore');
@@ -101,11 +117,13 @@ export async function initializeStewardHome(paths: StewardPaths): Promise<{
       gitignorePath,
       [
         '.internal-token',
+        '.synthetic-activity/',
         'auth.json',
         'vapid.json',
         'push-subscriptions.json',
         'screenshots/',
         'audit/',
+        'logs/',
       ].join('\n') + '\n',
       'utf8',
     );

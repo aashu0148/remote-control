@@ -18,8 +18,16 @@ export interface WindowEntry {
   title: string;
   bounds: WindowBounds;
   focused: boolean;
+  onCurrentSpace?: boolean;
+  minimized?: boolean;
+  documentPath?: string;
+  projectPath?: string;
+  projectName?: string;
+  gitBranch?: string;
+  rootEntries?: string[];
+  activeWorkspaces?: string[];
   isAgentApp: boolean;
-  agentKind: 'antigravity' | 'claude' | 'codex' | 'chatgpt' | 'cursor' | 'vscode' | 'terminal' | 'other';
+  agentKind: 'antigravity' | 'claude' | 'codex' | 'chatgpt' | 'cursor' | 'vscode' | 'conductor' | 'terminal' | 'other';
   status: WindowStatus;
   oneLineStatus: string;
   lastChangedAt: string;
@@ -41,6 +49,69 @@ export interface StructuredOutput {
   waitingPrompt?: string;
   errorSummary?: string;
   contentHash: string;
+}
+
+export interface WindowFocusVerification {
+  focused: boolean;
+  verified: boolean;
+  frontmostPid?: number;
+  frontmostApp?: string;
+  targetPid?: number;
+  targetWindowId?: string | null;
+  windowExists?: boolean;
+  onCurrentSpace?: boolean;
+  minimized?: boolean;
+  windowTitle?: string;
+  reason?: string | null;
+}
+
+export interface WindowFocusResponse {
+  ok: boolean;
+  focused: boolean;
+  verified: boolean;
+  window?: WindowEntry;
+  screenshotUrl?: string;
+  screenshotError?: string;
+  output?: StructuredOutput | null;
+  focus?: WindowFocusVerification;
+  error?: string;
+}
+
+export interface IdeChatItem {
+  id: string;
+  title: string;
+  subtitle?: string;
+  active?: boolean;
+  index: number;
+  role?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+export type IdeActionKind = 'new-chat' | 'list-chats' | 'switch-chat' | 'send-message' | 'read-reply';
+
+export interface IdeActionResult {
+  ok: boolean;
+  verified: boolean;
+  action: IdeActionKind;
+  adapter: string;
+  panel?: string;
+  windowId: string;
+  app: string;
+  detail?: string;
+  error?: string;
+  buttonClicked?: string;
+  method?: string;
+  historyVisible?: boolean;
+  chats?: IdeChatItem[];
+  selectedChat?: string;
+  delivered?: boolean;
+  replyText?: string;
+  screenshotUrl?: string;
+  output?: StructuredOutput | null;
+  focus?: WindowFocusVerification;
 }
 
 export interface ProcessMemInfo {
@@ -82,6 +153,7 @@ export interface ControlStatus {
   updatedAt: string;
   updatedBy: string;
   startupState: 'active' | 'paused';
+  autoYieldOnHumanInput?: boolean;
 }
 
 export interface ScreenshotPair {
@@ -114,6 +186,171 @@ export interface ConfirmationRequest {
   resolvedAt?: string;
 }
 
+export interface ChatTraceItem {
+  id: string;
+  kind: 'status' | 'thinking' | 'tool' | 'text' | 'error';
+  title: string;
+  detail?: string;
+  toolName?: string;
+  toolUseId?: string;
+  output?: string;
+  status: 'running' | 'done' | 'error';
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface ChatRunState {
+  runId: string;
+  channel: string;
+  status: 'running' | 'done' | 'error';
+  phase: 'starting' | 'thinking' | 'tool' | 'responding' | 'capturing' | 'done' | 'error';
+  statusText: string;
+  model?: string;
+  startedAt: string;
+  finishedAt?: string;
+  durationMs?: number;
+  trace: ChatTraceItem[];
+  streamingMarkdown: string;
+}
+
+export interface InteractiveOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+  value?: string;
+}
+
+export interface InteractivePrompt {
+  id: string;
+  question: string;
+  context?: string;
+  multiSelect: boolean;
+  allowCustom: boolean;
+  submitLabel?: string;
+  taskId?: string;
+  options: InteractiveOption[];
+  answered?: boolean;
+  selectedOptionIds?: string[];
+  customAnswer?: string;
+  answeredAt?: string;
+}
+
+export interface SuggestedAction {
+  id: string;
+  label: string;
+  prompt?: string;
+  kind: 'prompt' | 'delegate' | 'view_task' | 'run_task' | 'focus_window';
+  taskId?: string;
+  windowId?: string;
+}
+
+export interface ProactiveAlert {
+  id: string;
+  severity: 'info' | 'warning' | 'blocker';
+  title: string;
+  detail: string;
+  taskId?: string;
+  windowId?: string;
+  suggestedPrompt?: string;
+  suggestedLabel?: string;
+}
+
+export type TaskStatus = 'active' | 'waiting_user' | 'blocked' | 'paused' | 'completed' | 'failed';
+export type TaskPriority = 'low' | 'normal' | 'high';
+
+export interface TaskMilestone {
+  id: string;
+  title: string;
+  done: boolean;
+  completedAt?: string;
+}
+
+export interface TaskSchedule {
+  enabled: boolean;
+  mode: 'interval' | 'cron' | 'once';
+  intervalMinutes?: number;
+  cron?: string;
+  runAt?: string;
+  nextCheckAt?: string;
+  lastCheckAt?: string;
+  checkCount: number;
+  maxChecks?: number;
+}
+
+export type TaskActivityKind =
+  | 'created'
+  | 'check_started'
+  | 'observation'
+  | 'decision'
+  | 'instructed_window'
+  | 'review_result'
+  | 'blocker'
+  | 'question_asked'
+  | 'user_answered'
+  | 'user_updated'
+  | 'schedule_updated'
+  | 'milestone_done'
+  | 'paused'
+  | 'resumed'
+  | 'completed'
+  | 'error';
+
+export interface TaskActivityEntry {
+  id: string;
+  timestamp: string;
+  kind: TaskActivityKind;
+  summary: string;
+  detail?: string;
+  decision?: string;
+  actionTaken?: string;
+  blocker?: string;
+  windowId?: string;
+  windowApp?: string;
+  screenshotUrl?: string;
+}
+
+export interface AgentTask {
+  id: string;
+  shortId: string;
+  title: string;
+  objective: string;
+  instructions: string;
+  acceptanceCriteria: string[];
+  status: TaskStatus;
+  priority: TaskPriority;
+  progress: number;
+  milestones: TaskMilestone[];
+  windowId?: string;
+  windowApp?: string;
+  windowTitle?: string;
+  projectPath?: string;
+  queuePosition?: number;
+  isChecking: boolean;
+  schedule: TaskSchedule;
+  currentBlocker?: string;
+  nextPlannedAction?: string;
+  lastSummary?: string;
+  lastDecision?: string;
+  pendingQuestion?: InteractivePrompt;
+  activity: TaskActivityEntry[];
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface TaskUpdateSummary {
+  taskId: string;
+  shortId: string;
+  title: string;
+  action: 'created' | 'updated' | 'paused' | 'resumed' | 'completed' | 'deleted' | 'checked';
+  status: TaskStatus;
+  progress: number;
+  nextCheckAt?: string;
+  windowApp?: string;
+  summary?: string;
+}
+
 export interface ChatMessage {
   id: string;
   channel: string;
@@ -125,6 +362,14 @@ export interface ChatMessage {
   confirmationId?: string;
   deliveryConfirmed?: boolean;
   steps?: string[];
+  trace?: ChatTraceItem[];
+  durationMs?: number;
+  model?: string;
+  interactivePrompt?: InteractivePrompt;
+  suggestedActions?: SuggestedAction[];
+  proactiveAlerts?: ProactiveAlert[];
+  taskUpdates?: TaskUpdateSummary[];
+  referencedTaskIds?: string[];
 }
 
 export interface ScheduleItem {
@@ -137,7 +382,9 @@ export interface ScheduleItem {
   enabled: boolean;
   createdAt: string;
   lastRunAt?: string;
+  nextRunAt?: string;
   lastResult?: string;
+  taskId?: string;
 }
 
 export interface SkillMetadata {

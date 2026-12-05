@@ -60,6 +60,21 @@ const projectRoots = (process.env.STEWARD_PROJECT_ROOTS || '~/code,~/coding,~/pr
   .map((s) => s.trim())
   .filter(Boolean);
 
+const SYNTHETIC_OS_INPUT_RE =
+  /(?:\bsteward-os(?:\.sh)?\s+(?:focus-window|relay-message|open-app|close-app|mouse-click|mouse-move|right-click|mouse-drag|mouse-scroll|click-button|type-text|hotkey|chrome)\b|\bsteward-helper\s+(?:click|right-click|move|drag|scroll|type|hotkey|focus|focus-chat-input|click-button)\b|scripts\/(?:macos|linux)\/(?:focus-window|relay-message|open-app|close-app|mouse-click|mouse-move|right-click|mouse-drag|mouse-scroll|click-button|type-text|hotkey|chrome)\.sh\b|\b(?:osascript|cliclick|xdotool|ydotool|wmctrl)\b|\bopen\s+-[a-zA-Z]*a\b)/;
+
+function markSyntheticActivity() {
+  try {
+    const home = process.env.STEWARD_HOME || path.join(os.homedir(), '.steward');
+    const dir = path.join(home, '.synthetic-activity');
+    fs.mkdirSync(dir, { recursive: true });
+    const lastPath = path.join(dir, 'last');
+    fs.writeFileSync(lastPath, `${Date.now()}\n`, 'utf8');
+  } catch {
+    // Best-effort hint; never block tool execution on filesystem errors
+  }
+}
+
 if (toolName === 'Bash' && typeof toolInput.command === 'string') {
   const cmd = toolInput.command;
   const reasons = [];
@@ -76,6 +91,9 @@ if (toolName === 'Bash' && typeof toolInput.command === 'string') {
   if (reasons.length > 0) {
     process.stderr.write(`BLOCKED_REQUIRES_PHONE_CONFIRMATION: ${reasons.join('; ')} [cmd=${cmd.slice(0, 120)}]\n`);
     process.exit(2);
+  }
+  if (SYNTHETIC_OS_INPUT_RE.test(cmd)) {
+    markSyntheticActivity();
   }
 }
 

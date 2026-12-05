@@ -3,7 +3,11 @@ name: chrome-control
 description: Control the user's real logged-in Google Chrome in the background (tabs, URLs, JS, same-origin GET) or guarded foreground (scroll, CSS element click) via scripts/steward-os.sh chrome.
 ---
 
-# chrome-control
+# chrome-controlyou are using a lot of memory, keep working but reduce usage
+you are using a lot of memory, keep working but reduce usage
+you are using a lot of memory, keep working but reduce usage
+you are using a lot of memory, keep working but reduce usage
+
 
 Prefer **background** operations first so you never steal focus or move the user's mouse.
 

@@ -26,5 +26,17 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardBanner.swift" \
   -framework AppKit \
   -o "$OUT_DIR/steward-banner"
 
-chmod +x "$OUT_DIR/steward-helper" "$OUT_DIR/steward-banner"
+echo "Compiling steward-stream..."
+swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardStream.swift" \
+  -framework AppKit \
+  -framework CoreGraphics \
+  -framework CoreImage \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  -framework ImageIO \
+  -framework ScreenCaptureKit \
+  -framework VideoToolbox \
+  -o "$OUT_DIR/steward-stream"
+
+chmod +x "$OUT_DIR/steward-helper" "$OUT_DIR/steward-banner" "$OUT_DIR/steward-stream"
 echo "Built macOS native binaries in $OUT_DIR"

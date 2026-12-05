@@ -30,4 +30,37 @@ if [[ ! -x "$TARGET" ]]; then
   exit 1
 fi
 
+# Track mutating / input-generating Steward OS actions via $STEWARD_HOME/.synthetic-activity
+# so the host ControlManager suppresses human-input auto-yield during execution (even when
+# steward-os.sh is invoked directly by Claude CLI or skills outside ScriptRunner) and for
+# a settling grace window afterward.
+is_mutating_action() {
+  case "$1" in
+    focus-window|relay-message|open-app|close-app|mouse-click|mouse-move|right-click|mouse-drag|mouse-scroll|click-button|click-element|type-text|hotkey|chrome|ide-action)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+if is_mutating_action "$ACTION"; then
+  ACTIVITY_DIR="${STEWARD_HOME:-$HOME/.steward}/.synthetic-activity"
+  LEASE_FILE="$ACTIVITY_DIR/active.$$.$RANDOM"
+  mkdir -p "$ACTIVITY_DIR" 2>/dev/null || true
+  : > "$LEASE_FILE" 2>/dev/null || true
+  : > "$ACTIVITY_DIR/last" 2>/dev/null || true
+
+  cleanup_synthetic_lease() {
+    : > "$ACTIVITY_DIR/last" 2>/dev/null || true
+    rm -f "$LEASE_FILE" 2>/dev/null || true
+  }
+  trap cleanup_synthetic_lease EXIT INT TERM
+
+  status=0
+  "$TARGET" "$@" || status=$?
+  exit "$status"
+fi
+
 exec "$TARGET" "$@"

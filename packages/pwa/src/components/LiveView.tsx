@@ -1,7 +1,24 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Maximize2, Minimize2, RotateCcw, Send, ZoomIn, ZoomOut } from 'lucide-react';
+import {
+  Activity,
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  Gauge,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Monitor,
+  RotateCcw,
+  Send,
+  Wifi,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
 import { api } from '../api';
+import { AdaptiveStreamClient, type StreamQualityPref, type StreamStats } from '../streamClient';
 import type { WindowEntry } from '../types';
+import { BottomSheet } from './BottomSheet';
 
 interface Props {
   targetWindow: WindowEntry | null;
@@ -9,6 +26,46 @@ interface Props {
   onSelectWindow: (win: WindowEntry) => void;
   screenBounds: { width: number; height: number };
   onBack?: () => void;
+}
+
+type TransportMode = 'adaptive' | 'vnc' | 'snapshot';
+
+const QUALITY_OPTIONS: Array<{
+  id: StreamQualityPref;
+  title: string;
+  subtitle: string;
+  badge: string;
+}> = [
+  {
+    id: 'auto',
+    title: 'Auto (Adaptive)',
+    subtitle: 'Adjusts bitrate & resolution live to keep latency low on any connection',
+    badge: 'Recommended',
+  },
+  {
+    id: 'saver',
+    title: 'Data Saver',
+    subtitle: 'Caps at ~170–240 kbps · motion-adaptive up to 12 fps for slow 3G/4G',
+    badge: 'Ultra Low Data',
+  },
+  {
+    id: 'balanced',
+    title: 'Balanced',
+    subtitle: 'Smooth ~340–480 kbps · motion-adaptive up to 18 fps',
+    badge: '720p–1080p',
+  },
+  {
+    id: 'crisp',
+    title: 'Crisp Text HD',
+    subtitle: 'Up to ~630–900 kbps · 24 fps with crisp-on-stop text refinement',
+    badge: 'High Detail',
+  },
+];
+
+function formatBitrate(kbps: number): string {
+  if (kbps <= 0) return 'Idle';
+  if (kbps >= 1000) return `${(kbps / 1000).toFixed(1)}M`;
+  return `${kbps}k`;
 }
 
 export const LiveView: React.FC<Props> = ({
@@ -19,33 +76,141 @@ export const LiveView: React.FC<Props> = ({
   onBack,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const streamClientRef = useRef<AdaptiveStreamClient | null>(null);
   const vncMountRef = useRef<HTMLDivElement | null>(null);
+  const rfbRef = useRef<{
+    disconnect: () => void;
+    sendCredentials: (creds: { password: string }) => void;
+  } | null>(null);
+
   const [mode, setMode] = useState<'window' | 'desktop'>(targetWindow ? 'window' : 'desktop');
-  const [transport, setTransport] = useState<'connecting' | 'vnc' | 'fallback'>('connecting');
+  const [transport, setTransport] = useState<TransportMode>('adaptive');
+  const [vncConnected, setVncConnected] = useState(false);
+  const [qualityPref, setQualityPref] = useState<StreamQualityPref>('auto');
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [stats, setStats] = useState<StreamStats>({
+    connected: false,
+    codec: 'connecting',
+    tier: 'low',
+    tierLabel: 'Adapting',
+    health: 'good',
+    txKbps: 0,
+    fps: 0,
+    rttMs: 0,
+    width: 0,
+    height: 0,
+    droppedTotal: 0,
+    paused: false,
+  });
+
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [command, setCommand] = useState('');
   const [sending, setSending] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
-  const [fallbackUrl, setFallbackUrl] = useState<string>('');
+  const [displayFrameUrl, setDisplayFrameUrl] = useState<string>('');
+  const [showPickerSheet, setShowPickerSheet] = useState(false);
+  const [showQualitySheet, setShowQualitySheet] = useState(false);
+  const [showVncPasswordSheet, setShowVncPasswordSheet] = useState(false);
+  const [vncPasswordInput, setVncPasswordInput] = useState('');
 
-  // Touch pinch-to-zoom & pan state
   const touchState = useRef<{
     lastDist: number | null;
-    lastMid: { x: number; y: number } | null;
     dragging: boolean;
     lastSingle: { x: number; y: number } | null;
-  }>({ lastDist: null, lastMid: null, dragging: false, lastSingle: null });
+    lastTap: number;
+  }>({ lastDist: null, dragging: false, lastSingle: null, lastTap: 0 });
 
-  // Connect noVNC over authenticated /ws/vnc in strict view-only mode (V2, Decisions)
+  const activeWindowId = mode === 'window' && targetWindow ? targetWindow.id : null;
+
+  // Auto-dismiss transient status pill
   useEffect(() => {
+    if (!statusNote) return;
+    const t = window.setTimeout(() => setStatusNote(null), 3200);
+    return () => window.clearTimeout(t);
+  }, [statusNote]);
+
+  // Primary Transport: Low-latency hardware H.264 / adaptive JPEG stream over /ws/stream
+  useEffect(() => {
+    if (transport !== 'adaptive') return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    setHasFirstFrame(false);
+    setStreamError(null);
+    let receivedFirst = false;
+
+    const client = new AdaptiveStreamClient({
+      canvas,
+      windowId: activeWindowId,
+      quality: qualityPref,
+      zoom: scale,
+      onStats: (next) => setStats(next),
+      onFirstFrame: () => {
+        receivedFirst = true;
+        setHasFirstFrame(true);
+        setStreamError(null);
+      },
+      onError: (msg) => {
+        setStreamError(msg);
+      },
+    });
+    streamClientRef.current = client;
+
+    // If no frame arrives within 6s (e.g., Screen Recording permission missing on macOS),
+    // automatically fall back to compressed HTTP JPEG snapshot polling so the user still sees their screen
+    const fallbackWatchdog = window.setTimeout(() => {
+      if (!receivedFirst) {
+        setStatusNote('Switching to compressed JPEG stream…');
+        setTransport('snapshot');
+      }
+    }, 6000);
+
+    return () => {
+      window.clearTimeout(fallbackWatchdog);
+      client.destroy();
+      streamClientRef.current = null;
+    };
+    // Intentionally connect once per transport activation; target/quality/zoom update dynamically below!
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transport]);
+
+  // Dynamically switch captured window or full desktop without reconnecting WebSocket
+  useEffect(() => {
+    if (transport === 'adaptive') {
+      streamClientRef.current?.setTarget(activeWindowId);
+      setScale(1);
+      setPan({ x: 0, y: 0 });
+    }
+  }, [transport, activeWindowId]);
+
+  // Dynamically update quality preference without reconnecting WebSocket
+  useEffect(() => {
+    if (transport === 'adaptive') {
+      streamClientRef.current?.setQuality(qualityPref);
+    }
+  }, [transport, qualityPref]);
+
+  // Zoom-aware resolution hint (debounced slightly so pinch gestures stay silky smooth)
+  useEffect(() => {
+    if (transport !== 'adaptive') return;
+    const t = window.setTimeout(() => {
+      streamClientRef.current?.setZoom(scale);
+    }, 220);
+    return () => window.clearTimeout(t);
+  }, [transport, scale]);
+
+  // Optional Legacy VNC transport (user-selectable in Stream Quality sheet)
+  useEffect(() => {
+    if (transport !== 'vnc') return;
     let disposed = false;
-    let rfb: { disconnect: () => void; viewOnly: boolean; scaleViewport: boolean } | null = null;
     const mount = vncMountRef.current;
+    setVncConnected(false);
 
     const connectVnc = async () => {
       if (!mount) return;
-      setTransport('connecting');
       try {
         const { default: RFB } = await import('@novnc/novnc');
         if (disposed || !mount) return;
@@ -59,68 +224,51 @@ export const LiveView: React.FC<Props> = ({
         });
         instance.viewOnly = true;
         instance.scaleViewport = true;
-        rfb = instance;
+        instance.qualityLevel = qualityPref === 'saver' ? 2 : qualityPref === 'crisp' ? 6 : 4;
+        instance.compressionLevel = 6;
+        rfbRef.current = instance;
 
         instance.addEventListener('credentialsrequired', () => {
           if (vncCreds.hasPassword) {
             instance.sendCredentials({ password: vncCreds.password });
-          } else {
-            const pw = window.prompt('Enter VNC Screen Sharing password:');
-            if (pw) instance.sendCredentials({ password: pw });
-            else setTransport('fallback');
+          } else if (!disposed) {
+            setShowVncPasswordSheet(true);
           }
         });
         instance.addEventListener('connect', () => {
-          if (!disposed) setTransport('vnc');
+          if (!disposed) setVncConnected(true);
         });
         instance.addEventListener('disconnect', () => {
-          if (!disposed) setTransport('fallback');
+          if (!disposed) {
+            setVncConnected(false);
+            setStatusNote('VNC disconnected — switched back to Adaptive Stream');
+            setTransport('adaptive');
+          }
         });
       } catch {
-        if (!disposed) setTransport('fallback');
+        if (!disposed) {
+          setStatusNote('VNC unavailable — using Adaptive Stream');
+          setTransport('adaptive');
+        }
       }
     };
 
     void connectVnc();
 
-    // If VNC handshake hasn't connected within 3s (e.g. host Screen Sharing/x11vnc disabled), switch cleanly to live-frame stream
-    const fallbackTimer = window.setTimeout(() => {
-      setTransport((curr) => (curr === 'connecting' ? 'fallback' : curr));
-    }, 3000);
-
     return () => {
       disposed = true;
-      window.clearTimeout(fallbackTimer);
       try {
-        rfb?.disconnect();
+        rfbRef.current?.disconnect();
       } catch {
         // ignore
       }
+      rfbRef.current = null;
     };
-  }, []);
+  }, [transport, qualityPref]);
 
-  // Live-frame fallback polling (~2 fps window/desktop stream) if host VNC isn't enabled yet
+  // Auto-zoom VNC viewport to target window bounds when in legacy VNC mode
   useEffect(() => {
-    if (transport !== 'fallback') return;
-    let active = true;
-    let timer: number | undefined;
-
-    const refreshFrame = () => {
-      if (!active) return;
-      const winParam = mode === 'window' && targetWindow ? `windowId=${encodeURIComponent(targetWindow.id)}&` : '';
-      setFallbackUrl(`/api/live-frame?${winParam}t=${Date.now()}`);
-      timer = window.setTimeout(refreshFrame, 550);
-    };
-    refreshFrame();
-    return () => {
-      active = false;
-      if (timer) window.clearTimeout(timer);
-    };
-  }, [transport, mode, targetWindow]);
-
-  // Auto-zoom VNC viewport to target window bounds using exact host screen resolution (V2, Decisions)
-  useEffect(() => {
-    if (transport === 'vnc' && mode === 'window' && targetWindow && containerRef.current) {
+    if (transport === 'vnc' && vncConnected && mode === 'window' && targetWindow && containerRef.current) {
       const rect = containerRef.current.getBoundingClientRect();
       const desktopW = Math.max(screenBounds.width || 1440, targetWindow.bounds.x + targetWindow.bounds.width);
       const desktopH = Math.max(screenBounds.height || 900, targetWindow.bounds.y + targetWindow.bounds.height);
@@ -133,11 +281,64 @@ export const LiveView: React.FC<Props> = ({
       const offsetY = (0.5 - winCenterY) * rect.height * zoom;
       setScale(Number(zoom.toFixed(2)));
       setPan({ x: Math.round(offsetX), y: Math.round(offsetY) });
-    } else {
+    } else if (transport !== 'adaptive') {
       setScale(1);
       setPan({ x: 0, y: 0 });
     }
-  }, [transport, mode, targetWindow, screenBounds]);
+  }, [transport, vncConnected, mode, targetWindow, screenBounds]);
+
+  // Compressed JPEG snapshot fallback (only used if native ScreenCaptureKit & ffmpeg both unavailable)
+  useEffect(() => {
+    if (transport !== 'snapshot') return;
+    let active = true;
+    let timer: number | undefined;
+
+    const loadNextFrame = () => {
+      if (!active) return;
+      if (document.visibilityState === 'hidden') {
+        timer = window.setTimeout(loadNextFrame, 1200);
+        return;
+      }
+      const winParam = activeWindowId ? `windowId=${encodeURIComponent(activeWindowId)}&` : '';
+      const maxDim = qualityPref === 'saver' ? 640 : qualityPref === 'crisp' ? 1280 : 960;
+      const q = qualityPref === 'saver' ? 48 : qualityPref === 'crisp' ? 72 : 60;
+      const nextUrl = `/api/live-frame?${winParam}maxDim=${maxDim}&q=${q}&t=${Date.now()}`;
+      const started = performance.now();
+      const preloader = new Image();
+      preloader.onload = () => {
+        if (!active) return;
+        const elapsed = performance.now() - started;
+        setDisplayFrameUrl(nextUrl);
+        // Adapt polling pace to actual network speed so slow links never pile up
+        const nextDelay = Math.max(350, Math.min(2000, Math.round(elapsed * 0.8)));
+        timer = window.setTimeout(loadNextFrame, nextDelay);
+      };
+      preloader.onerror = () => {
+        if (!active) return;
+        timer = window.setTimeout(loadNextFrame, 1500);
+      };
+      preloader.src = nextUrl;
+    };
+
+    loadNextFrame();
+    return () => {
+      active = false;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [transport, activeWindowId, qualityPref]);
+
+  const clampPan = (x: number, y: number, currentScale: number) => {
+    const maxOffset = Math.max(0, (currentScale - 1) * 240 + 60);
+    return {
+      x: Math.max(-maxOffset, Math.min(maxOffset, x)),
+      y: Math.max(-maxOffset, Math.min(maxOffset, y)),
+    };
+  };
+
+  const resetZoom = () => {
+    setScale(1);
+    setPan({ x: 0, y: 0 });
+  };
 
   const onTouchStart = (e: React.TouchEvent) => {
     if (e.touches.length === 2) {
@@ -146,6 +347,17 @@ export const LiveView: React.FC<Props> = ({
       touchState.current.lastDist = Math.hypot(dx, dy);
       touchState.current.dragging = false;
     } else if (e.touches.length === 1) {
+      const now = Date.now();
+      if (now - touchState.current.lastTap < 280) {
+        if (scale > 1.15) {
+          resetZoom();
+        } else {
+          setScale(2.2);
+        }
+        touchState.current.lastTap = 0;
+        return;
+      }
+      touchState.current.lastTap = now;
       touchState.current.dragging = true;
       touchState.current.lastSingle = { x: e.touches[0].clientX, y: e.touches[0].clientY };
     }
@@ -163,7 +375,7 @@ export const LiveView: React.FC<Props> = ({
       const dx = e.touches[0].clientX - touchState.current.lastSingle.x;
       const dy = e.touches[0].clientY - touchState.current.lastSingle.y;
       touchState.current.lastSingle = { x: e.touches[0].clientX, y: e.touches[0].clientY };
-      setPan((p) => ({ x: p.x + dx, y: p.y + dy }));
+      setPan((p) => clampPan(p.x + dx, p.y + dy, scale));
     }
   };
 
@@ -194,103 +406,97 @@ export const LiveView: React.FC<Props> = ({
     }
   };
 
-  return (
-    <div className="flex flex-col h-[calc(100vh-52px)] bg-black">
-      {/* Top toolbar */}
-      <div className="px-3 py-2 bg-[#0e1420] border-b border-slate-800 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          {onBack && (
-            <button type="button" onClick={onBack} className="text-slate-300 hover:text-white">
-              <ArrowLeft className="w-4 h-4" />
-            </button>
-          )}
-          <div className="min-w-0">
-            {windows.length > 1 ? (
-              <select
-                value={mode === 'desktop' ? '__desktop__' : (targetWindow?.id ?? '__desktop__')}
-                onChange={(e) => {
-                  if (e.target.value === '__desktop__') {
-                    setMode('desktop');
-                  } else {
-                    const found = windows.find((w) => w.id === e.target.value);
-                    if (found) {
-                      onSelectWindow(found);
-                      setMode('window');
-                    }
-                  }
-                }}
-                className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-0.5 text-xs font-semibold text-white max-w-[165px]"
-              >
-                {windows.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.app} — {w.title.slice(0, 22)}
-                  </option>
-                ))}
-                <option value="__desktop__">Full Desktop</option>
-              </select>
-            ) : (
-              <div className="text-xs font-semibold text-white truncate">
-                {mode === 'window' && targetWindow ? `${targetWindow.app} — Live` : 'Full Desktop — Live'}
-              </div>
-            )}
-            <div className="text-[10px] text-slate-400 mt-0.5">
-              {transport === 'vnc'
-                ? 'noVNC (view-only · low latency)'
-                : transport === 'connecting'
-                  ? 'Connecting to VNC…'
-                  : 'Live Frame Stream (enable VNC for 60fps)'}
-            </div>
-          </div>
-        </div>
+  const handleSubmitVncPassword = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (vncPasswordInput && rfbRef.current) {
+      rfbRef.current.sendCredentials({ password: vncPasswordInput });
+      setVncPasswordInput('');
+      setShowVncPasswordSheet(false);
+    } else {
+      setShowVncPasswordSheet(false);
+      setTransport('adaptive');
+    }
+  };
 
-        <div className="flex items-center gap-1 shrink-0">
-          {targetWindow && (
+  const activeTitle = mode === 'window' && targetWindow ? targetWindow.app : 'Full Desktop';
+
+  const healthDotClass =
+    transport === 'vnc'
+      ? vncConnected
+        ? 'bg-emerald-400 animate-pulse'
+        : 'bg-amber-400 animate-pulse'
+      : transport === 'snapshot'
+        ? 'bg-sky-400 animate-pulse'
+        : !stats.connected
+          ? 'bg-amber-400 animate-pulse'
+          : stats.health === 'poor'
+            ? 'bg-rose-400 animate-pulse'
+            : stats.health === 'fair'
+              ? 'bg-amber-400 animate-pulse'
+              : 'bg-emerald-400 animate-pulse';
+
+  const codecLabel =
+    stats.codec === 'hevc' ? 'HEVC' : stats.codec === 'h264' ? 'H.264' : 'JPEG';
+
+  const pillLabel =
+    transport === 'vnc'
+      ? vncConnected
+        ? 'VNC'
+        : 'VNC…'
+      : transport === 'snapshot'
+        ? 'JPEG'
+        : !stats.connected
+          ? 'Connecting'
+          : `${codecLabel} · ${formatBitrate(stats.txKbps)}`;
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col bg-slate-950 dark:bg-black">
+      {/* Clean Mobile Top Toolbar */}
+      <div className="shrink-0 px-3 py-1.5 bg-white border-b border-slate-200/90 dark:bg-[#0b0f16] dark:border-white/[0.08] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+          {onBack && (
             <button
               type="button"
-              onClick={() => setMode((m) => (m === 'window' ? 'desktop' : 'window'))}
-              className="px-2 py-1 rounded-lg bg-slate-800 text-slate-200 text-[11px] flex items-center gap-1"
+              onClick={onBack}
+              aria-label="Back to Glance"
+              className="w-11 h-11 -ml-1 rounded-xl active:bg-slate-100 text-slate-700 dark:active:bg-white/[0.08] dark:text-slate-200 active:scale-95 flex items-center justify-center shrink-0 transition"
             >
-              {mode === 'window' ? <Maximize2 className="w-3 h-3" /> : <Minimize2 className="w-3 h-3" />}
-              {mode === 'window' ? 'Full' : 'Window'}
+              <ArrowLeft className="w-5 h-5" />
             </button>
           )}
+
           <button
             type="button"
-            onClick={() => setScale((s) => Math.min(4, Number((s + 0.35).toFixed(2))))}
-            className="p-1.5 rounded-lg bg-slate-800 text-slate-300"
-            aria-label="Zoom in"
+            onClick={() => setShowPickerSheet(true)}
+            className="h-11 px-3 rounded-xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 dark:bg-[#161b24] dark:border-white/[0.09] dark:active:bg-[#1e2532] active:scale-[0.98] flex items-center gap-2 min-w-0 max-w-full transition"
           >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setScale((s) => Math.max(1, Number((s - 0.35).toFixed(2))))}
-            className="p-1.5 rounded-lg bg-slate-800 text-slate-300"
-            aria-label="Zoom out"
-          >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setScale(1);
-              setPan({ x: 0, y: 0 });
-            }}
-            className="p-1.5 rounded-lg bg-slate-800 text-slate-300"
-            aria-label="Reset zoom"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
+            <Monitor className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span className="text-[14px] font-semibold text-slate-950 dark:text-white truncate">{activeTitle}</span>
+            <ChevronDown className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
           </button>
         </div>
+
+        {/* Tappable Live Stream Quality & Network Stats Pill (44px tap target) */}
+        <button
+          type="button"
+          onClick={() => setShowQualitySheet(true)}
+          aria-label="Stream quality and network stats"
+          className="h-11 px-3 rounded-xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 dark:bg-white/[0.05] dark:border-white/[0.09] dark:active:bg-white/[0.12] active:scale-95 flex items-center gap-2 shrink-0 transition"
+        >
+          <span className={`w-2 h-2 rounded-full shrink-0 ${healthDotClass}`} />
+          <span className="text-[12px] font-semibold text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
+            {pillLabel}
+          </span>
+        </button>
       </div>
 
-      {/* Pinch-to-zoom viewport */}
+      {/* Pinch-to-zoom Live Canvas */}
       <div
         ref={containerRef}
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
-        className="flex-1 relative overflow-hidden bg-black flex items-center justify-center touch-none"
+        className="flex-1 min-h-0 relative overflow-hidden bg-black flex items-center justify-center touch-none"
       >
         <div
           style={{
@@ -299,51 +505,353 @@ export const LiveView: React.FC<Props> = ({
           }}
           className="w-full h-full flex items-center justify-center transition-transform duration-75"
         >
+          {/* Adaptive Hardware H.264 / WS-JPEG Canvas */}
+          <canvas
+            ref={canvasRef}
+            className={`max-w-full max-h-full object-contain select-none pointer-events-none ${
+              transport === 'adaptive' && hasFirstFrame ? 'block' : 'hidden'
+            }`}
+          />
+
+          {/* Legacy VNC Mount */}
           <div
             ref={vncMountRef}
             className={`w-full h-full ${transport === 'vnc' ? 'block' : 'hidden'}`}
           />
-          {transport !== 'vnc' && fallbackUrl && (
+
+          {/* Snapshot JPEG Fallback */}
+          {transport === 'snapshot' && displayFrameUrl && (
             <img
-              src={fallbackUrl}
+              src={displayFrameUrl}
               alt="Live host screen"
               className="max-w-full max-h-full object-contain select-none pointer-events-none"
             />
           )}
+
+          {/* Loading State */}
+          {((transport === 'adaptive' && !hasFirstFrame) ||
+            (transport === 'snapshot' && !displayFrameUrl)) && (
+            <div className="flex flex-col items-center gap-2.5 text-slate-400 px-6 text-center">
+              <Loader2 className="w-6 h-6 animate-spin text-emerald-400" />
+              <span className="text-[13px] font-medium text-slate-300">
+                {streamError ? 'Starting fallback stream…' : 'Starting low-latency stream…'}
+              </span>
+              {streamError && (
+                <span className="text-[12px] text-amber-300/90 max-w-[280px] leading-snug">
+                  {streamError}
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
+        {/* Status Feedback Pill */}
         {statusNote && (
-          <div className="absolute top-2.5 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-slate-900/90 border border-slate-700 text-[11px] text-emerald-300 shadow-lg">
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-[#11151e]/95 border border-emerald-500/35 text-[13px] font-medium text-emerald-200 shadow-xl whitespace-nowrap max-w-[90%] truncate">
             {statusNote}
           </div>
         )}
+
+        {/* Floating Thumb-Friendly Zoom & Crop Controls (44px hit targets) */}
+        <div className="absolute bottom-3 right-3 flex items-center gap-1 p-1 rounded-2xl bg-[#0b0f16]/88 backdrop-blur-md border border-white/[0.12] shadow-xl">
+          {targetWindow && (
+            <button
+              type="button"
+              onClick={() => setMode((m) => (m === 'window' ? 'desktop' : 'window'))}
+              aria-label={mode === 'window' ? 'Show full desktop' : 'Crop to window'}
+              className="h-11 px-2.5 rounded-xl active:bg-white/10 active:scale-95 text-slate-200 text-[12px] font-semibold flex items-center gap-1 transition"
+            >
+              {mode === 'window' ? <Maximize2 className="w-4 h-4" /> : <Minimize2 className="w-4 h-4" />}
+              <span>{mode === 'window' ? 'Full' : 'Win'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setScale((s) => Math.max(1, Number((s - 0.4).toFixed(2))))}
+            aria-label="Zoom out"
+            className="w-11 h-11 rounded-xl active:bg-white/10 active:scale-95 flex items-center justify-center text-slate-200 transition"
+          >
+            <ZoomOut className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={resetZoom}
+            aria-label="Reset zoom"
+            className="h-11 px-2 rounded-xl active:bg-white/10 active:scale-95 text-[12px] font-semibold text-slate-200 tabular-nums flex items-center gap-1 transition"
+          >
+            {scale > 1.05 ? <RotateCcw className="w-3.5 h-3.5 text-emerald-400" /> : null}
+            <span>{scale.toFixed(1)}×</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setScale((s) => Math.min(4, Number((s + 0.4).toFixed(2))))}
+            aria-label="Zoom in"
+            className="w-11 h-11 rounded-xl active:bg-white/10 active:scale-95 flex items-center justify-center text-slate-200 transition"
+          >
+            <ZoomIn className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
-      {/* Floating command bar while watching live (J4.3) */}
+      {/* Bottom Live Command Bar */}
       <form
         onSubmit={handleLiveCommand}
-        className="safe-bottom px-3 py-2 bg-[#0e1420]/95 border-t border-slate-800 flex items-center gap-2"
+        className="shrink-0 safe-bottom px-3.5 py-2.5 bg-white/95 border-t border-slate-200/90 dark:bg-[#0b0f16]/95 dark:border-white/[0.08] backdrop-blur-xl flex items-center gap-2"
       >
         <input
           type="text"
           value={command}
           onChange={(e) => setCommand(e.target.value)}
+          enterKeyHint="send"
           placeholder={
             targetWindow && mode === 'window'
-              ? `Ask Steward to act in ${targetWindow.app}…`
-              : 'Ask Steward to act on screen…'
+              ? `Tell Steward to act in ${targetWindow.app}…`
+              : 'Tell Steward to act on screen…'
           }
-          className="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3.5 py-2 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+          className="flex-1 h-11 rounded-2xl bg-slate-100 border border-slate-300/90 px-4 text-[16px] text-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-emerald-600 dark:bg-[#161b24] dark:border-white/[0.1] dark:text-white dark:placeholder:text-slate-500 dark:focus:border-emerald-500"
         />
         <button
           type="submit"
           disabled={sending || !command.trim()}
-          className="p-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950"
           aria-label="Send live command"
+          className="w-11 h-11 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-35 flex items-center justify-center shrink-0 transition"
         >
-          <Send className="w-4 h-4" />
+          {sending ? <Loader2 className="w-5 h-5 animate-spin" /> : <Send className="w-5 h-5" />}
         </button>
       </form>
+
+      {/* Window / Desktop Target Picker Sheet */}
+      <BottomSheet
+        open={showPickerSheet}
+        onClose={() => setShowPickerSheet(false)}
+        title="Choose Live View Target"
+        subtitle="Switch between full desktop or any open window"
+      >
+        <div className="space-y-2">
+          <button
+            type="button"
+            onClick={() => {
+              setMode('desktop');
+              setShowPickerSheet(false);
+            }}
+            className={`w-full min-h-[54px] px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition ${
+              mode === 'desktop'
+                ? 'bg-emerald-50 border-emerald-400 text-slate-950 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-white'
+                : 'bg-slate-50 border-slate-200 text-slate-800 active:bg-slate-100 dark:bg-[#161b24] dark:border-white/[0.07] dark:text-slate-200 dark:active:bg-[#1e2532]'
+            }`}
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <Monitor className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-[15px] font-semibold">Full Desktop</div>
+                <div className="text-[12px] text-slate-600 dark:text-slate-400">View your entire Mac screen</div>
+              </div>
+            </div>
+            {mode === 'desktop' && <Check className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />}
+          </button>
+
+          {windows.map((w) => {
+            const selected = mode === 'window' && targetWindow?.id === w.id;
+            return (
+              <button
+                key={w.id}
+                type="button"
+                onClick={() => {
+                  onSelectWindow(w);
+                  setMode('window');
+                  setShowPickerSheet(false);
+                  if (w.onCurrentSpace === false || w.minimized) {
+                    setStatusNote(`Switching to ${w.app}…`);
+                    void api
+                      .focusWindow(w.id, { captureScreenshot: false, readOutput: false })
+                      .then(() => setStatusNote(`Switched to ${w.app}`))
+                      .catch((err) =>
+                        setStatusNote(err instanceof Error ? err.message : `Could not focus ${w.app}`),
+                      );
+                  }
+                }}
+                className={`w-full min-h-[54px] px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition ${
+                  selected
+                    ? 'bg-emerald-50 border-emerald-400 text-slate-950 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-white'
+                    : 'bg-slate-50 border-slate-200 text-slate-800 active:bg-slate-100 dark:bg-[#161b24] dark:border-white/[0.07] dark:text-slate-200 dark:active:bg-[#1e2532]'
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-[15px] font-semibold truncate">{w.app}</div>
+                  <div className="text-[12px] text-slate-600 dark:text-slate-400 truncate mt-0.5">{w.title}</div>
+                </div>
+                {selected && <Check className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      </BottomSheet>
+
+      {/* Stream Quality & Live Network Diagnostics Sheet */}
+      <BottomSheet
+        open={showQualitySheet}
+        onClose={() => setShowQualitySheet(false)}
+        title="Stream Quality & Latency"
+        subtitle="Google Meet-style adaptive video for low bandwidth"
+      >
+        <div className="space-y-4">
+          {/* Live Telemetry Summary Strip */}
+          <div className="grid grid-cols-3 gap-2">
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                <Gauge className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>Bandwidth</span>
+              </div>
+              <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
+                {transport === 'adaptive' ? `${stats.txKbps} kbps` : transport === 'vnc' ? 'VNC' : 'JPEG'}
+              </div>
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 truncate">
+                {transport === 'adaptive' ? stats.tierLabel : 'Fallback'}
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                <Wifi className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+                <span>Latency</span>
+              </div>
+              <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
+                {transport === 'adaptive' && stats.rttMs > 0 ? `${stats.rttMs} ms` : '—'}
+              </div>
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                {stats.health === 'good' ? 'Smooth' : stats.health === 'fair' ? 'Adapting' : 'Congested'}
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
+              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                <Activity className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
+                <span>Video</span>
+              </div>
+              <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
+                {transport === 'adaptive' ? `${stats.fps} fps` : '—'}
+              </div>
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums truncate">
+                {stats.width > 0 ? `${stats.width}×${stats.height}` : stats.codec.toUpperCase()}
+              </div>
+            </div>
+          </div>
+
+          {/* Quality Mode Cards */}
+          <div className="space-y-2">
+            <div className="text-[12px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 px-1">
+              Quality Mode
+            </div>
+            {QUALITY_OPTIONS.map((opt) => {
+              const active = qualityPref === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setQualityPref(opt.id);
+                    if (transport !== 'adaptive') setTransport('adaptive');
+                    setShowQualitySheet(false);
+                  }}
+                  className={`w-full min-h-[56px] px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition active:scale-[0.99] ${
+                    active
+                      ? 'bg-emerald-50 border-emerald-400 text-slate-950 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-white'
+                      : 'bg-slate-50 border-slate-200 text-slate-800 active:bg-slate-100 dark:bg-[#161b24] dark:border-white/[0.07] dark:text-slate-200 dark:active:bg-[#1e2532]'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[15px] font-semibold">{opt.title}</span>
+                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700 dark:bg-white/[0.08] dark:text-slate-300">
+                        {opt.badge}
+                      </span>
+                    </div>
+                    <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5 leading-snug">{opt.subtitle}</div>
+                  </div>
+                  {active && <Check className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Transport Switcher */}
+          <div className="space-y-2 pt-1 border-t border-slate-200/80 dark:border-white/[0.08]">
+            <div className="text-[12px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 px-1">
+              Transport Engine
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setTransport('adaptive');
+                  setShowQualitySheet(false);
+                }}
+                className={`min-h-[48px] px-3 py-2.5 rounded-2xl border text-[13px] font-semibold transition active:scale-95 ${
+                  transport === 'adaptive'
+                    ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
+                    : 'bg-slate-50 border-slate-200 text-slate-700 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
+                }`}
+              >
+                Adaptive HEVC/H.264
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTransport('vnc');
+                  setShowQualitySheet(false);
+                }}
+                className={`min-h-[48px] px-3 py-2.5 rounded-2xl border text-[13px] font-semibold transition active:scale-95 ${
+                  transport === 'vnc'
+                    ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
+                    : 'bg-slate-50 border-slate-200 text-slate-700 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
+                }`}
+              >
+                Legacy VNC
+              </button>
+            </div>
+          </div>
+        </div>
+      </BottomSheet>
+
+      {/* VNC Password Bottom Sheet (replaces browser window.prompt) */}
+      <BottomSheet
+        open={showVncPasswordSheet}
+        onClose={() => {
+          setShowVncPasswordSheet(false);
+          setTransport('adaptive');
+        }}
+        title="Screen Sharing Password"
+        subtitle="Enter your Mac VNC password or switch back to Adaptive Stream"
+      >
+        <form onSubmit={handleSubmitVncPassword} className="space-y-4">
+          <input
+            type="password"
+            value={vncPasswordInput}
+            onChange={(e) => setVncPasswordInput(e.target.value)}
+            placeholder="VNC Password"
+            className="w-full h-12 rounded-xl bg-slate-50 border border-slate-300 px-4 text-[16px] text-slate-950 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600 dark:bg-[#06080c] dark:border-white/[0.12] dark:text-white dark:placeholder:text-slate-500 dark:focus:border-emerald-500"
+            autoFocus
+          />
+          <div className="space-y-2.5">
+            <button
+              type="submit"
+              className="w-full h-12 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[15px]"
+            >
+              Connect VNC
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setShowVncPasswordSheet(false);
+                setTransport('adaptive');
+              }}
+              className="w-full h-12 rounded-2xl bg-slate-100 active:bg-slate-200 text-slate-800 dark:bg-white/[0.07] dark:active:bg-white/[0.12] dark:text-slate-200 font-medium text-[15px]"
+            >
+              Use Adaptive Video Stream
+            </button>
+          </div>
+        </form>
+      </BottomSheet>
     </div>
   );
 };

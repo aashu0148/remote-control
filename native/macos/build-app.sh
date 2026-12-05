@@ -99,7 +99,7 @@ mkdir -p "$RUNTIME_DIR/packages/pwa"
 cp -R "$REPO_ROOT/packages/pwa/dist" "$RUNTIME_DIR/packages/pwa/dist"
 cp -R "$REPO_ROOT/scripts" "$RUNTIME_DIR/scripts"
 cp -R "$REPO_ROOT/skills" "$RUNTIME_DIR/skills"
-chmod +x "$RUNTIME_DIR/scripts/steward-os.sh" "$RUNTIME_DIR/scripts/steward-tool-guard.mjs" "$RUNTIME_DIR/scripts/macos/"*.sh "$RUNTIME_DIR/scripts/linux/"*.sh
+chmod +x "$RUNTIME_DIR/scripts/steward-os.sh" "$RUNTIME_DIR/scripts/steward-tool-guard.mjs" "$RUNTIME_DIR/scripts/macos/"*.sh "$RUNTIME_DIR/scripts/macos/"*.mjs "$RUNTIME_DIR/scripts/linux/"*.sh
 
 echo "==> Building StewardHelper binary..."
 swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardHelper.swift" \
@@ -109,6 +109,19 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardHelper.swift" \
   -framework Vision \
   -o "$SCRIPT_DIR/bin/steward-helper"
 cp "$SCRIPT_DIR/bin/steward-helper" "$MACOS_DIR/steward-helper"
+
+echo "==> Building StewardStream (ScreenCaptureKit + VideoToolbox) binary..."
+swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardStream.swift" \
+  -framework AppKit \
+  -framework CoreGraphics \
+  -framework CoreImage \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  -framework ImageIO \
+  -framework ScreenCaptureKit \
+  -framework VideoToolbox \
+  -o "$SCRIPT_DIR/bin/steward-stream"
+cp "$SCRIPT_DIR/bin/steward-stream" "$MACOS_DIR/steward-stream"
 
 SWIFT_EXTRA_FLAGS=()
 HAS_SPARKLE=0
@@ -135,7 +148,7 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardApp.swift" \
   ${SWIFT_EXTRA_FLAGS[@]+"${SWIFT_EXTRA_FLAGS[@]}"} \
   -o "$MACOS_DIR/Steward"
 
-chmod +x "$MACOS_DIR/Steward" "$MACOS_DIR/steward-helper"
+chmod +x "$MACOS_DIR/Steward" "$MACOS_DIR/steward-helper" "$MACOS_DIR/steward-stream"
 
 SPARKLE_PLIST_BLOCK=""
 if [[ "$HAS_SPARKLE" == "1" ]]; then
@@ -223,6 +236,7 @@ if [[ "$SIGN_ID" != "-" ]]; then
     done
   fi
   codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$MACOS_DIR/steward-helper"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$MACOS_DIR/steward-stream"
   codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP_DIR"
 else
   echo "    No Apple Developer certificate accessible; falling back to ad-hoc signature."

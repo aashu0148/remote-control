@@ -22,13 +22,17 @@ export type OsScriptAction =
   | 'mouse-drag'
   | 'mouse-scroll'
   | 'click-button'
+  | 'click-element'
+  | 'inspect-ui'
+  | 'ide-action'
   | 'type-text'
   | 'hotkey'
   | 'chrome'
   | 'screen-bounds'
   | 'idle-time'
   | 'ocr'
-  | 'host-health';
+  | 'host-health'
+  | 'window-context';
 
 const MUTATING_ACTIONS = new Set<OsScriptAction>([
   'focus-window',
@@ -41,6 +45,8 @@ const MUTATING_ACTIONS = new Set<OsScriptAction>([
   'mouse-drag',
   'mouse-scroll',
   'click-button',
+  'click-element',
+  'ide-action',
   'type-text',
   'hotkey',
   'chrome',
@@ -66,12 +72,14 @@ export class ScriptRunner {
     args: string[] = [],
     timeoutMs = 15000,
   ): Promise<string> {
-    // Allow read-only chrome inspection queries (windows/url/get) even while Paused
+    // Allow read-only chrome inspection queries (windows/url/get) and read-only IDE inspections even while Paused
     const isReadOnlyChrome = action === 'chrome' && ['windows', 'url', 'get', 'wait'].includes(args[0] ?? '');
-    const isMutating = MUTATING_ACTIONS.has(action) && !isReadOnlyChrome;
+    const isReadOnlyIde = action === 'ide-action' && ['inspect', 'read-reply'].includes(args[0] ?? '');
+    const isMutating = MUTATING_ACTIONS.has(action) && !isReadOnlyChrome && !isReadOnlyIde;
+    let releaseSynthetic: (() => void) | null = null;
     if (isMutating) {
       this.control.assertCanAct();
-      this.control.markSyntheticInput();
+      releaseSynthetic = this.control.beginSyntheticAction();
     }
 
     const dispatcher = path.join(this.paths.scriptsDir, 'steward-os.sh');
@@ -79,16 +87,14 @@ export class ScriptRunner {
       const { stdout } = await execFileAsync(dispatcher, [action, ...args], {
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
+        env: {
+          ...process.env,
+          STEWARD_HOME: this.paths.homeDir,
+        },
       });
-      if (isMutating) {
-        this.control.markSyntheticInput();
-      }
       return stdout.trim();
-    } catch (err) {
-      if (isMutating) {
-        this.control.markSyntheticInput();
-      }
-      throw err;
+    } finally {
+      releaseSynthetic?.();
     }
   }
 

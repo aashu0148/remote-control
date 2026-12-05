@@ -1,9 +1,11 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import cookieParser from 'cookie-parser';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
@@ -20,13 +22,19 @@ import { AuditAndJournalStore } from './audit.js';
 import { AuthManager } from './auth.js';
 import { initializeStewardHome, resolveStewardPaths, saveStewardConfig, type StewardPaths } from './config.js';
 import { ControlManager, ControlStateError } from './control.js';
+import { DebugTraceLogger } from './debug-log.js';
 import { SelfEvolutionEngine } from './evolution.js';
 import { WindowInventory } from './inventory.js';
 import { PushNotificationManager } from './push.js';
-import { RelayEngine } from './relay.js';
+import { detectScreenshotIntent, RelayEngine } from './relay.js';
 import { StewardScheduler } from './scheduler.js';
 import { ScriptRunner } from './scripts-runner.js';
+import { ScreenStreamManager, type CaptureBackendFactory } from './screen-stream.js';
+import { TaskOrchestrator, type CreateTaskInput, type UpdateTaskInput } from './tasks.js';
 import { VncProxyManager } from './vnc-proxy.js';
+import { WindowContextEnricher } from './window-context.js';
+
+const execFileAsync = promisify(execFile);
 
 export interface StewardHostOptions {
   homeDir?: string;
@@ -35,6 +43,7 @@ export interface StewardHostOptions {
   host?: string;
   disableBackgroundLoops?: boolean;
   onQuit?: () => void;
+  streamBackendFactory?: CaptureBackendFactory;
 }
 
 export interface StewardHostRuntime {
@@ -49,10 +58,13 @@ export interface StewardHostRuntime {
   relay: RelayEngine;
   agent: StewardAgent;
   store: AuditAndJournalStore;
+  debugLog: DebugTraceLogger;
   evolution: SelfEvolutionEngine;
   scheduler: StewardScheduler;
+  tasks: TaskOrchestrator;
   push: PushNotificationManager;
   vncProxy: VncProxyManager;
+  screenStream: ScreenStreamManager;
   listen: () => Promise<{ port: number; url: string }>;
   close: () => Promise<void>;
 }
@@ -108,12 +120,31 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   const push = new PushNotificationManager(paths);
   await push.load();
 
-  const control = new ControlManager(config.startupState, config.humanIdleResumeSeconds);
+  const control = new ControlManager(config.startupState, config.humanIdleResumeSeconds, {
+    autoYieldOnHumanInput: config.autoYieldOnHumanInput,
+    syntheticActivityDir: path.join(paths.homeDir, '.synthetic-activity'),
+  });
   const store = new AuditAndJournalStore(paths);
+  const debugLog = new DebugTraceLogger(paths);
   const runner = new ScriptRunner(paths, control);
-  const inventory = new WindowInventory(runner);
-  const relay = new RelayEngine(paths, runner, inventory, control, store);
+  const contextEnricher = new WindowContextEnricher(() => config.projectRoots);
+  const inventory = new WindowInventory(runner, {
+    contextEnricher,
+    onProjectObserved: (win) => {
+      if (!win.projectPath) return;
+      void store.upsertProjectMemory({
+        name: win.projectName ?? path.basename(win.projectPath),
+        projectPath: win.projectPath,
+        tool: win.app,
+        branch: win.gitBranch,
+        rootEntries: win.rootEntries,
+      });
+    },
+  });
+  const relay = new RelayEngine(paths, runner, inventory, control, store, () => config.screenshots);
   const vncProxy = new VncProxyManager();
+  const screenStream = new ScreenStreamManager(paths, options.streamBackendFactory);
+  const hasActiveLiveView = () => vncProxy.getActiveViewerCount() > 0 || screenStream.getActiveViewerCount() > 0;
 
   let latestHealth: HostHealth = defaultHealth();
   const wsClients = new Set<WebSocket>();
@@ -128,16 +159,33 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   };
 
   const emitNotification = (
-    kind: 'agent_waiting' | 'agent_finished' | 'agent_error' | 'memory_alert' | 'confirmation' | 'reminder' | 'review',
+    kind:
+      | 'agent_waiting'
+      | 'agent_finished'
+      | 'agent_error'
+      | 'memory_alert'
+      | 'confirmation'
+      | 'reminder'
+      | 'review'
+      | 'task_progress'
+      | 'task_blocked'
+      | 'task_waiting'
+      | 'task_completed',
     title: string,
     body: string,
     windowId?: string,
+    taskId?: string,
   ) => {
     broadcast({
       type: 'notification',
-      payload: { kind, title, body, windowId, timestamp: new Date().toISOString() },
+      payload: { kind, title, body, windowId, taskId, timestamp: new Date().toISOString() },
     });
-    void push.send({ kind, title, body, windowId, url: windowId ? `/?window=${encodeURIComponent(windowId)}` : '/' });
+    const url = taskId
+      ? `/?task=${encodeURIComponent(taskId)}`
+      : windowId
+        ? `/?window=${encodeURIComponent(windowId)}`
+        : '/';
+    void push.send({ kind, title, body, windowId, url });
   };
 
   const evolution = new SelfEvolutionEngine(
@@ -172,6 +220,15 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         timestamp: new Date().toISOString(),
         screenshots: res.screenshots,
         screenshotUrl: res.screenshotUrl,
+        steps: res.steps,
+        trace: res.trace,
+        durationMs: res.durationMs,
+        model: res.model,
+        interactivePrompt: res.interactivePrompt,
+        suggestedActions: res.suggestedActions,
+        proactiveAlerts: res.proactiveAlerts,
+        taskUpdates: res.taskUpdates,
+        referencedTaskIds: res.referencedTaskIds,
       };
       agent.appendMessage(msg);
       broadcast({ type: 'chat_message', payload: msg });
@@ -183,8 +240,23 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     },
     config.evolution.cadenceDays,
     config.evolution.reviewHour,
+    (items) => {
+      broadcast({ type: 'schedules', payload: items });
+    },
   );
   await scheduler.load();
+
+  const tasks = new TaskOrchestrator(paths, control, inventory, relay, store, {
+    executeTaskCheck: (ctx) => agent.runAutonomousTaskCheck(ctx),
+    onTasksChanged: (all) => broadcast({ type: 'tasks', payload: all }),
+    onTaskUpdated: (task) => broadcast({ type: 'task_updated', payload: task }),
+    onChatMessage: (msg) => {
+      agent.appendMessage(msg);
+      broadcast({ type: 'chat_message', payload: msg });
+    },
+    onNotify: (kind, title, body, meta) => emitNotification(kind, title, body, meta?.windowId, meta?.taskId),
+  });
+  await tasks.load();
 
   agent = new StewardAgent(paths, control, runner, inventory, relay, store, {
     getConfig: () => config,
@@ -196,7 +268,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         runAt: runAtIso,
         cron,
       });
-      return { id: item.id, label: item.label, runAt: item.runAt };
+      return { id: item.id, label: item.label, runAt: item.runAt, cron: item.cron };
     },
     listActiveSkills: async () => {
       const all = await evolution.listSkills();
@@ -209,10 +281,18 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     recordSkillUsage: (skillNames, succeeded) => evolution.recordSkillUsage(skillNames, succeeded),
     onPushNotify: (kind, title, body) => emitNotification(kind, title, body),
     onAssistantMessage: (msg) => broadcast({ type: 'chat_message', payload: msg }),
-  });
+    onChatProgress: (run) => broadcast({ type: 'chat_progress', payload: run }),
+    listTasks: () => tasks.list(),
+    getTasksSummary: (highlightRefs) => tasks.buildSystemPromptSummary(highlightRefs),
+    applyTaskDirectives: (directives) => tasks.applyDirectives(directives),
+    listSchedules: () => scheduler.list(),
+  }, debugLog);
 
   // Wire live events
   control.on('change', (status) => {
+    console.log(
+      `[steward-control] state=${status.state} humanActive=${status.humanActive} effectiveActing=${status.effectiveActing} idle=${status.humanIdleSeconds}s by=${status.updatedBy} autoYield=${status.autoYieldOnHumanInput}`,
+    );
     broadcast({ type: 'control', payload: status });
   });
 
@@ -221,6 +301,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   });
 
   inventory.on('transition', (tr) => {
+    tasks.onWindowTransition(tr);
     if (tr.nextStatus === 'waiting_for_input') {
       emitNotification(
         'agent_waiting',
@@ -363,10 +444,12 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   // === Internal Loopback Endpoints (Host App, Banner & Independent Watchdog) ===
   app.get('/internal/control', requireInternal, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json(control.getStatus());
   });
 
   app.get('/internal/status', requireInternal, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json({
       ...control.getStatus(),
       paired: auth.isPaired(),
@@ -379,6 +462,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   });
 
   app.get('/internal/dashboard', requireInternal, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const audit = await store.readAuditLog(60);
     res.json({
       control: control.getStatus(),
@@ -389,13 +473,97 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       pairingCode: auth.getPairingCode(),
       confirmations: store.listConfirmations(true),
       audit,
+      activeRuns: agent.getActiveRuns(),
       config,
     });
+  });
+
+  app.get('/internal/debug/traces', requireInternal, async (req, res) => {
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 30)));
+    const traces = await debugLog.readRecent(limit);
+    res.json({ traces, path: paths.tracesLogPath });
   });
 
   app.post('/internal/windows/refresh', requireInternal, async (_req, res) => {
     const wins = await inventory.refresh(true);
     res.json({ windows: wins });
+  });
+
+  app.get('/internal/windows/:id/ui', requireInternal, async (req, res) => {
+    const id = String(req.params.id);
+    const includeAll = req.query.all === '1';
+    let win = inventory.getWindow(id);
+    if (!win) {
+      await inventory.refresh(false);
+      win = inventory.getWindow(id);
+    }
+    if (!win) {
+      res.status(404).json({ error: 'Window not found' });
+      return;
+    }
+    try {
+      const args = includeAll ? [String(win.pid), win.id, '--all'] : [String(win.pid), win.id];
+      const raw = await runner.runOsScript('inspect-ui', args, 10000);
+      res.json(JSON.parse(raw || '{}'));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'inspect-ui failed' });
+    }
+  });
+
+  app.post('/internal/windows/:id/focus', requireInternal, async (req, res) => {
+    const id = String(req.params.id);
+    const { captureScreenshot = true, readOutput = true } = (req.body ?? {}) as {
+      captureScreenshot?: boolean;
+      readOutput?: boolean;
+    };
+    try {
+      const result = await relay.focusWindow(id, {
+        captureScreenshot: Boolean(captureScreenshot),
+        readOutput: Boolean(readOutput),
+        actor: 'phone',
+      });
+      res.status(result.ok && result.verified ? 200 : 422).json(result);
+    } catch (err) {
+      if (err instanceof ControlStateError) {
+        res.status(423).json({ ok: false, focused: false, verified: false, error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ ok: false, focused: false, verified: false, error: err instanceof Error ? err.message : 'Focus failed' });
+    }
+  });
+
+  app.post('/internal/windows/:id/ide-action', requireInternal, async (req, res) => {
+    const id = String(req.params.id);
+    const body = (req.body ?? {}) as {
+      action?: 'new-chat' | 'list-chats' | 'switch-chat' | 'send-message' | 'read-reply';
+      panel?: string;
+      chatTitle?: string;
+      chatIndex?: number;
+      message?: string;
+      captureScreenshot?: boolean;
+    };
+    if (!body.action) {
+      res.status(400).json({ ok: false, verified: false, error: 'action required' });
+      return;
+    }
+    try {
+      const result = await relay.runIdeQuickAction(id, {
+        action: body.action,
+        panel: body.panel,
+        chatTitle: body.chatTitle,
+        chatIndex: body.chatIndex,
+        message: body.message,
+        captureScreenshot: body.captureScreenshot,
+        actor: 'phone',
+      });
+      res.status(result.ok && result.verified ? 200 : 422).json(result);
+    } catch (err) {
+      if (err instanceof ControlStateError) {
+        res.status(423).json({ ok: false, verified: false, error: err.message, code: err.code });
+        return;
+      }
+      res.status(500).json({ ok: false, verified: false, error: err instanceof Error ? err.message : 'IDE action failed' });
+    }
   });
 
   app.post('/internal/auth/rotate-pairing', requireInternal, (_req, res) => {
@@ -412,9 +580,11 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         guardian: { ...config.guardian, ...(req.body?.guardian ?? {}) },
         evolution: { ...config.evolution, ...(req.body?.evolution ?? {}) },
         remoteAccess: { ...config.remoteAccess, ...(req.body?.remoteAccess ?? {}) },
+        screenshots: { ...config.screenshots, ...(req.body?.screenshots ?? {}) },
       });
       config = await saveStewardConfig(paths, merged);
       control.setStartupState(config.startupState);
+      control.setAutoYieldOnHumanInput(config.autoYieldOnHumanInput);
       res.json(config);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid config' });
@@ -500,7 +670,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
                 .relayToWindow(
                   offendingWin.id,
                   'you are using a lot of memory, keep working but reduce usage',
-                  { liveViewActive: vncProxy.getActiveViewerCount() > 0, actor: 'watchdog' },
+                  { liveViewActive: hasActiveLiveView(), actor: 'watchdog' },
                 )
                 .catch(() => undefined);
             }
@@ -653,6 +823,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   // === Authenticated Phone API Routes ===
   app.get('/api/snapshot', requireAuth, async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     const windows = inventory.getWindows().length > 0 ? inventory.getWindows() : await inventory.refresh(false);
     res.json({
       control: control.getStatus(),
@@ -660,15 +831,19 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       windows,
       screenBounds: inventory.getScreenBounds(),
       confirmations: store.listConfirmations(true),
+      tasks: tasks.list(),
+      schedules: scheduler.list(),
       vncConfigured: Boolean(config.vncPort),
     });
   });
 
   app.get('/api/health', requireAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json(latestHealth);
   });
 
   app.get('/api/control', requireAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.json(control.getStatus());
   });
 
@@ -727,6 +902,33 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     res.json(out);
   });
 
+  app.get('/api/windows/:id/context', requireAuth, async (req, res) => {
+    const id = String(req.params.id);
+    const win = inventory.getWindow(id);
+    if (!win) {
+      res.status(404).json({ error: 'Window not found' });
+      return;
+    }
+    const args = win.projectPath ? [String(win.pid), win.projectPath] : [String(win.pid)];
+    const raw = await runner.runOsScript('window-context', args, 5000).catch(() => '');
+    let liveDetail: Record<string, unknown> | null = null;
+    try {
+      if (raw) liveDetail = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      // ignore
+    }
+    res.json({
+      window: win,
+      liveDetail,
+    });
+  });
+
+  app.get('/api/debug/traces', requireAuth, async (req, res) => {
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 30)));
+    const traces = await debugLog.readRecent(limit);
+    res.json({ traces, path: paths.tracesLogPath });
+  });
+
   app.post('/api/windows/:id/relay', requireAuth, async (req, res) => {
     const id = String(req.params.id);
     const { message, liveViewActive } = (req.body ?? {}) as { message?: string; liveViewActive?: boolean };
@@ -762,9 +964,13 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         return;
       }
 
+      const shotIntent = detectScreenshotIntent(message.trim());
       const result = await relay.relayToWindow(id, message.trim(), {
-        liveViewActive: Boolean(liveViewActive || vncProxy.getActiveViewerCount() > 0),
+        liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
         actor: 'phone',
+        // For window chat, if the user asked for a single screenshot, watchForAgentReply
+        // attaches the fresh screenshot once the agent responds; before/after captures immediately.
+        screenshotMode: shotIntent === 'before_after' ? 'before_after' : 'none',
       });
 
       const stewardReply: ChatMessage = {
@@ -776,13 +982,14 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
           : `Delivered to **${result.app}** (${result.delivered ? 'confirmed' : 'sent'}).`,
         timestamp: new Date().toISOString(),
         screenshots: result.screenshots,
+        screenshotUrl: result.screenshotUrl,
         deliveryConfirmed: result.delivered,
       };
       agent.appendMessage(stewardReply);
       broadcast({ type: 'chat_message', payload: stewardReply });
 
       // J5.3: watch target window asynchronously and stream the agent's reply once it responds
-      const wantsScreenshot = /\bscreenshot\b/i.test(message);
+      const wantsScreenshot = shotIntent === 'single';
       relay.watchForAgentReply(id, result.reply?.contentHash, wantsScreenshot, (output, shotUrl) => {
         const agentFollowup: ChatMessage = {
           id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
@@ -814,20 +1021,140 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     }
   });
 
+  app.post('/api/windows/:id/focus', requireAuth, async (req, res) => {
+    const id = String(req.params.id);
+    const { captureScreenshot = true, readOutput = true } = (req.body ?? {}) as {
+      captureScreenshot?: boolean;
+      readOutput?: boolean;
+    };
+    try {
+      const result = await relay.focusWindow(id, {
+        captureScreenshot: Boolean(captureScreenshot),
+        readOutput: Boolean(readOutput),
+        actor: 'phone',
+      });
+      if (!result.ok || !result.verified) {
+        res.status(422).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      if (err instanceof ControlStateError) {
+        res.status(423).json({ ok: false, focused: false, verified: false, error: err.message, code: err.code });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Focus failed';
+      const status = /not found/i.test(msg) ? 404 : 500;
+      res.status(status).json({ ok: false, focused: false, verified: false, error: msg });
+    }
+  });
+
+  app.post('/api/windows/:id/ide-action', requireAuth, async (req, res) => {
+    const id = String(req.params.id);
+    const body = (req.body ?? {}) as {
+      action?: 'new-chat' | 'list-chats' | 'switch-chat' | 'send-message' | 'read-reply';
+      panel?: string;
+      chatTitle?: string;
+      chatIndex?: number;
+      message?: string;
+      captureScreenshot?: boolean;
+    };
+    const allowedActions = new Set(['new-chat', 'list-chats', 'switch-chat', 'send-message', 'read-reply']);
+    if (!body.action || !allowedActions.has(body.action)) {
+      res.status(400).json({ ok: false, verified: false, error: 'Valid IDE action is required' });
+      return;
+    }
+
+    try {
+      const result = await relay.runIdeQuickAction(id, {
+        action: body.action,
+        panel: body.panel,
+        chatTitle: body.chatTitle,
+        chatIndex: body.chatIndex,
+        message: body.message,
+        captureScreenshot: body.captureScreenshot,
+        actor: 'phone',
+      });
+
+      // For send-message, also record in window channel history and watch for the live reply
+      if (body.action === 'send-message' && body.message?.trim() && result.ok && result.verified) {
+        const userMsg: ChatMessage = {
+          id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          channel: `window:${id}`,
+          role: 'user',
+          markdown: body.message.trim(),
+          timestamp: new Date().toISOString(),
+        };
+        agent.appendMessage(userMsg);
+        broadcast({ type: 'chat_message', payload: userMsg });
+
+        const confirmMsg: ChatMessage = {
+          id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          channel: `window:${id}`,
+          role: 'steward',
+          markdown: `Delivered directly to **${result.app}** (verified).`,
+          timestamp: new Date().toISOString(),
+          screenshotUrl: result.screenshotUrl,
+          deliveryConfirmed: true,
+        };
+        agent.appendMessage(confirmMsg);
+        broadcast({ type: 'chat_message', payload: confirmMsg });
+
+        relay.watchForAgentReply(id, result.output?.contentHash, false, (output) => {
+          const agentFollowup: ChatMessage = {
+            id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            channel: `window:${id}`,
+            role: 'steward',
+            markdown: `**${output.app} replied** (\`${output.status}\`):\n\n${output.markdown}`,
+            timestamp: output.capturedAt,
+          };
+          agent.appendMessage(agentFollowup);
+          broadcast({ type: 'chat_message', payload: agentFollowup });
+        });
+      }
+
+      if (!result.ok || !result.verified) {
+        res.status(422).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err) {
+      if (err instanceof ControlStateError) {
+        res.status(423).json({ ok: false, verified: false, error: err.message, code: err.code });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'IDE action failed';
+      const status = /not found/i.test(msg) ? 404 : 500;
+      res.status(status).json({ ok: false, verified: false, error: msg });
+    }
+  });
+
   app.post('/api/windows/:id/screenshot', requireAuth, async (req, res) => {
     const id = String(req.params.id);
     try {
-      const shot = await relay.takeScreenshot(id === 'fullscreen' ? undefined : id);
+      const targetId = id === 'fullscreen' ? undefined : id;
+      const shot = await relay.takeScreenshot(targetId);
+      const win = targetId ? inventory.getWindow(targetId) : undefined;
       await store.logAudit({
         actor: 'phone',
         action: 'screenshot',
-        target: id,
-        summary: `Captured screenshot for ${id}`,
+        target: win ? `${win.app} (${id})` : id,
+        summary: `Captured screenshot for ${win ? win.app : id}`,
         outcome: 'ok',
         controlState: control.getState(),
       });
-      res.json(shot);
+      res.json({
+        ...shot,
+        windowId: id,
+        app: win?.app,
+        title: win?.title,
+        capturedAt: new Date().toISOString(),
+      });
     } catch (err) {
+      if (err instanceof ControlStateError) {
+        res.status(423).json({ error: err.message, code: err.code });
+        return;
+      }
       res.status(500).json({ error: err instanceof Error ? err.message : 'Screenshot failed' });
     }
   });
@@ -841,7 +1168,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     }
     try {
       const result = await relay.closeApp(win.app, win.pid, {
-        liveViewActive: vncProxy.getActiveViewerCount() > 0,
+        liveViewActive: hasActiveLiveView(),
       });
       res.json(result);
     } catch (err) {
@@ -861,7 +1188,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     }
     try {
       const result = await relay.openApp(appName.trim(), folderPath?.trim(), {
-        liveViewActive: vncProxy.getActiveViewerCount() > 0,
+        liveViewActive: hasActiveLiveView(),
       });
       res.json(result);
     } catch (err) {
@@ -880,13 +1207,44 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       res.status(404).json({ error: 'Screenshot not found' });
       return;
     }
+    res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
     res.sendFile(fullPath);
   });
 
-  // Live-frame JPEG/PNG fallback when VNC server isn't running on the host
+  // Live-frame compressed JPEG fallback (downscaled for low mobile bandwidth)
   app.get('/api/live-frame', requireAuth, async (req, res) => {
     const windowId = typeof req.query.windowId === 'string' && req.query.windowId ? req.query.windowId : undefined;
+    const maxDim = Math.max(480, Math.min(1440, Number(req.query.maxDim ?? 960) || 960));
+    const quality = Math.max(30, Math.min(85, Number(req.query.q ?? 62) || 62));
     try {
+      if (process.platform === 'darwin') {
+        await fs.promises.mkdir(paths.screenshotsDir, { recursive: true });
+        const jpgPath = path.join(paths.screenshotsDir, `live_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.jpg`);
+        const macMatch = windowId?.match(/^mac-(\d+)$/);
+        try {
+          if (macMatch) {
+            await execFileAsync('screencapture', ['-x', '-o', '-t', 'jpg', '-l', macMatch[1], jpgPath], { timeout: 5000 });
+          } else {
+            await execFileAsync('screencapture', ['-x', '-t', 'jpg', jpgPath], { timeout: 5000 });
+          }
+          await execFileAsync('sips', ['-Z', String(maxDim), '-s', 'format', 'jpeg', '-s', 'formatOptions', String(quality), jpgPath], {
+            timeout: 4000,
+          }).catch(() => undefined);
+          res.setHeader('Cache-Control', 'no-store');
+          res.sendFile(jpgPath, () => {
+            fs.unlink(jpgPath, () => undefined);
+          });
+          return;
+        } catch {
+          fs.unlink(jpgPath, () => undefined);
+          if (macMatch) {
+            // Never silently fall back to capturing a different Space's full desktop when a specific window failed
+            res.status(409).json({ error: `Window ${windowId} could not be captured (may be on another Desktop or minimized).` });
+            return;
+          }
+          // Fall through to standard full-screen screenshot helper only for full-desktop requests
+        }
+      }
       const shot = await relay.takeScreenshot(windowId);
       res.setHeader('Cache-Control', 'no-store');
       res.sendFile(shot.filePath, () => {
@@ -900,50 +1258,135 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   // === General & Window Chat ===
   app.get('/api/chat', requireAuth, (req, res) => {
     const channel = typeof req.query.channel === 'string' ? req.query.channel : 'general';
-    res.json({ messages: agent.getChatHistory(channel) });
+    res.json({ messages: agent.getChatHistory(channel), activeRun: agent.getActiveRun(channel) });
+  });
+
+  app.post('/api/chat/cancel', requireAuth, (req, res) => {
+    const { channel } = (req.body ?? {}) as { channel?: string };
+    const ch = channel || 'general';
+    const cancelled = agent.cancelRun(ch);
+    res.json({ cancelled, channel: ch });
   });
 
   app.post('/api/chat', requireAuth, async (req, res) => {
-    const { message, liveViewActive, channel } = (req.body ?? {}) as {
+    const {
+      message,
+      liveViewActive,
+      channel,
+      async: runAsync,
+      taskContextId,
+      replyToMessageId,
+      selectedOptionIds,
+      customAnswer,
+    } = (req.body ?? {}) as {
       message?: string;
       liveViewActive?: boolean;
       channel?: string;
+      async?: boolean;
+      taskContextId?: string;
+      replyToMessageId?: string;
+      selectedOptionIds?: string[];
+      customAnswer?: string;
     };
     if (!message?.trim()) {
       res.status(400).json({ error: 'Message is required' });
       return;
     }
     const ch = channel || 'general';
+
+    // If replying to an interactive question card, mark it answered in chat history
+    let resolvedTaskId = taskContextId;
+    if (replyToMessageId) {
+      const answeredMsg = agent.markInteractivePromptAnswered(replyToMessageId, {
+        selectedOptionIds,
+        customAnswer,
+      });
+      if (answeredMsg?.interactivePrompt?.taskId && !resolvedTaskId) {
+        resolvedTaskId = answeredMsg.interactivePrompt.taskId;
+      }
+      if (answeredMsg) {
+        broadcast({ type: 'chat_message', payload: answeredMsg });
+      }
+    }
+
     const userMsg: ChatMessage = {
       id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
       channel: ch,
       role: 'user',
       markdown: message.trim(),
       timestamp: new Date().toISOString(),
+      referencedTaskIds: resolvedTaskId ? [resolvedTaskId] : undefined,
     };
     agent.appendMessage(userMsg);
     broadcast({ type: 'chat_message', payload: userMsg });
 
-    const turn = await agent.handleRequest(message.trim(), {
-      liveViewActive: Boolean(liveViewActive || vncProxy.getActiveViewerCount() > 0),
-      channel: ch,
-    });
+    // If the user answered a task's pending waiting_user question via chat, also record the decision on the task
+    if (resolvedTaskId && (selectedOptionIds?.length || customAnswer)) {
+      const targetTask = tasks.get(resolvedTaskId);
+      if (targetTask?.pendingQuestion) {
+        await tasks.answerQuestion(targetTask.id, {
+          selectedOptionIds,
+          customAnswer,
+          runImmediately: false,
+        });
+      }
+    }
 
-    const replyMsg: ChatMessage = {
-      id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-      channel: ch,
-      role: 'steward',
-      markdown: turn.markdown,
-      timestamp: new Date().toISOString(),
-      screenshots: turn.screenshots,
-      screenshotUrl: turn.screenshotUrl,
-      confirmationId: turn.confirmationId,
-      steps: turn.steps,
+    const executeTurn = async (): Promise<ChatMessage> => {
+      const turn = await agent.handleRequest(message.trim(), {
+        liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
+        channel: ch,
+        taskContextId: resolvedTaskId,
+      });
+
+      const replyMsg: ChatMessage = {
+        id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        channel: ch,
+        role: 'steward',
+        markdown: turn.markdown,
+        timestamp: new Date().toISOString(),
+        screenshots: turn.screenshots,
+        screenshotUrl: turn.screenshotUrl,
+        confirmationId: turn.confirmationId,
+        steps: turn.steps,
+        trace: turn.trace,
+        durationMs: turn.durationMs,
+        model: turn.model,
+        interactivePrompt: turn.interactivePrompt,
+        suggestedActions: turn.suggestedActions,
+        proactiveAlerts: turn.proactiveAlerts,
+        taskUpdates: turn.taskUpdates,
+        referencedTaskIds: turn.referencedTaskIds,
+      };
+      agent.appendMessage(replyMsg);
+      broadcast({ type: 'chat_message', payload: replyMsg });
+      return replyMsg;
     };
-    agent.appendMessage(replyMsg);
-    broadcast({ type: 'chat_message', payload: replyMsg });
 
-    res.json(replyMsg);
+    if (runAsync) {
+      res.status(202).json({ accepted: true, userMessage: userMsg });
+      void executeTurn().catch((err) => {
+        const errText = err instanceof Error ? err.message : 'Request failed';
+        const errMsg: ChatMessage = {
+          id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          channel: ch,
+          role: 'steward',
+          markdown: `Request failed:\n\n\`\`\`\n${errText}\n\`\`\``,
+          timestamp: new Date().toISOString(),
+        };
+        agent.appendMessage(errMsg);
+        broadcast({ type: 'chat_message', payload: errMsg });
+      });
+      return;
+    }
+
+    try {
+      const replyMsg = await executeTurn();
+      res.json(replyMsg);
+    } catch (err) {
+      const errText = err instanceof Error ? err.message : 'Request failed';
+      res.status(500).json({ error: errText });
+    }
   });
 
   // === Audit Log & Confirmations ===
@@ -977,6 +1420,125 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     res.json(resolved);
   });
 
+  // === Autonomous Tasks & Multi-Window Orchestration ===
+  app.get('/api/tasks', requireAuth, (_req, res) => {
+    res.json({ tasks: tasks.list() });
+  });
+
+  app.post('/api/tasks', requireAuth, async (req, res) => {
+    const body = (req.body ?? {}) as Partial<CreateTaskInput> & { runImmediately?: boolean };
+    if (!body.title?.trim() && !body.objective?.trim()) {
+      res.status(400).json({ error: 'title or objective is required' });
+      return;
+    }
+    const created = await tasks.createTask({
+      title: (body.title?.trim() || body.objective?.trim() || 'Delegated objective').slice(0, 120),
+      objective: body.objective?.trim() || body.title?.trim(),
+      instructions: body.instructions?.trim() || body.objective?.trim() || body.title?.trim(),
+      acceptanceCriteria: Array.isArray(body.acceptanceCriteria) ? body.acceptanceCriteria : undefined,
+      milestones: Array.isArray(body.milestones) ? body.milestones : undefined,
+      priority: body.priority,
+      windowId: body.windowId,
+      windowApp: body.windowApp,
+      windowTitle: body.windowTitle,
+      projectPath: body.projectPath,
+      schedule: body.schedule,
+      nextPlannedAction: body.nextPlannedAction,
+    });
+    if (body.runImmediately) {
+      void tasks.runCheck(created.id, 'manual');
+    }
+    res.status(201).json(created);
+  });
+
+  app.get('/api/tasks/:id', requireAuth, (req, res) => {
+    const found = tasks.get(String(req.params.id));
+    if (!found) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    res.json(found);
+  });
+
+  app.patch('/api/tasks/:id', requireAuth, async (req, res) => {
+    const updated = await tasks.updateTask(String(req.params.id), (req.body ?? {}) as UpdateTaskInput);
+    if (!updated) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.post('/api/tasks/:id/pause', requireAuth, async (req, res) => {
+    const { reason } = (req.body ?? {}) as { reason?: string };
+    const updated = await tasks.pauseTask(String(req.params.id), reason);
+    if (!updated) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.post('/api/tasks/:id/resume', requireAuth, async (req, res) => {
+    const { triggerSoon } = (req.body ?? {}) as { triggerSoon?: boolean };
+    const updated = await tasks.resumeTask(String(req.params.id), Boolean(triggerSoon));
+    if (!updated) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.post('/api/tasks/:id/run-now', requireAuth, async (req, res) => {
+    const id = String(req.params.id);
+    const existing = tasks.get(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    const sync = req.body?.sync === true;
+    if (sync) {
+      const updated = await tasks.runCheck(id, 'manual');
+      res.json(updated);
+      return;
+    }
+    void tasks.runCheck(id, 'manual');
+    res.status(202).json({ accepted: true, task: tasks.get(id) ?? existing });
+  });
+
+  app.post('/api/tasks/:id/complete', requireAuth, async (req, res) => {
+    const { summary } = (req.body ?? {}) as { summary?: string };
+    const updated = await tasks.completeTask(String(req.params.id), summary);
+    if (!updated) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.post('/api/tasks/:id/answer', requireAuth, async (req, res) => {
+    const { selectedOptionIds, customAnswer, runImmediately } = (req.body ?? {}) as {
+      selectedOptionIds?: string[];
+      customAnswer?: string;
+      runImmediately?: boolean;
+    };
+    const updated = await tasks.answerQuestion(String(req.params.id), {
+      selectedOptionIds,
+      customAnswer,
+      runImmediately,
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.delete('/api/tasks/:id', requireAuth, async (req, res) => {
+    const deleted = await tasks.deleteTask(String(req.params.id));
+    res.json({ deleted });
+  });
+
   // === Schedules & Reminders (A6) ===
   app.get('/api/schedules', requireAuth, (_req, res) => {
     res.json({ schedules: scheduler.list() });
@@ -1002,6 +1564,34 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       cron,
     });
     res.status(201).json(created);
+  });
+
+  app.patch('/api/schedules/:id', requireAuth, async (req, res) => {
+    const updated = await scheduler.update(
+      String(req.params.id),
+      (req.body ?? {}) as {
+        label?: string;
+        prompt?: string;
+        kind?: 'once' | 'cron';
+        runAt?: string;
+        cron?: string;
+        enabled?: boolean;
+      },
+    );
+    if (!updated) {
+      res.status(404).json({ error: 'Schedule not found' });
+      return;
+    }
+    res.json(updated);
+  });
+
+  app.post('/api/schedules/:id/run-now', requireAuth, async (req, res) => {
+    const updated = await scheduler.runNow(String(req.params.id));
+    if (!updated) {
+      res.status(404).json({ error: 'Schedule not found' });
+      return;
+    }
+    res.json(updated);
   });
 
   app.delete('/api/schedules/:id', requireAuth, async (req, res) => {
@@ -1074,9 +1664,11 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         guardian: { ...config.guardian, ...(req.body?.guardian ?? {}) },
         evolution: { ...config.evolution, ...(req.body?.evolution ?? {}) },
         remoteAccess: { ...config.remoteAccess, ...(req.body?.remoteAccess ?? {}) },
+        screenshots: { ...config.screenshots, ...(req.body?.screenshots ?? {}) },
       });
       config = await saveStewardConfig(paths, merged);
       control.setStartupState(config.startupState);
+      control.setAutoYieldOnHumanInput(config.autoYieldOnHumanInput);
       res.json(config);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid config' });
@@ -1115,6 +1707,9 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   const eventsWss = new WebSocketServer({ noServer: true });
   const vncWss = new WebSocketServer({ noServer: true });
+  const streamWss = new WebSocketServer({ noServer: true });
+  const wsAlive = new WeakMap<WebSocket, boolean>();
+  let wsHeartbeatTimer: NodeJS.Timeout | null = null;
 
   server.on('upgrade', (req, socket, head) => {
     const remoteIp = req.socket.remoteAddress;
@@ -1138,6 +1733,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     if (url.pathname === '/ws/events') {
       eventsWss.handleUpgrade(req, socket, head, (ws) => {
         wsClients.add(ws);
+        wsAlive.set(ws, true);
+        ws.on('pong', () => wsAlive.set(ws, true));
         ws.on('close', () => wsClients.delete(ws));
         const snap: WsEvent = {
           type: 'snapshot',
@@ -1146,6 +1743,9 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
             health: latestHealth,
             windows: inventory.getWindows(),
             confirmations: store.listConfirmations(true),
+            activeRuns: agent.getActiveRuns(),
+            tasks: tasks.list(),
+            schedules: scheduler.list(),
           },
         };
         ws.send(JSON.stringify(snap));
@@ -1156,6 +1756,13 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     if (url.pathname === '/ws/vnc') {
       vncWss.handleUpgrade(req, socket, head, (ws) => {
         vncProxy.attach(ws, config.vncHost, config.vncPort);
+      });
+      return;
+    }
+
+    if (url.pathname === '/ws/stream') {
+      streamWss.handleUpgrade(req, socket, head, (ws) => {
+        screenStream.attach(ws);
       });
       return;
     }
@@ -1176,15 +1783,37 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     if (!options.disableBackgroundLoops) {
       inventory.start(config.pollIntervalMs);
       scheduler.start(20_000);
+      tasks.start(15_000);
       fallbackHealthTimer = setInterval(() => {
         void refreshLocalFallbackHealth();
       }, 5000);
       void refreshLocalFallbackHealth();
+      // Keep Cloudflare Tunnel / mobile WebSockets alive and reap half-open dead sockets
+      wsHeartbeatTimer = setInterval(() => {
+        for (const ws of wsClients) {
+          if (wsAlive.get(ws) === false) {
+            wsClients.delete(ws);
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+            continue;
+          }
+          wsAlive.set(ws, false);
+          try {
+            ws.ping();
+          } catch {
+            // ignore
+          }
+        }
+      }, 25_000);
       control.startIdleMonitor(
         {
           getIdleSeconds: async () => {
             const out = await runner.runOsScript('idle-time', [], 3000);
-            return Number(out) || 999;
+            const parsed = Number.parseFloat(out);
+            return Number.isFinite(parsed) && parsed >= 0 ? parsed : 999;
           },
         },
         1500,
@@ -1202,10 +1831,16 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       clearInterval(fallbackHealthTimer);
       fallbackHealthTimer = null;
     }
+    if (wsHeartbeatTimer) {
+      clearInterval(wsHeartbeatTimer);
+      wsHeartbeatTimer = null;
+    }
     inventory.stop();
     scheduler.stop();
+    tasks.stop();
     control.stopIdleMonitor();
     vncProxy.closeAll();
+    screenStream.closeAll();
     for (const ws of wsClients) {
       try {
         ws.terminate();
@@ -1234,10 +1869,13 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     relay,
     agent,
     store,
+    debugLog,
     evolution,
     scheduler,
+    tasks,
     push,
     vncProxy,
+    screenStream,
     listen,
     close,
   };

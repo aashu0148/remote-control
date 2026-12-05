@@ -34,6 +34,8 @@ export function normalizeToMarkdown(rawText: string): string {
   const cleaned = rawText
     // Strip ANSI escape codes from terminal buffers
     .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '')
+    // Strip VS Code / Electron Codicon Private Use Area icon glyphs so they don't render as tofu boxes
+    .replace(/[\uE000-\uF8FF]+/g, '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
     .trim();
@@ -190,19 +192,105 @@ export function analyzeAgentOutput(
   };
 }
 
+const BROWSER_APPS = new Set([
+  'google chrome',
+  'chrome',
+  'safari',
+  'arc',
+  'firefox',
+  'brave browser',
+  'microsoft edge',
+  'opera',
+  'vivaldi',
+  'orion',
+  'chromium',
+  'dia',
+  'zen browser',
+  'zen',
+]);
+
+const BROWSER_BUNDLE_PREFIXES = [
+  'com.google.chrome',
+  'com.apple.safari',
+  'company.thebrowser.',
+  'org.mozilla.firefox',
+  'com.brave.browser',
+  'com.microsoft.edgemac',
+  'com.operasoftware.',
+  'com.vivaldi.',
+  'com.kagi.kagimacos',
+];
+
+export type AgentKind =
+  | 'antigravity'
+  | 'claude'
+  | 'codex'
+  | 'chatgpt'
+  | 'cursor'
+  | 'vscode'
+  | 'conductor'
+  | 'terminal'
+  | 'other';
+
+export function isIdeQuickActionKind(kind: AgentKind | string): boolean {
+  return (
+    kind === 'antigravity' ||
+    kind === 'vscode' ||
+    kind === 'cursor' ||
+    kind === 'conductor' ||
+    kind === 'claude' ||
+    kind === 'codex'
+  );
+}
+
 export function classifyAgentApp(appName: string, title = '', bundleId = ''): {
   isAgentApp: boolean;
-  agentKind: 'antigravity' | 'claude' | 'codex' | 'chatgpt' | 'cursor' | 'vscode' | 'terminal' | 'other';
+  agentKind: AgentKind;
 } {
-  const hay = `${appName} ${title} ${bundleId}`.toLowerCase();
+  const appLower = appName.trim().toLowerCase();
+  const bundleLower = bundleId.trim().toLowerCase();
+  const appAndBundle = `${appLower} ${bundleLower}`.trim();
+
+  // 1. Web browsers are NEVER coding IDEs even if a tab title mentions "Claude.ai" or "Cursor"
+  if (
+    BROWSER_APPS.has(appLower) ||
+    BROWSER_BUNDLE_PREFIXES.some((prefix) => bundleLower.startsWith(prefix))
+  ) {
+    return { isAgentApp: false, agentKind: 'other' };
+  }
+
+  // 2. Match dedicated coding IDE / agent apps by app name & bundle ID FIRST
+  //    (so VS Code with a "Claude" tab stays 'vscode', not 'claude')
+  if (appAndBundle.includes('antigravity')) return { isAgentApp: true, agentKind: 'antigravity' };
+  if (appAndBundle.includes('conductor')) return { isAgentApp: true, agentKind: 'conductor' };
+  if (appAndBundle.includes('cursor')) return { isAgentApp: true, agentKind: 'cursor' };
+  if (
+    appLower === 'code' ||
+    appLower === 'code - insiders' ||
+    appAndBundle.includes('visual studio code') ||
+    appAndBundle.includes('com.microsoft.vscode') ||
+    appAndBundle.includes('code.app') ||
+    /\bvscode\b/.test(appAndBundle) ||
+    appAndBundle.includes('windsurf') ||
+    appAndBundle.includes('zed')
+  ) {
+    return { isAgentApp: true, agentKind: 'vscode' };
+  }
+  if (appAndBundle.includes('claude')) return { isAgentApp: true, agentKind: 'claude' };
+  if (appAndBundle.includes('codex')) return { isAgentApp: true, agentKind: 'codex' };
+  if (appAndBundle.includes('chatgpt')) return { isAgentApp: true, agentKind: 'chatgpt' };
+  if (/\b(terminal|iterm2?|warp|ghostty|alacritty|kitty|wezterm|gnome-terminal|konsole|xterm|tmux)\b/.test(appAndBundle)) {
+    return { isAgentApp: true, agentKind: 'terminal' };
+  }
+
+  // 3. Fallback title match only for generic Electron/wrapper processes
+  const hay = `${appAndBundle} ${title}`.toLowerCase();
   if (hay.includes('antigravity')) return { isAgentApp: true, agentKind: 'antigravity' };
+  if (hay.includes('conductor')) return { isAgentApp: true, agentKind: 'conductor' };
+  if (hay.includes('cursor')) return { isAgentApp: true, agentKind: 'cursor' };
   if (hay.includes('claude')) return { isAgentApp: true, agentKind: 'claude' };
   if (hay.includes('codex')) return { isAgentApp: true, agentKind: 'codex' };
   if (hay.includes('chatgpt')) return { isAgentApp: true, agentKind: 'chatgpt' };
-  if (hay.includes('cursor')) return { isAgentApp: true, agentKind: 'cursor' };
-  if (hay.includes('visual studio code') || hay.includes('code.app') || /\bvscode\b/.test(hay)) {
-    return { isAgentApp: true, agentKind: 'vscode' };
-  }
   if (/\b(terminal|iterm2?|warp|ghostty|alacritty|kitty|wezterm|gnome-terminal|konsole|xterm|tmux)\b/.test(hay)) {
     return { isAgentApp: true, agentKind: 'terminal' };
   }
