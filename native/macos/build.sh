@@ -18,8 +18,15 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardHelper.swift" \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
+  -framework IOKit \
   -framework Vision \
   -o "$OUT_DIR/steward-helper"
+
+echo "Compiling steward-sleep-guard..."
+swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardSleepGuard.swift" \
+  -framework Foundation \
+  -framework IOKit \
+  -o "$OUT_DIR/steward-sleep-guard"
 
 echo "Compiling steward-banner..."
 swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardBanner.swift" \
@@ -38,5 +45,11 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardStream.swift" \
   -framework VideoToolbox \
   -o "$OUT_DIR/steward-stream"
 
-chmod +x "$OUT_DIR/steward-helper" "$OUT_DIR/steward-banner" "$OUT_DIR/steward-stream"
+if [[ ! -x "$OUT_DIR/steward-stt" ]] || [[ "$SCRIPT_DIR/stt/Sources/StewardSTT/StewardSTTCLI.swift" -nt "$OUT_DIR/steward-stt" ]] || [[ "$SCRIPT_DIR/stt/Package.swift" -nt "$OUT_DIR/steward-stt" ]]; then
+  echo "Compiling steward-stt (FluidAudio Parakeet + WhisperKit)..."
+  (cd "$SCRIPT_DIR/stt" && swift build -c release)
+  cp "$SCRIPT_DIR/stt/.build/release/steward-stt" "$OUT_DIR/steward-stt"
+fi
+
+chmod +x "$OUT_DIR/steward-helper" "$OUT_DIR/steward-sleep-guard" "$OUT_DIR/steward-banner" "$OUT_DIR/steward-stream" "$OUT_DIR/steward-stt"
 echo "Built macOS native binaries in $OUT_DIR"

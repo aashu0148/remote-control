@@ -1529,7 +1529,26 @@ func moveCursor(x: Double, y: Double, target: TargetWindowSpec? = nil) {
 
 func clickAt(x: Double, y: Double, doubleClick: Bool, rightClick: Bool = false, target: TargetWindowSpec) {
     let actionName = rightClick ? "right-click" : (doubleClick ? "double-click" : "click")
-    _ = assertTargetFocusedOrFail(action: actionName, target: target)
+    let focusStatus = assertTargetFocusedOrFail(action: actionName, target: target)
+    if focusStatus.width > 1 && focusStatus.height > 1 {
+        let margin = 16.0
+        let inside = x >= focusStatus.x - margin &&
+                     x <= focusStatus.x + focusStatus.width + margin &&
+                     y >= focusStatus.y - margin &&
+                     y <= focusStatus.y + focusStatus.height + margin
+        if !inside {
+            emitInputRefused(
+                action: actionName,
+                reason: "click_outside_window_bounds",
+                error: "Refused \(actionName): coordinates (\(Int(x)), \(Int(y))) are outside target window bounds (\(Int(focusStatus.x)),\(Int(focusStatus.y)) \(Int(focusStatus.width))x\(Int(focusStatus.height))) — window may have moved or resized",
+                targetPid: target.pid,
+                targetWindowId: focusStatus.targetWindowId ?? target.windowId,
+                frontmostPid: focusStatus.frontmostPid,
+                frontmostApp: focusStatus.frontmostApp,
+                onCurrentSpace: focusStatus.onCurrentSpace
+            )
+        }
+    }
     let src = makeSyntheticEventSource()
     let pt = CGPoint(x: x, y: y)
     let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)

@@ -117,12 +117,7 @@ final class BannerController: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
-        if currentState == "active" && humanActive {
-            statusDot.layer?.backgroundColor = NSColor.systemBlue.cgColor
-            statusLabel.stringValue = "Steward yielded (you are active)"
-            toggleButton.title = "Hand Back"
-            statusItem.button?.title = "◐ Steward"
-        } else if currentState == "active" {
+        if currentState == "active" {
             statusDot.layer?.backgroundColor = NSColor.systemGreen.cgColor
             statusLabel.stringValue = "Steward has control"
             toggleButton.title = "Pause"
@@ -170,9 +165,7 @@ final class BannerController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleControl() {
-        if currentState == "active" && humanActive {
-            postAction("/internal/control/resume")
-        } else if currentState == "active" {
+        if currentState == "active" {
             postAction("/internal/control/pause")
         } else {
             postAction("/internal/control/resume")

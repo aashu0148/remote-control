@@ -1,7 +1,74 @@
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { ControlState, ControlStatus } from '@steward/shared';
+
+export interface PersistedControlRuntimeState {
+  state: 'active' | 'paused';
+  explicitQuit: boolean;
+  bootTimeSec: number;
+  updatedAt: string;
+}
+
+export function getSystemBootTimeSec(nowMs = Date.now(), uptimeSec = os.uptime()): number {
+  return Math.round((nowMs - uptimeSec * 1000) / 1000);
+}
+
+/**
+ * Resolves the initial control state on host startup:
+ * - If `startupState` is `'active'`, always starts active.
+ * - If `startupState` is `'paused'`, restores `'active'` ONLY when the previous host process
+ *   was actively in control during this same OS boot session and did NOT receive an explicit
+ *   Quit or Pause (e.g. host crash, Sparkle update, or app restart).
+ * - After a real OS reboot (different bootTimeSec), explicit Pause, or explicit Quit, honors
+ *   `startupState` (`paused`).
+ */
+export function loadRestorableControlState(
+  filePath: string,
+  startupState: 'active' | 'paused',
+  currentBootSec = getSystemBootTimeSec(),
+): { initialState: 'active' | 'paused'; restoredFromSameBoot: boolean } {
+  if (startupState === 'active') {
+    return { initialState: 'active', restoredFromSameBoot: false };
+  }
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<PersistedControlRuntimeState>;
+    if (
+      parsed.state === 'active' &&
+      parsed.explicitQuit === false &&
+      typeof parsed.bootTimeSec === 'number' &&
+      Number.isFinite(parsed.bootTimeSec) &&
+      Math.abs(parsed.bootTimeSec - currentBootSec) <= 120
+    ) {
+      return { initialState: 'active', restoredFromSameBoot: true };
+    }
+  } catch {
+    // No persisted runtime state or unreadable; fall back to configured startupState
+  }
+  return { initialState: startupState, restoredFromSameBoot: false };
+}
+
+export function saveControlRuntimeState(
+  filePath: string,
+  state: ControlState,
+  explicitQuit: boolean,
+  bootTimeSec = getSystemBootTimeSec(),
+): void {
+  const payload: PersistedControlRuntimeState = {
+    state: state === 'active' ? 'active' : 'paused',
+    explicitQuit,
+    bootTimeSec,
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
+  } catch {
+    // Best-effort persistence
+  }
+}
 
 export class ControlStateError extends Error {
   public readonly code: 'PAUSED' | 'HUMAN_ACTIVE' | 'QUIT';
@@ -18,31 +85,35 @@ export interface IdleSampler {
 
 export interface ControlManagerOptions {
   /**
-   * When true (default), real physical keyboard/mouse input at the host yields control
-   * (humanActive = true) until idle >= humanIdleResumeSeconds or explicit handoff.
-   * When false, control only changes manually (Pause / Resume / Take Back / Hand Off).
+   * Deprecated legacy option retained for backwards compatibility with existing config files.
+   * Local Mac keyboard/mouse activity never takes over or changes control state; only explicit
+   * Pause / Resume / Quit actions (from the Mac menu bar/app or the phone) change control.
    */
   autoYieldOnHumanInput?: boolean;
   /**
-   * Milliseconds after any Steward synthetic OS action completes during which OS idle
-   * readings (and any events inferred to have occurred within this window) are ignored.
+   * Milliseconds after any Steward synthetic OS action completes during which synthetic
+   * activity suppression remains active.
    */
   syntheticGraceMs?: number;
   /**
-   * Milliseconds after an explicit control handoff (`resume`) during which prior or
-   * settling host input will not bounce control back to the laptop.
+   * Milliseconds after an explicit control handoff (`resume`) for handoff settling tracking.
    */
   handoffGraceMs?: number;
   /**
-   * Idle threshold in seconds below which real physical host input marks humanActive = true.
+   * Deprecated legacy option retained for API compatibility.
    */
   humanActiveThresholdSeconds?: number;
   /**
    * Optional filesystem directory (`$STEWARD_HOME/.synthetic-activity`) where out-of-process
    * scripts (`steward-os.sh`, `steward-tool-guard.mjs`) write in-flight lease files and
-   * last-action timestamps so Claude CLI subprocess automation never trips humanActive.
+   * last-action timestamps.
    */
   syntheticActivityDir?: string;
+  /**
+   * Optional initial runtime state overriding `startupState` (used when restoring an active
+   * session after a same-boot crash or app restart without altering configured `startupState`).
+   */
+  initialState?: 'active' | 'paused';
 }
 
 export interface IdleUpdateOptions {
@@ -52,7 +123,6 @@ export interface IdleUpdateOptions {
 
 const DEFAULT_SYNTHETIC_GRACE_MS = 4000;
 const DEFAULT_HANDOFF_GRACE_MS = 4500;
-const DEFAULT_HUMAN_ACTIVE_THRESHOLD_SECONDS = 2.0;
 const STALE_EXTERNAL_LEASE_MS = 60_000;
 
 function isPidAlive(pid: number): boolean {
@@ -69,8 +139,6 @@ function isPidAlive(pid: number): boolean {
 export class ControlManager extends EventEmitter {
   private state: ControlState;
   private startupState: 'active' | 'paused';
-  private autoYieldOnHumanInput: boolean;
-  private humanActive = false;
   private humanIdleSeconds = 999;
   private updatedAt = new Date().toISOString();
   private updatedBy: ControlStatus['updatedBy'] = 'system';
@@ -78,42 +146,34 @@ export class ControlManager extends EventEmitter {
   private lastSyntheticInputAt = 0;
   private syntheticCutoffAt = 0;
   private syntheticVersion = 0;
-  private readonly humanIdleResumeSeconds: number;
   private readonly syntheticGraceMs: number;
   private readonly handoffGraceMs: number;
-  private readonly humanActiveThresholdSeconds: number;
   private readonly syntheticActivityDir?: string;
   private idleTimer: NodeJS.Timeout | null = null;
 
   constructor(
     startupState: 'active' | 'paused',
-    humanIdleResumeSeconds = 60,
+    _humanIdleResumeSeconds = 60,
     options: ControlManagerOptions = {},
   ) {
     super();
-    this.state = startupState;
+    this.state = options.initialState ?? startupState;
     this.startupState = startupState;
-    this.humanIdleResumeSeconds = humanIdleResumeSeconds;
-    this.autoYieldOnHumanInput = options.autoYieldOnHumanInput ?? true;
     this.syntheticGraceMs = Math.max(0, options.syntheticGraceMs ?? DEFAULT_SYNTHETIC_GRACE_MS);
     this.handoffGraceMs = Math.max(this.syntheticGraceMs, options.handoffGraceMs ?? DEFAULT_HANDOFF_GRACE_MS);
-    this.humanActiveThresholdSeconds = Math.max(
-      0.1,
-      options.humanActiveThresholdSeconds ?? DEFAULT_HUMAN_ACTIVE_THRESHOLD_SECONDS,
-    );
     this.syntheticActivityDir = options.syntheticActivityDir;
   }
 
   public getStatus(): ControlStatus {
     return {
       state: this.state,
-      humanActive: this.humanActive,
+      humanActive: false,
       humanIdleSeconds: Math.round(this.humanIdleSeconds),
-      effectiveActing: this.state === 'active' && !this.humanActive,
+      effectiveActing: this.state === 'active',
       updatedAt: this.updatedAt,
       updatedBy: this.updatedBy,
       startupState: this.startupState,
-      autoYieldOnHumanInput: this.autoYieldOnHumanInput,
+      autoYieldOnHumanInput: false,
     };
   }
 
@@ -122,7 +182,7 @@ export class ControlManager extends EventEmitter {
   }
 
   public isAutoYieldEnabled(): boolean {
-    return this.autoYieldOnHumanInput;
+    return false;
   }
 
   public setStartupState(next: 'active' | 'paused'): void {
@@ -130,18 +190,9 @@ export class ControlManager extends EventEmitter {
     this.emit('change', this.getStatus());
   }
 
-  public setAutoYieldOnHumanInput(enabled: boolean): ControlStatus {
-    const prevEnabled = this.autoYieldOnHumanInput;
-    const prevHumanActive = this.humanActive;
-    this.autoYieldOnHumanInput = enabled;
-    if (!enabled && this.humanActive) {
-      this.humanActive = false;
-      this.updatedAt = new Date().toISOString();
-      this.updatedBy = 'system';
-    }
-    if (prevEnabled !== enabled || prevHumanActive !== this.humanActive) {
-      this.emit('change', this.getStatus());
-    }
+  public setAutoYieldOnHumanInput(_enabled: boolean): ControlStatus {
+    // Automatic takeover on local Mac input is permanently disabled; control only changes
+    // via explicit Pause / Resume / Quit actions.
     return this.getStatus();
   }
 
@@ -270,9 +321,6 @@ export class ControlManager extends EventEmitter {
   public resume(by: 'host' | 'phone' | 'system', now = Date.now()): ControlStatus {
     if (this.state === 'quit') return this.getStatus();
     this.state = 'active';
-    // Explicitly handing control to Steward clears humanActive yield and opens a handoff
-    // grace window so clicks/keys from handing off never immediately bounce control back.
-    this.humanActive = false;
     this.lastSyntheticInputAt = Math.max(this.lastSyntheticInputAt, now);
     this.syntheticCutoffAt = Math.max(this.syntheticCutoffAt, now + this.handoffGraceMs);
     this.syntheticVersion += 1;
@@ -285,7 +333,6 @@ export class ControlManager extends EventEmitter {
 
   public quit(by: 'host' | 'phone' | 'system'): ControlStatus {
     this.state = 'quit';
-    this.humanActive = false;
     this.updatedAt = new Date().toISOString();
     this.updatedBy = by;
     this.stopIdleMonitor();
@@ -296,56 +343,20 @@ export class ControlManager extends EventEmitter {
   }
 
   /**
-   * Processes a fresh physical HID idle reading from the host OS.
-   * When auto-yield is enabled and genuine physical input occurs outside Steward's own
-   * synthetic action / handoff suppression window, Steward yields until idle >= threshold
-   * or the user explicitly hands control back.
+   * Records the latest OS HID idle reading for informational telemetry only.
+   * Local Mac keyboard/mouse activity MUST NEVER change control state, flip humanActive,
+   * disable effectiveActing, or emit a control state change. Only explicit Pause / Resume
+   * / Quit actions alter control state.
    */
   public updateIdleSeconds(
     idleSeconds: number,
-    now = Date.now(),
-    options: IdleUpdateOptions = {},
+    _now = Date.now(),
+    _options: IdleUpdateOptions = {},
   ): ControlStatus {
     const safeIdle = Number.isFinite(idleSeconds) ? Math.max(0, idleSeconds) : 999;
     this.humanIdleSeconds = safeIdle;
-
-    if (this.state === 'quit') {
-      return this.getStatus();
-    }
-
-    if (!this.autoYieldOnHumanInput) {
-      if (this.humanActive) {
-        this.humanActive = false;
-        this.updatedAt = new Date().toISOString();
-        this.updatedBy = 'system';
-        this.emit('change', this.getStatus());
-      }
-      return this.getStatus();
-    }
-
-    const ext = this.inspectExternalSyntheticActivity();
-    const sampleStartedAt = options.sampleStartedAt ?? now;
-    const inferredEventAt = sampleStartedAt - safeIdle * 1000;
-    const suppressed =
-      Boolean(options.tainted) ||
-      this.activeSyntheticActions > 0 ||
-      ext.inFlight ||
-      now < this.syntheticCutoffAt ||
-      inferredEventAt <= this.syntheticCutoffAt;
-
-    const prevHumanActive = this.humanActive;
-
-    if (!suppressed && safeIdle < this.humanActiveThresholdSeconds) {
-      this.humanActive = true;
-    } else if (this.humanActive && safeIdle >= this.humanIdleResumeSeconds) {
-      this.humanActive = false;
-    }
-
-    if (prevHumanActive !== this.humanActive) {
-      this.updatedAt = new Date().toISOString();
-      this.updatedBy = 'idle';
-      this.emit('change', this.getStatus());
-    }
+    // Still reap stale external lease files on periodic ticks so .synthetic-activity stays tidy
+    this.inspectExternalSyntheticActivity();
     return this.getStatus();
   }
 
@@ -395,12 +406,6 @@ export class ControlManager extends EventEmitter {
       throw new ControlStateError(
         'PAUSED',
         'Steward is paused (read-only mode). Resume Steward to click, type, or change apps.',
-      );
-    }
-    if (this.humanActive) {
-      throw new ControlStateError(
-        'HUMAN_ACTIVE',
-        'You are currently active at the host keyboard/mouse. Steward has yielded control to avoid fighting over the cursor.',
       );
     }
   }

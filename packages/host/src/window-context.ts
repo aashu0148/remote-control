@@ -373,22 +373,26 @@ export class WindowContextEnricher {
     return summary;
   }
 
-  private matchTitleToFolder(title: string, candidates: string[]): string | null {
+  private matchTitleExactSegment(title: string, candidates: string[]): string | null {
     if (!title || candidates.length === 0) return null;
     const segments = title
       .split(/\s+[—–-]\s+|\s*\|\s*|\s+\(\s*|\s*\)\s*/)
       .map((s) => s.trim())
       .filter((s) => s.length >= 2);
-    const titleLower = title.toLowerCase();
 
-    // 1. Exact basename match against any title segment (prefer rightmost workspace segment in VS Code / Antigravity)
+    // Exact basename match against any title segment (prefer rightmost workspace segment in VS Code / Antigravity)
     for (let i = segments.length - 1; i >= 0; i--) {
       const segLower = segments[i].toLowerCase().replace(/\s*\[.*\]$/, '').trim();
       const exact = candidates.find((p) => path.basename(p).toLowerCase() === segLower);
       if (exact) return exact;
     }
+    return null;
+  }
 
-    // 2. Exact path/basename containment in title (longest repo basename wins to avoid partial collisions)
+  private matchTitleSubstring(title: string, candidates: string[]): string | null {
+    if (!title || candidates.length === 0) return null;
+    const titleLower = title.toLowerCase();
+    // Exact path/basename containment in title (longest repo basename wins to avoid partial collisions)
     const sorted = [...candidates].sort((a, b) => path.basename(b).length - path.basename(a).length);
     for (const p of sorted) {
       const base = path.basename(p).toLowerCase();
@@ -399,10 +403,20 @@ export class WindowContextEnricher {
     return null;
   }
 
+  private matchTitleToFolder(title: string, candidates: string[]): string | null {
+    return this.matchTitleExactSegment(title, candidates) ?? this.matchTitleSubstring(title, candidates);
+  }
+
   public async enrichWindows(windows: WindowEntry[]): Promise<WindowEntry[]> {
     const agentPids = Array.from(
       new Set(windows.filter((w) => w.isAgentApp && w.pid > 0).map((w) => w.pid)),
     );
+    const pidWindowCount = new Map<number, number>();
+    for (const w of windows) {
+      if (w.pid > 0) {
+        pidWindowCount.set(w.pid, (pidWindowCount.get(w.pid) ?? 0) + 1);
+      }
+    }
 
     const [repos, ideFolders, procCwds] = await Promise.all([
       this.getDiscoveredRepos(),
@@ -410,37 +424,74 @@ export class WindowContextEnricher {
       this.getProcessTreeCwds(agentPids),
     ]);
 
+    // Pass 1: strictly per-window resolution via AXDocument or window title matching
+    const pass1Roots = await Promise.all(
+      windows.map(async (win): Promise<string | null> => {
+        if (!win.isAgentApp && !win.documentPath) return null;
+        const pidDirs = procCwds.get(win.pid) ?? [];
+        const ideDirs = ideFolders.get(win.agentKind) ?? [];
+        const allCandidates = Array.from(new Set([...ideDirs, ...pidDirs, ...repos]));
+
+        if (win.documentPath) {
+          const fromDoc = await findNearestProjectRoot(win.documentPath);
+          if (fromDoc) return fromDoc;
+        }
+        return (
+          this.matchTitleExactSegment(win.title, ideDirs) ??
+          this.matchTitleExactSegment(win.title, pidDirs) ??
+          this.matchTitleExactSegment(win.title, allCandidates) ??
+          this.matchTitleSubstring(win.title, ideDirs) ??
+          this.matchTitleSubstring(win.title, pidDirs) ??
+          this.matchTitleSubstring(win.title, allCandidates)
+        );
+      }),
+    );
+
+    const claimedRootsByPid = new Map<number, Set<string>>();
+    windows.forEach((win, i) => {
+      const root = pass1Roots[i];
+      if (root && win.pid > 0) {
+        const set = claimedRootsByPid.get(win.pid) ?? new Set<string>();
+        set.add(path.resolve(root));
+        claimedRootsByPid.set(win.pid, set);
+      }
+    });
+
     return Promise.all(
-      windows.map(async (win): Promise<WindowEntry> => {
+      windows.map(async (win, idx): Promise<WindowEntry> => {
         if (!win.isAgentApp && !win.documentPath) {
           return win;
         }
 
         const pidDirs = procCwds.get(win.pid) ?? [];
         const ideDirs = ideFolders.get(win.agentKind) ?? [];
-        const allCandidates = Array.from(new Set([...ideDirs, ...pidDirs, ...repos]));
+        const isMultiWindowPid = win.pid > 0 && (pidWindowCount.get(win.pid) ?? 0) > 1;
 
-        let resolvedRoot: string | null = null;
+        let resolvedRoot: string | null = pass1Roots[idx];
 
-        // 1. AXDocument path (direct from macOS Accessibility)
-        if (win.documentPath) {
-          resolvedRoot = await findNearestProjectRoot(win.documentPath);
-        }
-
-        // 2. Match window title against opened IDE folders -> child process cwds -> local repos
-        if (!resolvedRoot) {
-          resolvedRoot =
-            this.matchTitleToFolder(win.title, ideDirs) ??
-            this.matchTitleToFolder(win.title, pidDirs) ??
-            this.matchTitleToFolder(win.title, allCandidates);
-        }
-
-        // 3. Fallback for apps whose title doesn't name the project (e.g., Conductor, Terminal)
-        if (!resolvedRoot && pidDirs.length > 0) {
-          resolvedRoot = await findNearestProjectRoot(pidDirs[0]);
-        }
-        if (!resolvedRoot && ideDirs.length === 1) {
-          resolvedRoot = await findNearestProjectRoot(ideDirs[0]);
+        // Pass 2: PID-level fallback ONLY for single-window processes (e.g. Conductor, single Terminal).
+        // For multi-window PIDs (e.g. VS Code with 2 windows), never blindly copy pidDirs[0] from a sibling window!
+        if (!resolvedRoot && !isMultiWindowPid) {
+          if (pidDirs.length > 0) {
+            resolvedRoot = await findNearestProjectRoot(pidDirs[0]);
+          }
+          if (!resolvedRoot && ideDirs.length === 1) {
+            resolvedRoot = await findNearestProjectRoot(ideDirs[0]);
+          }
+        } else if (!resolvedRoot && isMultiWindowPid && pidDirs.length > 0) {
+          // Only if a single unclaimed PID cwd remains after subtracting sibling windows' matched roots
+          const claimed = claimedRootsByPid.get(win.pid) ?? new Set<string>();
+          const unclaimedRoots: string[] = [];
+          for (const d of pidDirs) {
+            const candidate = await findNearestProjectRoot(d);
+            if (candidate && !claimed.has(path.resolve(candidate)) && !unclaimedRoots.includes(candidate)) {
+              unclaimedRoots.push(candidate);
+            }
+          }
+          const unresolvedSiblings = windows.filter((w, i) => w.pid === win.pid && pass1Roots[i] === null).length;
+          if (unclaimedRoots.length === 1 && unresolvedSiblings === 1) {
+            resolvedRoot = unclaimedRoots[0];
+          }
         }
 
         const workspaceSet = new Set<string>();

@@ -12,6 +12,7 @@ import {
 } from '@steward/shared';
 import type { AuditAndJournalStore, JournalRecord } from './audit.js';
 import type { StewardPaths } from './config.js';
+import { autoMineRecipesFromLogs, listSavedRecipes, repairOrDeleteBrokenRecipe } from './recipes.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -253,6 +254,29 @@ export class SelfEvolutionEngine {
     return { count, bytes };
   }
 
+  private async pruneOldMedia(maxAgeDays: number, now: Date): Promise<{ count: number; bytes: number }> {
+    const cutoff = now.getTime() - maxAgeDays * 86400_000;
+    let count = 0;
+    let bytes = 0;
+    try {
+      const files = await fs.readdir(this.paths.mediaDir);
+      for (const f of files) {
+        if (f === 'index.json') continue;
+        const full = path.join(this.paths.mediaDir, f);
+        this.assertInsideHome(full);
+        const st = await fs.stat(full).catch(() => null);
+        if (st && st.isFile() && st.mtimeMs < cutoff) {
+          bytes += st.size;
+          await fs.unlink(full).catch(() => undefined);
+          count++;
+        }
+      }
+    } catch {
+      // media dir empty
+    }
+    return { count, bytes };
+  }
+
   private async pruneWorkingMemory(maxHours: number, now: Date): Promise<number> {
     const content = await fs.readFile(this.paths.workingMemoryPath, 'utf8').catch(() => '');
     const cutoff = now.getTime() - maxHours * 3600_000;
@@ -472,6 +496,20 @@ export class SelfEvolutionEngine {
     const cfg = this.getConfig().evolution;
     const { recentRecords, oldFiles } = await this.readRecentJournal(cfg.lookbackDays, now);
 
+    // Automatically mine repeated steward-os.sh sequences from traces & audit logs into 1-call recipes,
+    // and repair or delete any recipes flagged as broken.
+    await autoMineRecipesFromLogs({
+      recipesDir: this.paths.recipesDir,
+      tracesLogPath: this.paths.tracesLogPath,
+      auditLogPath: this.paths.auditLogPath,
+    }).catch(() => undefined);
+    const savedRecipes = await listSavedRecipes(this.paths.recipesDir).catch(() => []);
+    for (const r of savedRecipes) {
+      if (r.status === 'broken') {
+        await repairOrDeleteBrokenRecipe(this.paths.recipesDir, r.name).catch(() => undefined);
+      }
+    }
+
     // Step 2: Find repeats (3+ occurrences)
     const buckets = new Map<string, JournalRecord[]>();
     for (const rec of recentRecords) {
@@ -654,7 +692,12 @@ export class SelfEvolutionEngine {
     const projectEntriesPruned = await this.pruneProjectsMemory(now);
     const journalDaysRolledUp = await this.rollUpOldJournals(oldFiles);
     const shotsCleaned = await this.pruneOldScreenshots(cfg.lookbackDays, now);
-    const bytesFreed = Math.max(0, workingBeforeBytes - workingAfterBytes) + shotsCleaned.bytes + journalDaysRolledUp * 1024;
+    const mediaCleaned = await this.pruneOldMedia(30, now);
+    const bytesFreed =
+      Math.max(0, workingBeforeBytes - workingAfterBytes) +
+      shotsCleaned.bytes +
+      mediaCleaned.bytes +
+      journalDaysRolledUp * 1024;
     const kbFreed = Math.round((bytesFreed / 1024) * 10) / 10;
 
     // Write review report

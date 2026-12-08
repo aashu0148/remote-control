@@ -14,22 +14,51 @@ import {
   StewardConfigSchema,
   type ChatMessage,
   type HostHealth,
+  type MediaAttachment,
+  type QueuedChatItem,
   type StewardConfig,
   type WsEvent,
 } from '@steward/shared';
 import { StewardAgent } from './agent.js';
+import { ChatQueueManager } from './chat-queue.js';
 import { AuditAndJournalStore } from './audit.js';
-import { AuthManager } from './auth.js';
+import {
+  AuthManager,
+  isEphemeralTunnelHost,
+  isSecureWebAuthnOrigin,
+  isValidWebAuthnRpId,
+  normalizeRpId,
+} from './auth.js';
 import { initializeStewardHome, resolveStewardPaths, saveStewardConfig, type StewardPaths } from './config.js';
-import { ControlManager, ControlStateError } from './control.js';
+import {
+  ControlManager,
+  ControlStateError,
+  loadRestorableControlState,
+  saveControlRuntimeState,
+} from './control.js';
 import { DebugTraceLogger } from './debug-log.js';
 import { SelfEvolutionEngine } from './evolution.js';
 import { WindowInventory } from './inventory.js';
+import {
+  KeepAwakeManager,
+  MacKeepAwakeBackend,
+  NoopKeepAwakeBackend,
+  type KeepAwakeBackend,
+} from './keep-awake.js';
+import { isInlineSafeMime, MAX_MEDIA_BYTES, MediaStore } from './media.js';
 import { PushNotificationManager } from './push.js';
+import {
+  autoMineRecipesFromLogs,
+  listSavedRecipes,
+  RecipeHealthManager,
+  type LiveUiTree,
+  type LiveWindowSnapshot,
+} from './recipes.js';
 import { detectScreenshotIntent, RelayEngine } from './relay.js';
 import { StewardScheduler } from './scheduler.js';
 import { ScriptRunner } from './scripts-runner.js';
 import { ScreenStreamManager, type CaptureBackendFactory } from './screen-stream.js';
+import { SttManager } from './stt.js';
 import { TaskOrchestrator, type CreateTaskInput, type UpdateTaskInput } from './tasks.js';
 import { VncProxyManager } from './vnc-proxy.js';
 import { WindowContextEnricher } from './window-context.js';
@@ -44,6 +73,8 @@ export interface StewardHostOptions {
   disableBackgroundLoops?: boolean;
   onQuit?: () => void;
   streamBackendFactory?: CaptureBackendFactory;
+  keepAwakeBackend?: KeepAwakeBackend;
+  sttBinPath?: string | null;
 }
 
 export interface StewardHostRuntime {
@@ -54,19 +85,24 @@ export interface StewardHostRuntime {
   internalToken: string;
   auth: AuthManager;
   control: ControlManager;
+  keepAwake: KeepAwakeManager;
+  stt: SttManager;
   inventory: WindowInventory;
   relay: RelayEngine;
   agent: StewardAgent;
+  chatQueue: ChatQueueManager;
+  media: MediaStore;
   store: AuditAndJournalStore;
   debugLog: DebugTraceLogger;
   evolution: SelfEvolutionEngine;
+  recipeHealth: RecipeHealthManager;
   scheduler: StewardScheduler;
   tasks: TaskOrchestrator;
   push: PushNotificationManager;
   vncProxy: VncProxyManager;
   screenStream: ScreenStreamManager;
   listen: () => Promise<{ port: number; url: string }>;
-  close: () => Promise<void>;
+  close: (options?: { drainTimeoutMs?: number }) => Promise<void>;
 }
 
 function defaultHealth(): HostHealth {
@@ -105,6 +141,132 @@ function parseCookiesFromHeader(header: string | undefined): Record<string, stri
   return out;
 }
 
+export interface ResolvedRpContext {
+  rpId: string;
+  origin: string;
+  passkeySupported: boolean;
+  isEphemeralOrigin: boolean;
+}
+
+function firstHeaderToken(val: string | undefined): string {
+  if (!val) return '';
+  return val.split(',')[0]?.trim() ?? '';
+}
+
+function detectRequestProto(req: Pick<Request, 'header' | 'secure'>): 'http' | 'https' {
+  const xfp = firstHeaderToken(req.header('x-forwarded-proto')).toLowerCase();
+  if (xfp === 'https' || xfp === 'http') return xfp;
+  const cfVisitor = req.header('cf-visitor');
+  if (cfVisitor && cfVisitor.includes('"https"')) return 'https';
+  return req.secure ? 'https' : 'http';
+}
+
+function normalizeOriginFromHost(proto: 'http' | 'https', hostHeader: string): { rpId: string; origin: string } | null {
+  const trimmed = hostHeader.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(`${proto}://${trimmed}`);
+    return { rpId: normalizeRpId(parsed.hostname), origin: parsed.origin };
+  } catch {
+    const rpId = normalizeRpId(trimmed);
+    return rpId ? { rpId, origin: `${proto}://${trimmed}` } : null;
+  }
+}
+
+export function resolveRpContextFromRequest(
+  req: Pick<Request, 'header' | 'hostname' | 'secure'>,
+  fallback: { rpId: string; rpOrigin: string },
+): ResolvedRpContext {
+  // 1. Origin header (always sent on browser POST requests — exact browser origin)
+  const originHeader = req.header('origin');
+  if (originHeader && originHeader !== 'null') {
+    try {
+      const parsed = new URL(originHeader);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        const rpId = normalizeRpId(parsed.hostname);
+        const origin = parsed.origin;
+        return {
+          rpId,
+          origin,
+          passkeySupported: isValidWebAuthnRpId(rpId) && isSecureWebAuthnOrigin(origin),
+          isEphemeralOrigin: isEphemeralTunnelHost(rpId),
+        };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  const proto = detectRequestProto(req);
+
+  // 2. X-Forwarded-Host (Tailscale Serve / reverse proxies)
+  const xfh = firstHeaderToken(req.header('x-forwarded-host'));
+  if (xfh) {
+    const fromXfh = normalizeOriginFromHost(proto, xfh);
+    if (fromXfh) {
+      return {
+        ...fromXfh,
+        passkeySupported: isValidWebAuthnRpId(fromXfh.rpId) && isSecureWebAuthnOrigin(fromXfh.origin),
+        isEphemeralOrigin: isEphemeralTunnelHost(fromXfh.rpId),
+      };
+    }
+  }
+
+  // 3. Referer header (present on same-origin GETs even if a tunnel rewrote Host to 127.0.0.1)
+  const referer = req.header('referer');
+  if (referer) {
+    try {
+      const parsed = new URL(referer);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        const rpId = normalizeRpId(parsed.hostname);
+        const origin = parsed.origin;
+        return {
+          rpId,
+          origin,
+          passkeySupported: isValidWebAuthnRpId(rpId) && isSecureWebAuthnOrigin(origin),
+          isEphemeralOrigin: isEphemeralTunnelHost(rpId),
+        };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // 4. Host header
+  const hostHeader = firstHeaderToken(req.header('host'));
+  if (hostHeader) {
+    const fromHost = normalizeOriginFromHost(proto, hostHeader);
+    if (fromHost) {
+      return {
+        ...fromHost,
+        passkeySupported: isValidWebAuthnRpId(fromHost.rpId) && isSecureWebAuthnOrigin(fromHost.origin),
+        isEphemeralOrigin: isEphemeralTunnelHost(fromHost.rpId),
+      };
+    }
+  }
+
+  // 5. Config fallback
+  const rpId = normalizeRpId(req.hostname || fallback.rpId);
+  const origin = fallback.rpOrigin;
+  return {
+    rpId,
+    origin,
+    passkeySupported: isValidWebAuthnRpId(rpId) && isSecureWebAuthnOrigin(origin),
+    isEphemeralOrigin: isEphemeralTunnelHost(rpId),
+  };
+}
+
+function inferPasskeyDeviceLabel(userAgent: string | undefined): string {
+  if (!userAgent) return 'Passkey';
+  if (/iPhone/i.test(userAgent)) return 'iPhone';
+  if (/iPad/i.test(userAgent)) return 'iPad';
+  if (/Android/i.test(userAgent)) return 'Android';
+  if (/Macintosh|Mac OS X/i.test(userAgent)) return 'Mac';
+  if (/Windows/i.test(userAgent)) return 'Windows';
+  if (/Linux/i.test(userAgent)) return 'Linux';
+  return 'Passkey';
+}
+
 export async function createStewardHost(options: StewardHostOptions = {}): Promise<StewardHostRuntime> {
   const paths = resolveStewardPaths(options.homeDir, options.repoRoot);
   const { config: loadedConfig, internalToken } = await initializeStewardHome(paths);
@@ -120,9 +282,41 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   const push = new PushNotificationManager(paths);
   await push.load();
 
+  const media = new MediaStore(paths);
+  await media.load();
+
+  const { initialState, restoredFromSameBoot } = loadRestorableControlState(
+    paths.controlStatePath,
+    config.startupState,
+  );
+  if (restoredFromSameBoot) {
+    console.log('[steward-control] restored active control state across same-boot restart/crash');
+  }
   const control = new ControlManager(config.startupState, config.humanIdleResumeSeconds, {
     autoYieldOnHumanInput: config.autoYieldOnHumanInput,
     syntheticActivityDir: path.join(paths.homeDir, '.synthetic-activity'),
+    initialState,
+  });
+  saveControlRuntimeState(paths.controlStatePath, control.getState(), false);
+  const keepAwakeBackend =
+    options.keepAwakeBackend ??
+    (!options.disableBackgroundLoops && process.platform === 'darwin'
+      ? new MacKeepAwakeBackend({ repoRoot: paths.repoRoot })
+      : new NoopKeepAwakeBackend());
+  const keepAwake = new KeepAwakeManager(control, config.keepAwake, {
+    backend: keepAwakeBackend,
+    safetyPollMs: options.disableBackgroundLoops ? 0 : 5000,
+    helperRecheckMs: options.disableBackgroundLoops ? 0 : 30_000,
+  });
+  const stt = new SttManager(paths, config.stt, {
+    sttBinPath: options.sttBinPath,
+    autoWarmup: !options.disableBackgroundLoops,
+    onConfigUpdate: async (patch) => {
+      config = await saveStewardConfig(paths, {
+        ...config,
+        stt: { ...config.stt, ...patch },
+      });
+    },
   });
   const store = new AuditAndJournalStore(paths);
   const debugLog = new DebugTraceLogger(paths);
@@ -164,6 +358,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       | 'agent_finished'
       | 'agent_error'
       | 'memory_alert'
+      | 'keep_awake_safety'
       | 'confirmation'
       | 'reminder'
       | 'review'
@@ -220,6 +415,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         timestamp: new Date().toISOString(),
         screenshots: res.screenshots,
         screenshotUrl: res.screenshotUrl,
+        attachments: res.attachments,
         steps: res.steps,
         trace: res.trace,
         durationMs: res.durationMs,
@@ -258,6 +454,76 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   });
   await tasks.load();
 
+  const recipeHealth = new RecipeHealthManager(paths.recipesDir, {
+    listWindows: async (): Promise<LiveWindowSnapshot[]> => {
+      try {
+        const raw = await runner.runOsScript('list-windows', [], 6000);
+        const parsed = JSON.parse(raw) as LiveWindowSnapshot[];
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      } catch {
+        // fall back to cached inventory
+      }
+      return inventory.getWindows().map((w) => ({
+        id: w.id,
+        app: w.app,
+        pid: w.pid,
+        title: w.title,
+        bundleId: w.bundleId,
+        x: w.bounds?.x,
+        y: w.bounds?.y,
+        width: w.bounds?.width,
+        height: w.bounds?.height,
+      }));
+    },
+    inspectUi: async (pid: number, windowId: string): Promise<LiveUiTree | null> => {
+      try {
+        const raw = await runner.runOsScript('inspect-ui', [String(pid), windowId, '--all'], 6000);
+        return JSON.parse(raw) as LiveUiTree;
+      } catch {
+        return null;
+      }
+    },
+    onOutcome: async (outcome) => {
+      if (outcome.action === 'repaired') {
+        console.log(
+          `[steward-recipes] self-healed broken recipe "${outcome.slug}" (${outcome.strategy ?? 'repaired'}; was: ${outcome.reason})`,
+        );
+        await store
+          .logAudit({
+            actor: 'evolution',
+            action: 'recipe_auto_repaired',
+            target: outcome.slug,
+            summary: `Self-healed broken recipe "${outcome.slug}" in background (${outcome.strategy ?? 'repaired'})`,
+            details: {
+              recipe: outcome.slug,
+              strategy: outcome.strategy,
+              reason: outcome.reason,
+              usage: outcome.recipe?.usage,
+            },
+            outcome: 'ok',
+            controlState: control.getState(),
+          })
+          .catch(() => undefined);
+      } else if (outcome.action === 'deleted') {
+        console.log(`[steward-recipes] deleted obsolete/unrepairable recipe "${outcome.slug}" (${outcome.reason})`);
+        await store
+          .logAudit({
+            actor: 'evolution',
+            action: 'recipe_auto_deleted',
+            target: outcome.slug,
+            summary: `Deleted broken/obsolete recipe "${outcome.slug}" in background (${outcome.reason})`,
+            details: {
+              recipe: outcome.slug,
+              reason: outcome.reason,
+            },
+            outcome: 'ok',
+            controlState: control.getState(),
+          })
+          .catch(() => undefined);
+      }
+    },
+  });
+
   agent = new StewardAgent(paths, control, runner, inventory, relay, store, {
     getConfig: () => config,
     scheduleReminder: async (label, prompt, runAtIso, cron) => {
@@ -286,14 +552,76 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     getTasksSummary: (highlightRefs) => tasks.buildSystemPromptSummary(highlightRefs),
     applyTaskDirectives: (directives) => tasks.applyDirectives(directives),
     listSchedules: () => scheduler.list(),
+    registerHostMedia: (rawPath, caption) =>
+      media.registerHostFile(rawPath, { caption, allowedRoots: config.projectRoots }),
+    onRecipeFailure: (slug, fallbackCommands) =>
+      recipeHealth.scheduleRepairInBackground(slug, { recentFallbackCommands: fallbackCommands }),
+    onSweepBrokenRecipes: (fallbackCommands) => recipeHealth.scheduleSweepInBackground(fallbackCommands),
   }, debugLog);
+
+  // Automatically spot repeated steward-os.sh call sequences in existing traces/audit logs on startup
+  // and persist them as 1-call recipes so Saved Fast Recipes is populated right away.
+  await autoMineRecipesFromLogs({
+    recipesDir: paths.recipesDir,
+    tracesLogPath: paths.tracesLogPath,
+    auditLogPath: paths.auditLogPath,
+    onRecipeSaved: async (recipe, isNew) => {
+      if (!isNew) return;
+      console.log(
+        `[steward-recipes] auto-saved recipe "${recipe.name}" from ${recipe.occurrences ?? 2}x sequence: ${recipe.sourceSequence?.join(' -> ') ?? ''}`,
+      );
+      await store
+        .logAudit({
+          actor: 'evolution',
+          action: 'recipe_auto_saved',
+          target: recipe.name,
+          summary: `Auto-saved reusable 1-call recipe "${recipe.name}" (${recipe.sourceSequence?.join(' -> ') ?? 'repeated sequence'}, seen ${recipe.occurrences ?? 2}x)`,
+          details: {
+            recipe: recipe.name,
+            usage: recipe.usage,
+            sourceSequence: recipe.sourceSequence,
+            occurrences: recipe.occurrences,
+          },
+          outcome: 'ok',
+          controlState: control.getState(),
+        })
+        .catch(() => undefined);
+    },
+  }).catch(() => undefined);
+
+  // Non-blocking background sweep for any broken recipes already on disk at startup
+  recipeHealth.scheduleSweepInBackground();
 
   // Wire live events
   control.on('change', (status) => {
     console.log(
-      `[steward-control] state=${status.state} humanActive=${status.humanActive} effectiveActing=${status.effectiveActing} idle=${status.humanIdleSeconds}s by=${status.updatedBy} autoYield=${status.autoYieldOnHumanInput}`,
+      `[steward-control] state=${status.state} effectiveActing=${status.effectiveActing} idle=${status.humanIdleSeconds}s by=${status.updatedBy}`,
     );
+    saveControlRuntimeState(paths.controlStatePath, status.state, status.state === 'quit');
     broadcast({ type: 'control', payload: status });
+  });
+
+  keepAwake.on('change', (kaStatus) => {
+    console.log(
+      `[steward-keep-awake] mode=${kaStatus.mode} when=${kaStatus.when} tunnel=${kaStatus.tunnelActive} active=${kaStatus.active} idle=${kaStatus.idleAssertionActive} lidClosedLock=${kaStatus.lidClosedAssertionActive} helper=${kaStatus.clamshellHelperInstalled} safety=${kaStatus.safetyReason ?? 'none'}`,
+    );
+    broadcast({ type: 'keep_awake', payload: kaStatus });
+  });
+
+  stt.on('change', (sttStatus) => {
+    broadcast({ type: 'stt', payload: sttStatus });
+  });
+
+  keepAwake.on('safety_release', ({ reason, message }) => {
+    void store.logAudit({
+      actor: 'host',
+      action: 'keep_awake_safety_release',
+      target: reason,
+      summary: message,
+      outcome: 'ok',
+      controlState: control.getState(),
+    });
+    emitNotification('keep_awake_safety', 'Keep-Awake Released for Safety', message);
   });
 
   inventory.on('update', (wins) => {
@@ -338,7 +666,14 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 'loopback');
-  app.use(express.json({ limit: '2mb' }));
+  const defaultJsonParser = express.json({ limit: '2mb' });
+  app.use((req, res, next) => {
+    if (req.path === '/api/media/upload' || req.path === '/api/stt/transcribe') {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
   app.use(cookieParser());
 
   // Auth brute-force protection: max 5 failed pair/passcode attempts per 5 minutes per IP
@@ -365,6 +700,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   // Track last watchdog report so host can fall back to lightweight local sampling if watchdog hasn't checked in
   let lastWatchdogReportAt = 0;
   let fallbackHealthTimer: NodeJS.Timeout | null = null;
+  let startupReconcileTimer: NodeJS.Timeout | null = null;
   const refreshLocalFallbackHealth = async () => {
     if (Date.now() - lastWatchdogReportAt < 10_000) return;
     const base = defaultHealth();
@@ -378,7 +714,11 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     } catch {
       // ignore
     }
+    const ka = keepAwake.getStatus();
+    base.thermalState = ka.thermalState;
+    base.lidClosed = ka.lidClosed;
     latestHealth = base;
+    keepAwake.ingestExternalHealth(latestHealth);
     broadcast({ type: 'health', payload: latestHealth });
   };
 
@@ -432,7 +772,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   };
 
   const setSessionCookie = (res: Response, token: string, req: Request) => {
-    const isSecure = req.secure || req.header('x-forwarded-proto') === 'https';
+    const isSecure = detectRequestProto(req) === 'https';
     res.cookie('steward_session', token, {
       httpOnly: true,
       sameSite: 'strict',
@@ -450,6 +790,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   app.get('/internal/status', requireInternal, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const activeRuns = agent.getActiveRuns();
     res.json({
       ...control.getStatus(),
       paired: auth.isPaired(),
@@ -457,8 +798,42 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       windowCount: inventory.getWindows().length,
       memoryFreePercent: latestHealth.memoryFreePercent,
       guardianLevel: latestHealth.guardianLevel,
+      keepAwake: keepAwake.getStatus(),
+      activeRunCount: activeRuns.length,
+      activeRuns: activeRuns.map((r) => ({
+        runId: r.runId,
+        channel: r.channel,
+        statusText: r.statusText,
+        startedAt: r.startedAt,
+      })),
+      queuedChatCount: chatQueue.getTotalQueuedCount(),
       port: config.port,
     });
+  });
+
+  app.get('/internal/keep-awake', requireInternal, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json(keepAwake.getStatus());
+  });
+
+  app.post('/internal/keep-awake/recheck', requireInternal, async (_req, res) => {
+    const status = await keepAwake.recheckHelper();
+    res.json(status);
+  });
+
+  app.post('/internal/keep-awake/reassert', requireInternal, async (req, res) => {
+    const reason =
+      typeof (req.body as { reason?: unknown } | undefined)?.reason === 'string'
+        ? (req.body as { reason: string }).reason
+        : 'system_wake';
+    const status = await keepAwake.reassert(reason);
+    res.json(status);
+  });
+
+  app.post('/internal/keep-awake/tunnel', requireInternal, async (req, res) => {
+    const active = Boolean((req.body as { active?: unknown } | undefined)?.active);
+    const status = await keepAwake.setTunnelActive(active);
+    res.json(status);
   });
 
   app.get('/internal/dashboard', requireInternal, async (_req, res) => {
@@ -466,6 +841,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     const audit = await store.readAuditLog(60);
     res.json({
       control: control.getStatus(),
+      keepAwake: keepAwake.getStatus(),
+      stt: stt.getStatus(),
       health: latestHealth,
       windows: inventory.getWindows(),
       paired: auth.isPaired(),
@@ -476,6 +853,62 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       activeRuns: agent.getActiveRuns(),
       config,
     });
+  });
+
+  // === Internal Speech-to-Text Routes (macOS app) ===
+  app.get('/internal/stt', requireInternal, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json(stt.getStatus());
+  });
+
+  app.post('/internal/stt/scan', requireInternal, async (_req, res) => {
+    const status = await stt.scanModels({ autoSelectIfEmpty: true, emitChange: true });
+    res.json(status);
+  });
+
+  app.post('/internal/stt/download', requireInternal, async (req, res) => {
+    try {
+      const modelId = typeof (req.body as { modelId?: unknown })?.modelId === 'string'
+        ? (req.body as { modelId: string }).modelId
+        : '';
+      if (!modelId) {
+        res.status(400).json({ error: 'modelId is required' });
+        return;
+      }
+      const status = await stt.downloadModel(modelId);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Download failed' });
+    }
+  });
+
+  app.post('/internal/stt/cancel', requireInternal, (_req, res) => {
+    res.json(stt.cancelDownload());
+  });
+
+  app.post('/internal/stt/activate', requireInternal, async (req, res) => {
+    try {
+      const modelId = typeof (req.body as { modelId?: unknown })?.modelId === 'string'
+        ? (req.body as { modelId: string }).modelId
+        : '';
+      if (!modelId) {
+        res.status(400).json({ error: 'modelId is required' });
+        return;
+      }
+      const status = await stt.activateModel(modelId);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Activation failed' });
+    }
+  });
+
+  app.delete('/internal/stt/models/:id', requireInternal, async (req, res) => {
+    try {
+      const status = await stt.deleteModel(String(req.params.id));
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Delete failed' });
+    }
   });
 
   app.get('/internal/debug/traces', requireInternal, async (req, res) => {
@@ -581,10 +1014,14 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         evolution: { ...config.evolution, ...(req.body?.evolution ?? {}) },
         remoteAccess: { ...config.remoteAccess, ...(req.body?.remoteAccess ?? {}) },
         screenshots: { ...config.screenshots, ...(req.body?.screenshots ?? {}) },
+        keepAwake: { ...config.keepAwake, ...(req.body?.keepAwake ?? {}) },
+        stt: { ...config.stt, ...(req.body?.stt ?? {}) },
       });
       config = await saveStewardConfig(paths, merged);
       control.setStartupState(config.startupState);
       control.setAutoYieldOnHumanInput(config.autoYieldOnHumanInput);
+      await keepAwake.updateConfig(config.keepAwake);
+      await stt.updateConfig(config.stt);
       res.json(config);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid config' });
@@ -645,7 +1082,13 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     };
     if (body.health) {
       lastWatchdogReportAt = Date.now();
-      latestHealth = body.health;
+      const ka = keepAwake.getStatus();
+      latestHealth = {
+        ...body.health,
+        thermalState: body.health.thermalState ?? ka.thermalState,
+        lidClosed: body.health.lidClosed !== undefined ? body.health.lidClosed : ka.lidClosed,
+      };
+      keepAwake.ingestExternalHealth(latestHealth);
       broadcast({ type: 'health', payload: latestHealth });
     }
     if (Array.isArray(body.events)) {
@@ -663,8 +1106,20 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         // Warn tier: agent relays memory reduction prompt into offending session if Active!
         if (ev.action === 'warn_agent_session') {
           emitNotification('memory_alert', 'Memory Warning', ev.reason);
-          if (control.getStatus().effectiveActing && ev.processName) {
-            const offendingWin = inventory.findWindowByApp(ev.processName) ?? inventory.getWindows().find((w) => w.isAgentApp);
+          if (control.getStatus().effectiveActing && (ev.processName || ev.pid)) {
+            const byPid = ev.pid
+              ? inventory.getWindows().filter((w) => w.pid === ev.pid)
+              : [];
+            const offendingWin =
+              (byPid.length === 1 ? byPid[0] : byPid.find((w) => w.focused)) ??
+              (ev.processName
+                ? (() => {
+                    const matches = inventory.findWindowsByApp(ev.processName);
+                    return matches.length === 1 ? matches[0] : matches.find((w) => w.focused);
+                  })()
+                : undefined) ??
+              inventory.getWindows().find((w) => w.isAgentApp && w.focused) ??
+              inventory.getWindows().find((w) => w.isAgentApp);
             if (offendingWin) {
               void relay
                 .relayToWindow(
@@ -690,12 +1145,22 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     res.json({ ok: true, guardianConfig: config.guardian });
   });
 
+  const resolveRpContext = (req: Request): ResolvedRpContext =>
+    resolveRpContextFromRequest(req, { rpId: config.rpId, rpOrigin: config.rpOrigin });
+
   // === Public Auth Endpoints (Private Network Only) ===
   app.get('/api/auth/status', (req, res) => {
     const token = getTokenFromReq(req);
+    const rp = resolveRpContext(req);
+    const passkeyCountForOrigin = auth.getPasskeyCount(rp.rpId);
     res.json({
       paired: auth.isPaired(),
-      hasPasskey: auth.hasPasskey(),
+      hasPasskey: rp.passkeySupported && passkeyCountForOrigin > 0,
+      passkeyCountForOrigin,
+      totalPasskeyCount: auth.getPasskeyCount(),
+      currentRpId: rp.rpId,
+      passkeySupportedOrigin: rp.passkeySupported,
+      isEphemeralOrigin: rp.isEphemeralOrigin,
       authenticated: auth.verifySessionToken(token),
       hostname: os.hostname(),
       platform: process.platform,
@@ -764,18 +1229,37 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     res.json({ ok: true, guardianConfig: config.guardian });
   });
 
-  const resolveRpContext = (req: Request): { rpId: string; origin: string } => {
-    const fwdHost = req.header('x-forwarded-host') || req.header('host');
-    const rpId = (fwdHost || req.hostname || config.rpId).split(':')[0];
-    const proto = req.header('x-forwarded-proto') || (req.secure ? 'https' : 'http');
-    const origin = req.header('origin') || (fwdHost ? `${proto}://${fwdHost}` : config.rpOrigin);
-    return { rpId, origin };
-  };
+  app.get('/api/auth/passkeys', requireAuth, (req, res) => {
+    const rp = resolveRpContext(req);
+    res.json({
+      currentRpId: rp.rpId,
+      passkeySupportedOrigin: rp.passkeySupported,
+      isEphemeralOrigin: rp.isEphemeralOrigin,
+      passkeys: auth.listPasskeys(rp.rpId),
+    });
+  });
+
+  app.delete('/api/auth/passkeys/:id', requireAuth, async (req, res) => {
+    const id = String(req.params.id);
+    const deleted = await auth.deletePasskey(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Passkey not found' });
+      return;
+    }
+    await store.logAudit({
+      actor: 'phone',
+      action: 'passkey_deleted',
+      summary: 'Removed a stored passkey',
+      outcome: 'ok',
+      controlState: control.getState(),
+    });
+    res.json({ deleted: true });
+  });
 
   app.post('/api/auth/passkey/register/options', requireAuth, async (req, res) => {
     try {
-      const { rpId } = resolveRpContext(req);
-      const opts = await auth.beginPasskeyRegistration(rpId);
+      const { rpId, origin } = resolveRpContext(req);
+      const opts = await auth.beginPasskeyRegistration(rpId, origin);
       res.json(opts);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to start passkey registration' });
@@ -785,7 +1269,17 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   app.post('/api/auth/passkey/register/verify', requireAuth, async (req, res) => {
     try {
       const { rpId, origin } = resolveRpContext(req);
-      const out = await auth.finishPasskeyRegistration(req.body, rpId, origin);
+      const label = inferPasskeyDeviceLabel(req.header('user-agent'));
+      const out = await auth.finishPasskeyRegistration(req.body, rpId, origin, label);
+      if (out.verified) {
+        await store.logAudit({
+          actor: 'phone',
+          action: 'passkey_registered',
+          summary: `Registered ${label} passkey for ${rpId}`,
+          outcome: 'ok',
+          controlState: control.getState(),
+        });
+      }
       res.json(out);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Passkey registration failed' });
@@ -794,8 +1288,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   app.post('/api/auth/passkey/auth/options', async (req, res) => {
     try {
-      const { rpId } = resolveRpContext(req);
-      const opts = await auth.beginPasskeyAuthentication(rpId);
+      const { rpId, origin } = resolveRpContext(req);
+      const opts = await auth.beginPasskeyAuthentication(rpId, origin);
       res.json(opts);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Passkey auth unavailable' });
@@ -827,15 +1321,137 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     const windows = inventory.getWindows().length > 0 ? inventory.getWindows() : await inventory.refresh(false);
     res.json({
       control: control.getStatus(),
+      keepAwake: keepAwake.getStatus(),
+      stt: stt.getStatus(),
       health: latestHealth,
       windows,
       screenBounds: inventory.getScreenBounds(),
       confirmations: store.listConfirmations(true),
       tasks: tasks.list(),
       schedules: scheduler.list(),
+      chatQueues: chatQueue.getAllQueues(),
       vncConfigured: Boolean(config.vncPort),
     });
   });
+
+  app.get('/api/keep-awake', requireAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json(keepAwake.getStatus());
+  });
+
+  // === Authenticated Phone Speech-to-Text Routes ===
+  const sttJsonParser = express.json({ limit: '20mb' });
+  const sttRawParser = express.raw({ type: '*/*', limit: '16mb' });
+
+  app.get('/api/stt', requireAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json(stt.getStatus());
+  });
+
+  app.post('/api/stt/warmup', requireAuth, async (_req, res) => {
+    try {
+      const result = await stt.warmup();
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Warmup failed' });
+    }
+  });
+
+  app.post('/api/stt/scan', requireAuth, async (_req, res) => {
+    const status = await stt.scanModels({ autoSelectIfEmpty: true, emitChange: true });
+    res.json(status);
+  });
+
+  app.post('/api/stt/download', requireAuth, async (req, res) => {
+    try {
+      const modelId = typeof (req.body as { modelId?: unknown })?.modelId === 'string'
+        ? (req.body as { modelId: string }).modelId
+        : '';
+      if (!modelId) {
+        res.status(400).json({ error: 'modelId is required' });
+        return;
+      }
+      const status = await stt.downloadModel(modelId);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Download failed' });
+    }
+  });
+
+  app.post('/api/stt/cancel', requireAuth, (_req, res) => {
+    res.json(stt.cancelDownload());
+  });
+
+  app.post('/api/stt/activate', requireAuth, async (req, res) => {
+    try {
+      const modelId = typeof (req.body as { modelId?: unknown })?.modelId === 'string'
+        ? (req.body as { modelId: string }).modelId
+        : '';
+      if (!modelId) {
+        res.status(400).json({ error: 'modelId is required' });
+        return;
+      }
+      const status = await stt.activateModel(modelId);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Activation failed' });
+    }
+  });
+
+  app.delete('/api/stt/models/:id', requireAuth, async (req, res) => {
+    try {
+      const status = await stt.deleteModel(String(req.params.id));
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Delete failed' });
+    }
+  });
+
+  app.post(
+    '/api/stt/transcribe',
+    requireAuth,
+    (req, res, next) => {
+      const parser = req.is('application/json') ? sttJsonParser : sttRawParser;
+      parser(req, res, (err) => {
+        if (err) {
+          const status = (err as { status?: number }).status === 413 ? 413 : 400;
+          res.status(status).json({
+            error: status === 413 ? 'Audio recording exceeds maximum size (16 MB).' : 'Invalid audio payload',
+          });
+          return;
+        }
+        next();
+      });
+    },
+    async (req, res) => {
+      try {
+        let buffer: Buffer;
+        let mime = '';
+        if (req.is('application/json')) {
+          const body = (req.body ?? {}) as { dataBase64?: string; mimeType?: string };
+          if (!body.dataBase64 || typeof body.dataBase64 !== 'string') {
+            res.status(400).json({ error: 'dataBase64 is required' });
+            return;
+          }
+          buffer = Buffer.from(body.dataBase64.replace(/^data:[^;]+;base64,/, ''), 'base64');
+          mime = body.mimeType ?? 'audio/wav';
+        } else {
+          buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+          mime = (req.header('x-steward-mime') || req.header('content-type') || 'audio/wav').toLowerCase();
+        }
+        let ext = '.wav';
+        if (mime.includes('mp4') || mime.includes('m4a') || mime.includes('aac')) ext = '.m4a';
+        else if (mime.includes('mpeg') || mime.includes('mp3')) ext = '.mp3';
+        else if (mime.includes('webm')) ext = '.webm';
+        else if (mime.includes('ogg')) ext = '.ogg';
+
+        const result = await stt.transcribeAudio(buffer, ext);
+        res.json(result);
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'Transcription failed' });
+      }
+    },
+  );
 
   app.get('/api/health', requireAuth, (_req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -909,7 +1525,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       res.status(404).json({ error: 'Window not found' });
       return;
     }
-    const args = win.projectPath ? [String(win.pid), win.projectPath] : [String(win.pid)];
+    const args = [String(win.pid), win.projectPath ?? '', win.id];
     const raw = await runner.runOsScript('window-context', args, 5000).catch(() => '');
     let liveDetail: Record<string, unknown> | null = null;
     try {
@@ -931,9 +1547,18 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   app.post('/api/windows/:id/relay', requireAuth, async (req, res) => {
     const id = String(req.params.id);
-    const { message, liveViewActive } = (req.body ?? {}) as { message?: string; liveViewActive?: boolean };
-    if (!message?.trim()) {
-      res.status(400).json({ error: 'Message is required' });
+    const { message, liveViewActive, attachmentIds } = (req.body ?? {}) as {
+      message?: string;
+      liveViewActive?: boolean;
+      attachmentIds?: string[];
+    };
+    const trimmedMessage = (message ?? '').trim();
+    const attachments = media.resolveByIds(attachmentIds);
+    const mediaPaths = attachments
+      .map((a) => a.localPath)
+      .filter((p): p is string => typeof p === 'string' && p.length > 0);
+    if (!trimmedMessage && mediaPaths.length === 0) {
+      res.status(400).json({ error: 'Message or media attachment is required' });
       return;
     }
     try {
@@ -941,14 +1566,19 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
         channel: `window:${id}`,
         role: 'user',
-        markdown: message.trim(),
+        markdown: trimmedMessage,
         timestamp: new Date().toISOString(),
+        attachments: attachments.length > 0 ? attachments : undefined,
       };
       agent.appendMessage(userMsg);
       broadcast({ type: 'chat_message', payload: userMsg });
 
       // Pure screenshot request from window chat: capture window screenshot directly without typing into agent
-      if (/^(?:please\s+)?(?:take|send|show)(?:\s+me)?\s+(?:a\s+)?screenshot$/i.test(message.trim()) || /^screenshot$/i.test(message.trim())) {
+      if (
+        mediaPaths.length === 0 &&
+        (/^(?:please\s+)?(?:take|send|show)(?:\s+me)?\s+(?:a\s+)?screenshot$/i.test(trimmedMessage) ||
+          /^screenshot$/i.test(trimmedMessage))
+      ) {
         const shot = await relay.takeScreenshot(id);
         const shotMsg: ChatMessage = {
           id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
@@ -964,22 +1594,27 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         return;
       }
 
-      const shotIntent = detectScreenshotIntent(message.trim());
-      const result = await relay.relayToWindow(id, message.trim(), {
+      const shotIntent = trimmedMessage ? detectScreenshotIntent(trimmedMessage) : 'none';
+      const result = await relay.relayToWindow(id, trimmedMessage, {
         liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
         actor: 'phone',
+        mediaPaths: mediaPaths.length > 0 ? mediaPaths : undefined,
         // For window chat, if the user asked for a single screenshot, watchForAgentReply
         // attaches the fresh screenshot once the agent responds; before/after captures immediately.
         screenshotMode: shotIntent === 'before_after' ? 'before_after' : 'none',
       });
 
+      const mediaLabel =
+        mediaPaths.length > 0
+          ? ` (${mediaPaths.length} media file${mediaPaths.length === 1 ? '' : 's'} injected)`
+          : '';
       const stewardReply: ChatMessage = {
         id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
         channel: `window:${id}`,
         role: 'steward',
         markdown: result.modalHandled
-          ? `Delivered to **${result.app}**. _${result.modalHandled}_`
-          : `Delivered to **${result.app}** (${result.delivered ? 'confirmed' : 'sent'}).`,
+          ? `Delivered to **${result.app}**${mediaLabel}. _${result.modalHandled}_`
+          : `Delivered to **${result.app}**${mediaLabel} (${result.delivered ? 'confirmed' : 'sent'}).`,
         timestamp: new Date().toISOString(),
         screenshots: result.screenshots,
         screenshotUrl: result.screenshotUrl,
@@ -1057,6 +1692,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       chatTitle?: string;
       chatIndex?: number;
       message?: string;
+      attachmentIds?: string[];
       captureScreenshot?: boolean;
     };
     const allowedActions = new Set(['new-chat', 'list-chats', 'switch-chat', 'send-message', 'read-reply']);
@@ -1065,6 +1701,11 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       return;
     }
 
+    const attachments = media.resolveByIds(body.attachmentIds);
+    const mediaPaths = attachments
+      .map((a) => a.localPath)
+      .filter((p): p is string => typeof p === 'string' && p.length > 0);
+
     try {
       const result = await relay.runIdeQuickAction(id, {
         action: body.action,
@@ -1072,27 +1713,33 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         chatTitle: body.chatTitle,
         chatIndex: body.chatIndex,
         message: body.message,
+        mediaPaths: mediaPaths.length > 0 ? mediaPaths : undefined,
         captureScreenshot: body.captureScreenshot,
         actor: 'phone',
       });
 
       // For send-message, also record in window channel history and watch for the live reply
-      if (body.action === 'send-message' && body.message?.trim() && result.ok && result.verified) {
+      if (body.action === 'send-message' && (body.message?.trim() || attachments.length > 0) && result.ok && result.verified) {
         const userMsg: ChatMessage = {
           id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
           channel: `window:${id}`,
           role: 'user',
-          markdown: body.message.trim(),
+          markdown: (body.message ?? '').trim(),
           timestamp: new Date().toISOString(),
+          attachments: attachments.length > 0 ? attachments : undefined,
         };
         agent.appendMessage(userMsg);
         broadcast({ type: 'chat_message', payload: userMsg });
 
+        const mediaLabel =
+          attachments.length > 0
+            ? ` with ${attachments.length} media attachment${attachments.length === 1 ? '' : 's'}`
+            : '';
         const confirmMsg: ChatMessage = {
           id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
           channel: `window:${id}`,
           role: 'steward',
-          markdown: `Delivered directly to **${result.app}** (verified).`,
+          markdown: `Delivered directly to **${result.app}**${mediaLabel} (verified).`,
           timestamp: new Date().toISOString(),
           screenshotUrl: result.screenshotUrl,
           deliveryConfirmed: true,
@@ -1211,11 +1858,143 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     res.sendFile(fullPath);
   });
 
+  // === Media Upload, Download & Listing ===
+  const mediaJsonParser = express.json({ limit: '35mb' });
+  const mediaRawParser = express.raw({ type: '*/*', limit: `${Math.ceil(MAX_MEDIA_BYTES / (1024 * 1024)) + 1}mb` });
+
+  app.post(
+    '/api/media/upload',
+    requireAuth,
+    (req, res, next) => {
+      const parser = req.is('application/json') ? mediaJsonParser : mediaRawParser;
+      parser(req, res, (err) => {
+        if (err) {
+          const status = (err as { status?: number }).status === 413 ? 413 : 400;
+          res.status(status).json({
+            error:
+              status === 413
+                ? `File exceeds maximum allowed size of ${Math.round(MAX_MEDIA_BYTES / (1024 * 1024))} MB.`
+                : err instanceof Error
+                  ? err.message
+                  : 'Invalid upload payload',
+          });
+          return;
+        }
+        next();
+      });
+    },
+    async (req, res) => {
+      try {
+        let buffer: Buffer;
+        let originalName: string | undefined;
+        let mimeType: string | undefined;
+        let width: number | undefined;
+        let height: number | undefined;
+
+        if (req.is('application/json')) {
+          const body = (req.body ?? {}) as {
+            filename?: string;
+            mimeType?: string;
+            dataBase64?: string;
+            width?: number;
+            height?: number;
+          };
+          if (!body.dataBase64 || typeof body.dataBase64 !== 'string') {
+            res.status(400).json({ error: 'dataBase64 is required for JSON upload' });
+            return;
+          }
+          const stripped = body.dataBase64.replace(/^data:[^;]+;base64,/, '');
+          buffer = Buffer.from(stripped, 'base64');
+          originalName = body.filename;
+          mimeType = body.mimeType;
+          width = body.width;
+          height = body.height;
+        } else {
+          buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+          const rawFilenameHeader = req.header('x-steward-filename') || req.header('x-filename');
+          if (rawFilenameHeader) {
+            try {
+              originalName = decodeURIComponent(rawFilenameHeader);
+            } catch {
+              originalName = rawFilenameHeader;
+            }
+          }
+          mimeType = req.header('x-steward-mime') || req.header('content-type') || undefined;
+          const wHdr = Number(req.header('x-steward-width'));
+          const hHdr = Number(req.header('x-steward-height'));
+          if (Number.isFinite(wHdr) && wHdr > 0) width = wHdr;
+          if (Number.isFinite(hHdr) && hHdr > 0) height = hHdr;
+        }
+
+        if (buffer.length === 0) {
+          res.status(400).json({ error: 'Uploaded file is empty' });
+          return;
+        }
+        if (buffer.length > MAX_MEDIA_BYTES) {
+          res.status(413).json({
+            error: `File exceeds maximum allowed size of ${Math.round(MAX_MEDIA_BYTES / (1024 * 1024))} MB.`,
+          });
+          return;
+        }
+
+        const saved = await media.saveUpload({
+          buffer,
+          originalName,
+          mimeType,
+          width,
+          height,
+          source: 'user',
+        });
+
+        await store.logAudit({
+          actor: 'phone',
+          action: 'media_upload',
+          target: saved.originalName,
+          summary: `Uploaded ${saved.kind} "${saved.originalName}" (${saved.mimeType}, ${saved.sizeBytes} bytes)`,
+          details: { mediaId: saved.id, kind: saved.kind, mimeType: saved.mimeType, sizeBytes: saved.sizeBytes },
+          outcome: 'ok',
+          controlState: control.getState(),
+        });
+
+        res.status(201).json(saved);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Media upload failed';
+        const status = /exceeds maximum/i.test(msg) ? 413 : 400;
+        res.status(status).json({ error: msg });
+      }
+    },
+  );
+
+  app.get('/api/media', requireAuth, (req, res) => {
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 40) || 40));
+    res.json({ media: media.listRecent(limit) });
+  });
+
+  app.get('/api/media/:id', requireAuth, (req, res) => {
+    const rawId = String(req.params.id);
+    const meta = media.get(rawId);
+    const fullPath = media.getFilePath(rawId);
+    if (!fullPath || !fs.existsSync(fullPath)) {
+      res.status(404).json({ error: 'Media not found' });
+      return;
+    }
+    const forceDownload = req.query.download === '1' || req.query.download === 'true';
+    const mime = meta?.mimeType || 'application/octet-stream';
+    const dispositionType = !forceDownload && isInlineSafeMime(mime) ? 'inline' : 'attachment';
+    const downloadName = (meta?.originalName || path.basename(fullPath)).replace(/["\r\n]/g, '_');
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Disposition', `${dispositionType}; filename="${downloadName}"`);
+    res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+    res.sendFile(fullPath);
+  });
+
   // Live-frame compressed JPEG fallback (downscaled for low mobile bandwidth)
   app.get('/api/live-frame', requireAuth, async (req, res) => {
     const windowId = typeof req.query.windowId === 'string' && req.query.windowId ? req.query.windowId : undefined;
-    const maxDim = Math.max(480, Math.min(1440, Number(req.query.maxDim ?? 960) || 960));
-    const quality = Math.max(30, Math.min(85, Number(req.query.q ?? 62) || 62));
+    const maxDim = Math.max(480, Math.min(2048, Number(req.query.maxDim ?? 1280) || 1280));
+    const quality = Math.max(30, Math.min(92, Number(req.query.q ?? 72) || 72));
     try {
       if (process.platform === 'darwin') {
         await fs.promises.mkdir(paths.screenshotsDir, { recursive: true });
@@ -1255,51 +2034,38 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     }
   });
 
-  // === General & Window Chat ===
-  app.get('/api/chat', requireAuth, (req, res) => {
-    const channel = typeof req.query.channel === 'string' ? req.query.channel : 'general';
-    res.json({ messages: agent.getChatHistory(channel), activeRun: agent.getActiveRun(channel) });
-  });
+  // === General & Window Chat (with per-channel FIFO queue + live mid-run steering) ===
+  const preAppendedTurnMeta = new Map<
+    string,
+    {
+      userMsg: ChatMessage;
+      resolvedTaskId?: string;
+      attachments: MediaAttachment[];
+      pendingAnswerPromise?: Promise<unknown>;
+    }
+  >();
 
-  app.post('/api/chat/cancel', requireAuth, (req, res) => {
-    const { channel } = (req.body ?? {}) as { channel?: string };
-    const ch = channel || 'general';
-    const cancelled = agent.cancelRun(ch);
-    res.json({ cancelled, channel: ch });
-  });
-
-  app.post('/api/chat', requireAuth, async (req, res) => {
-    const {
-      message,
-      liveViewActive,
-      channel,
-      async: runAsync,
-      taskContextId,
-      replyToMessageId,
-      selectedOptionIds,
-      customAnswer,
-    } = (req.body ?? {}) as {
-      message?: string;
-      liveViewActive?: boolean;
-      channel?: string;
-      async?: boolean;
+  const recordUserTurnMessageSync = (
+    ch: string,
+    item: {
+      message: string;
       taskContextId?: string;
       replyToMessageId?: string;
       selectedOptionIds?: string[];
       customAnswer?: string;
-    };
-    if (!message?.trim()) {
-      res.status(400).json({ error: 'Message is required' });
-      return;
-    }
-    const ch = channel || 'general';
+      attachments?: MediaAttachment[];
+      attachmentIds?: string[];
+    },
+  ): { userMsg: ChatMessage; resolvedTaskId?: string; attachments: MediaAttachment[]; pendingAnswerPromise?: Promise<unknown> } => {
+    const trimmedMessage = item.message.trim();
+    const attachments =
+      item.attachments && item.attachments.length > 0 ? item.attachments : media.resolveByIds(item.attachmentIds);
+    let resolvedTaskId = item.taskContextId ?? (ch.startsWith('task:') ? ch.slice(5) : undefined);
 
-    // If replying to an interactive question card, mark it answered in chat history
-    let resolvedTaskId = taskContextId;
-    if (replyToMessageId) {
-      const answeredMsg = agent.markInteractivePromptAnswered(replyToMessageId, {
-        selectedOptionIds,
-        customAnswer,
+    if (item.replyToMessageId) {
+      const answeredMsg = agent.markInteractivePromptAnswered(item.replyToMessageId, {
+        selectedOptionIds: item.selectedOptionIds,
+        customAnswer: item.customAnswer,
       });
       if (answeredMsg?.interactivePrompt?.taskId && !resolvedTaskId) {
         resolvedTaskId = answeredMsg.interactivePrompt.taskId;
@@ -1313,31 +2079,54 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
       channel: ch,
       role: 'user',
-      markdown: message.trim(),
+      markdown: trimmedMessage,
       timestamp: new Date().toISOString(),
+      attachments: attachments.length > 0 ? attachments : undefined,
       referencedTaskIds: resolvedTaskId ? [resolvedTaskId] : undefined,
     };
     agent.appendMessage(userMsg);
     broadcast({ type: 'chat_message', payload: userMsg });
 
     // If the user answered a task's pending waiting_user question via chat, also record the decision on the task
-    if (resolvedTaskId && (selectedOptionIds?.length || customAnswer)) {
+    let pendingAnswerPromise: Promise<unknown> | undefined;
+    if (resolvedTaskId && (item.selectedOptionIds?.length || item.customAnswer)) {
       const targetTask = tasks.get(resolvedTaskId);
       if (targetTask?.pendingQuestion) {
-        await tasks.answerQuestion(targetTask.id, {
-          selectedOptionIds,
-          customAnswer,
+        pendingAnswerPromise = tasks.answerQuestion(targetTask.id, {
+          selectedOptionIds: item.selectedOptionIds,
+          customAnswer: item.customAnswer,
           runImmediately: false,
         });
       }
     }
 
-    const executeTurn = async (): Promise<ChatMessage> => {
-      const turn = await agent.handleRequest(message.trim(), {
-        liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
+    return { userMsg, resolvedTaskId, attachments, pendingAnswerPromise };
+  };
+
+  const executeChatItem = async (ch: string, item: QueuedChatItem, rethrowErrors: boolean): Promise<ChatMessage | null> => {
+    const pre = preAppendedTurnMeta.get(item.id);
+    if (pre) {
+      preAppendedTurnMeta.delete(item.id);
+    }
+    const meta = pre ?? recordUserTurnMessageSync(ch, item);
+    if (meta.pendingAnswerPromise) {
+      await meta.pendingAnswerPromise;
+    }
+    const trimmedMessage = item.message.trim();
+
+    try {
+      const turn = await agent.handleRequest(trimmedMessage, {
+        liveViewActive: Boolean(item.liveViewActive || hasActiveLiveView()),
         channel: ch,
-        taskContextId: resolvedTaskId,
+        taskContextId: meta.resolvedTaskId,
+        attachments: meta.attachments.length > 0 ? meta.attachments : undefined,
+        recoveryAction: item.recoveryAction,
+        userMessageId: meta.userMsg.id,
       });
+
+      if (turn.suppressedForShutdown) {
+        return null;
+      }
 
       const replyMsg: ChatMessage = {
         id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
@@ -1347,6 +2136,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         timestamp: new Date().toISOString(),
         screenshots: turn.screenshots,
         screenshotUrl: turn.screenshotUrl,
+        attachments: turn.attachments && turn.attachments.length > 0 ? turn.attachments : undefined,
         confirmationId: turn.confirmationId,
         steps: turn.steps,
         trace: turn.trace,
@@ -1360,28 +2150,234 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       };
       agent.appendMessage(replyMsg);
       broadcast({ type: 'chat_message', payload: replyMsg });
+
+      // Mirror task creation/steering from General Chat into each affected task's dedicated thread
+      if (ch === 'general' && turn.taskUpdates && turn.taskUpdates.length > 0) {
+        for (const u of turn.taskUpdates) {
+          if (u.action === 'deleted') continue;
+          const mirrorLines = [
+            u.action === 'created'
+              ? `Task started from General Chat: **${u.title}**`
+              : `Updated from General Chat (${u.action}): **${u.title}**`,
+          ];
+          if (u.summary) mirrorLines.push('', u.summary);
+          agent.appendTaskMirrorNote(u.taskId, mirrorLines.join('\n'), [u]);
+        }
+      }
+
       return replyMsg;
+    } catch (err) {
+      if (rethrowErrors) throw err;
+      console.error(`[steward-chat] [${ch}] unhandled turn error:`, err);
+      const errMsg: ChatMessage = {
+        id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        channel: ch,
+        role: 'steward',
+        markdown: 'Something went wrong before I could finish that request. Please try again.',
+        timestamp: new Date().toISOString(),
+        suggestedActions: [
+          {
+            id: `retry_${Date.now()}`,
+            label: 'Retry',
+            prompt: trimmedMessage,
+            kind: 'retry_run',
+            taskId: meta.resolvedTaskId,
+          },
+        ],
+      };
+      agent.appendMessage(errMsg);
+      broadcast({ type: 'chat_message', payload: errMsg });
+      return errMsg;
+    }
+  };
+
+  const chatQueue = new ChatQueueManager({
+    storagePath: path.join(paths.chatsDir, '.chat-queue.json'),
+    executeItem: async (ch, item) => {
+      await executeChatItem(ch, item, false);
+    },
+    steerItem: async (ch, item) => {
+      const attachments =
+        item.attachments && item.attachments.length > 0 ? item.attachments : media.resolveByIds(item.attachmentIds);
+      const steered = agent.steerRun(ch, item.message, attachments);
+      if (steered) {
+        const meta = recordUserTurnMessageSync(ch, item);
+        if (meta.pendingAnswerPromise) {
+          await meta.pendingAnswerPromise;
+        }
+      }
+      return steered;
+    },
+    onQueueChange: (ch, items) => {
+      broadcast({ type: 'chat_queue', payload: { channel: ch, items } });
+    },
+  });
+
+  // Recover any runs interrupted by a prior host restart/crash or unanswered trailing user messages
+  const recoveredRuns = await agent.recoverInterruptedRunsOnStartup();
+  if (recoveredRuns.length > 0) {
+    console.log(
+      `[steward-host] recovered ${recoveredRuns.length} interrupted run(s) on startup: ${recoveredRuns.map((r) => `${r.channel} (${r.source})`).join(', ')}`,
+    );
+  }
+
+  app.get('/api/chat', requireAuth, (req, res) => {
+    const channel = typeof req.query.channel === 'string' ? req.query.channel : 'general';
+    res.json({
+      messages: agent.getChatHistory(channel),
+      activeRun: agent.getActiveRun(channel),
+      queue: chatQueue.getQueue(channel),
+    });
+  });
+
+  app.post('/api/chat/cancel', requireAuth, (req, res) => {
+    const { channel } = (req.body ?? {}) as { channel?: string };
+    const ch = channel || 'general';
+    chatQueue.markCancelled(ch);
+    const cancelled = agent.cancelRun(ch);
+    res.json({ cancelled, channel: ch });
+  });
+
+  app.delete('/api/chat/queue/:id', requireAuth, (req, res) => {
+    const id = String(req.params.id);
+    const ch = typeof req.query.channel === 'string' && req.query.channel ? req.query.channel : 'general';
+    const result = chatQueue.deleteItem(ch, id);
+    if (!result.deleted) {
+      res.status(404).json({ error: 'Queued message not found', channel: ch, queue: result.queue });
+      return;
+    }
+    res.json({ deleted: true, channel: ch, queue: result.queue });
+  });
+
+  app.post('/api/chat/queue/:id/send-now', requireAuth, async (req, res) => {
+    const id = String(req.params.id);
+    const { channel } = (req.body ?? {}) as { channel?: string };
+    const ch = channel || 'general';
+    const result = await chatQueue.sendNow(ch, id);
+    if (!result.found) {
+      res.status(404).json({ error: 'Queued message not found', channel: ch, queue: result.queue });
+      return;
+    }
+    res.json({ action: result.action, channel: ch, queue: result.queue });
+  });
+
+  app.post('/api/chat', requireAuth, async (req, res) => {
+    const {
+      message,
+      liveViewActive,
+      channel,
+      async: runAsync,
+      taskContextId,
+      replyToMessageId,
+      selectedOptionIds,
+      customAnswer,
+      attachmentIds,
+      recoveryAction,
+    } = (req.body ?? {}) as {
+      message?: string;
+      liveViewActive?: boolean;
+      channel?: string;
+      async?: boolean;
+      taskContextId?: string;
+      replyToMessageId?: string;
+      selectedOptionIds?: string[];
+      customAnswer?: string;
+      attachmentIds?: string[];
+      recoveryAction?: 'continue' | 'retry';
     };
+    const validRecoveryAction =
+      recoveryAction === 'continue' || recoveryAction === 'retry' ? recoveryAction : undefined;
+    const trimmedMessage = (message ?? '').trim();
+    const attachments = media.resolveByIds(attachmentIds);
+    if (!trimmedMessage && attachments.length === 0) {
+      res.status(400).json({ error: 'Message or media attachment is required' });
+      return;
+    }
+    const ch = channel || 'general';
 
     if (runAsync) {
-      res.status(202).json({ accepted: true, userMessage: userMsg });
-      void executeTurn().catch((err) => {
-        const errText = err instanceof Error ? err.message : 'Request failed';
-        const errMsg: ChatMessage = {
-          id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-          channel: ch,
-          role: 'steward',
-          markdown: `Request failed:\n\n\`\`\`\n${errText}\n\`\`\``,
-          timestamp: new Date().toISOString(),
-        };
-        agent.appendMessage(errMsg);
-        broadcast({ type: 'chat_message', payload: errMsg });
+      if (chatQueue.isRunning(ch)) {
+        const submitted = chatQueue.submit(ch, {
+          message: trimmedMessage,
+          taskContextId,
+          replyToMessageId,
+          selectedOptionIds,
+          customAnswer,
+          attachments: attachments.length > 0 ? attachments : undefined,
+          attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : undefined,
+          liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
+          recoveryAction: validRecoveryAction,
+        });
+        res.status(202).json({
+          accepted: true,
+          queued: submitted.queued,
+          queueItem: submitted.item,
+          queue: submitted.queue,
+        });
+        return;
+      }
+
+      const itemId = `q_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const meta = recordUserTurnMessageSync(ch, {
+        message: trimmedMessage,
+        taskContextId,
+        replyToMessageId,
+        selectedOptionIds,
+        customAnswer,
+        attachments,
+        attachmentIds,
+      });
+      preAppendedTurnMeta.set(itemId, meta);
+
+      const submitted = chatQueue.submit(ch, {
+        id: itemId,
+        message: trimmedMessage,
+        taskContextId,
+        replyToMessageId,
+        selectedOptionIds,
+        customAnswer,
+        attachments: attachments.length > 0 ? attachments : undefined,
+        attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : undefined,
+        liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
+        recoveryAction: validRecoveryAction,
+      });
+
+      res.status(202).json({
+        accepted: true,
+        queued: submitted.queued,
+        userMessage: meta.userMsg,
+        queue: submitted.queue,
       });
       return;
     }
 
+    const meta = recordUserTurnMessageSync(ch, {
+      message: trimmedMessage,
+      taskContextId,
+      replyToMessageId,
+      selectedOptionIds,
+      customAnswer,
+      attachments,
+      attachmentIds,
+    });
+
     try {
-      const replyMsg = await executeTurn();
+      const syncItem: QueuedChatItem = {
+        id: `sync_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        channel: ch,
+        message: trimmedMessage,
+        createdAt: new Date().toISOString(),
+        taskContextId,
+        replyToMessageId,
+        selectedOptionIds,
+        recoveryAction: validRecoveryAction,
+        customAnswer,
+        attachments: attachments.length > 0 ? attachments : undefined,
+        attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : undefined,
+        liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
+      };
+      preAppendedTurnMeta.set(syncItem.id, meta);
+      const replyMsg = await executeChatItem(ch, syncItem, true);
       res.json(replyMsg);
     } catch (err) {
       const errText = err instanceof Error ? err.message : 'Request failed';
@@ -1513,16 +2509,27 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       res.status(404).json({ error: 'Task not found' });
       return;
     }
+    const taskCh = `task:${updated.id}`;
+    for (const m of agent.getChatHistory(taskCh)) {
+      if (m.interactivePrompt && !m.interactivePrompt.answered) {
+        const patched = agent.markInteractivePromptAnswered(m.id, {
+          customAnswer: summary?.trim() || 'Marked complete',
+        });
+        if (patched) broadcast({ type: 'chat_message', payload: patched });
+      }
+    }
     res.json(updated);
   });
 
   app.post('/api/tasks/:id/answer', requireAuth, async (req, res) => {
+    const taskId = String(req.params.id);
     const { selectedOptionIds, customAnswer, runImmediately } = (req.body ?? {}) as {
       selectedOptionIds?: string[];
       customAnswer?: string;
       runImmediately?: boolean;
     };
-    const updated = await tasks.answerQuestion(String(req.params.id), {
+    const beforeTask = tasks.get(taskId);
+    const updated = await tasks.answerQuestion(taskId, {
       selectedOptionIds,
       customAnswer,
       runImmediately,
@@ -1530,6 +2537,77 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     if (!updated) {
       res.status(404).json({ error: 'Task not found' });
       return;
+    }
+
+    // Mirror decision into the task's dedicated thread and mark any matching prompt card answered
+    const taskCh = `task:${updated.id}`;
+    const existingMsgs = agent.getChatHistory(taskCh);
+    for (const m of existingMsgs) {
+      if (m.interactivePrompt && !m.interactivePrompt.answered) {
+        const patched = agent.markInteractivePromptAnswered(m.id, { selectedOptionIds, customAnswer });
+        if (patched) broadcast({ type: 'chat_message', payload: patched });
+      }
+    }
+    const chosenLabels = (selectedOptionIds ?? [])
+      .map((oid) => beforeTask?.pendingQuestion?.options.find((o) => o.id === oid)?.label ?? oid)
+      .filter(Boolean);
+    const answerText = [chosenLabels.join(', '), customAnswer?.trim()].filter(Boolean).join(' — ');
+    if (answerText) {
+      const userAnsMsg: ChatMessage = {
+        id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        channel: taskCh,
+        role: 'user',
+        markdown: answerText,
+        timestamp: new Date().toISOString(),
+        referencedTaskIds: [updated.id],
+      };
+      agent.appendMessage(userAnsMsg);
+      broadcast({ type: 'chat_message', payload: userAnsMsg });
+    }
+
+    res.json(updated);
+  });
+
+  app.post('/api/tasks/:id/dismiss', requireAuth, async (req, res) => {
+    const taskId = String(req.params.id);
+    const { pause, reason } = (req.body ?? {}) as { pause?: boolean; reason?: string };
+    const updated = await tasks.dismissTaskPrompt(taskId, { pause, reason });
+    if (!updated) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    // Also mark any unanswered prompt cards in the task's dedicated thread as answered/dismissed
+    const taskCh = `task:${updated.id}`;
+    for (const m of agent.getChatHistory(taskCh)) {
+      if (m.interactivePrompt && !m.interactivePrompt.answered) {
+        const patched = agent.markInteractivePromptAnswered(m.id, {
+          customAnswer: reason?.trim() || 'Dismissed by user',
+        });
+        if (patched) broadcast({ type: 'chat_message', payload: patched });
+      }
+    }
+    res.json(updated);
+  });
+
+  app.post('/api/tasks/:id/recheck', requireAuth, async (req, res) => {
+    const taskId = String(req.params.id);
+    await inventory.refresh(false).catch(() => undefined);
+    const updated = await tasks.runCheck(taskId, 'reconcile_startup');
+    if (!updated) {
+      res.status(404).json({ error: 'Task not found' });
+      return;
+    }
+    // If reconciliation cleared pendingQuestion or completed the task, mark stale thread prompts resolved
+    if (!updated.pendingQuestion) {
+      const taskCh = `task:${updated.id}`;
+      for (const m of agent.getChatHistory(taskCh)) {
+        if (m.interactivePrompt && !m.interactivePrompt.answered) {
+          const patched = agent.markInteractivePromptAnswered(m.id, {
+            customAnswer: updated.status === 'completed' ? 'Already completed on Mac' : 'Resolved on reality check',
+          });
+          if (patched) broadcast({ type: 'chat_message', payload: patched });
+        }
+      }
     }
     res.json(updated);
   });
@@ -1600,6 +2678,45 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   });
 
   // === Self-Evolution & Memory Hygiene (S1, S2) ===
+  app.get('/api/recipes', requireAuth, async (_req, res) => {
+    const recipes = await listSavedRecipes(paths.recipesDir);
+    res.json({ recipesDir: paths.recipesDir, recipes });
+  });
+
+  app.post('/api/recipes/mine', requireAuth, async (_req, res) => {
+    const result = await autoMineRecipesFromLogs({
+      recipesDir: paths.recipesDir,
+      tracesLogPath: paths.tracesLogPath,
+      auditLogPath: paths.auditLogPath,
+      onRecipeSaved: async (recipe, isNew) => {
+        if (!isNew) return;
+        await store
+          .logAudit({
+            actor: 'evolution',
+            action: 'recipe_auto_saved',
+            target: recipe.name,
+            summary: `Auto-saved reusable 1-call recipe "${recipe.name}" (${recipe.sourceSequence?.join(' -> ') ?? 'repeated sequence'}, seen ${recipe.occurrences ?? 2}x)`,
+            details: {
+              recipe: recipe.name,
+              usage: recipe.usage,
+              sourceSequence: recipe.sourceSequence,
+              occurrences: recipe.occurrences,
+            },
+            outcome: 'ok',
+            controlState: control.getState(),
+          })
+          .catch(() => undefined);
+      },
+    });
+    res.json(result);
+  });
+
+  app.post('/api/recipes/heal', requireAuth, async (_req, res) => {
+    const outcomes = await recipeHealth.healBrokenRecipesNow();
+    const recipes = await listSavedRecipes(paths.recipesDir);
+    res.json({ outcomes, recipes });
+  });
+
   app.get('/api/evolution', requireAuth, async (_req, res) => {
     const [skills, reviews, memory] = await Promise.all([
       evolution.listSkills(),
@@ -1665,10 +2782,14 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         evolution: { ...config.evolution, ...(req.body?.evolution ?? {}) },
         remoteAccess: { ...config.remoteAccess, ...(req.body?.remoteAccess ?? {}) },
         screenshots: { ...config.screenshots, ...(req.body?.screenshots ?? {}) },
+        keepAwake: { ...config.keepAwake, ...(req.body?.keepAwake ?? {}) },
+        stt: { ...config.stt, ...(req.body?.stt ?? {}) },
       });
       config = await saveStewardConfig(paths, merged);
       control.setStartupState(config.startupState);
       control.setAutoYieldOnHumanInput(config.autoYieldOnHumanInput);
+      await keepAwake.updateConfig(config.keepAwake);
+      await stt.updateConfig(config.stt);
       res.json(config);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid config' });
@@ -1708,6 +2829,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   const eventsWss = new WebSocketServer({ noServer: true });
   const vncWss = new WebSocketServer({ noServer: true });
   const streamWss = new WebSocketServer({ noServer: true });
+  const sttWss = new WebSocketServer({ noServer: true });
   const wsAlive = new WeakMap<WebSocket, boolean>();
   let wsHeartbeatTimer: NodeJS.Timeout | null = null;
 
@@ -1740,10 +2862,13 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
           type: 'snapshot',
           payload: {
             control: control.getStatus(),
+            keepAwake: keepAwake.getStatus(),
+            stt: stt.getStatus(),
             health: latestHealth,
             windows: inventory.getWindows(),
             confirmations: store.listConfirmations(true),
             activeRuns: agent.getActiveRuns(),
+            chatQueues: chatQueue.getAllQueues(),
             tasks: tasks.list(),
             schedules: scheduler.list(),
           },
@@ -1767,6 +2892,153 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       return;
     }
 
+    if (url.pathname === '/ws/stt') {
+      sttWss.handleUpgrade(req, socket, head, (ws) => {
+        let sessionId: string | null = null;
+        let closed = false;
+        let finishing = false;
+        let flushing = false;
+        let lastPartialAt = 0;
+        let lastPartialText = '';
+        let totalBytesReceived = 0;
+        let pendingChunks: Buffer[] = [];
+
+        const safeSend = (obj: Record<string, unknown>) => {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify(obj));
+          }
+        };
+
+        const drainQueue = async () => {
+          if (flushing || !sessionId || closed) return;
+          flushing = true;
+          try {
+            while (!closed && sessionId && (pendingChunks.length > 0 || finishing)) {
+              const batch = pendingChunks.length > 0 ? Buffer.concat(pendingChunks) : Buffer.alloc(0);
+              pendingChunks = [];
+
+              if (finishing) {
+                const sid = sessionId;
+                sessionId = null;
+                const result = await stt.finishStreamSession(sid, batch);
+                safeSend({
+                  type: 'final',
+                  text: result.text,
+                  durationMs: result.durationMs,
+                  modelId: result.modelId,
+                  modelName: result.modelName,
+                });
+                try {
+                  ws.close(1000, 'done');
+                } catch {
+                  // ignore
+                }
+                return;
+              }
+
+              const now = Date.now();
+              const shouldTranscribe = totalBytesReceived >= 14_400 && now - lastPartialAt >= 550;
+              if (shouldTranscribe) lastPartialAt = now;
+
+              const res = await stt.pushStreamChunk(sessionId, batch, shouldTranscribe);
+              if (typeof res.text === 'string' && res.text !== lastPartialText) {
+                lastPartialText = res.text;
+                safeSend({ type: 'partial', text: res.text, durationMs: res.durationMs });
+              }
+            }
+          } catch (err) {
+            safeSend({
+              type: 'error',
+              error: err instanceof Error ? err.message : 'Streaming transcription failed',
+            });
+            try {
+              ws.close(1011, 'stt_error');
+            } catch {
+              // ignore
+            }
+          } finally {
+            flushing = false;
+          }
+        };
+
+        ws.on('message', (data, isBinary) => {
+          if (closed || finishing) return;
+          if (isBinary) {
+            const buf = Buffer.isBuffer(data)
+              ? data
+              : Array.isArray(data)
+                ? Buffer.concat(data)
+                : Buffer.from(data as ArrayBuffer);
+            if (buf.length > 0) {
+              // Cap total streamed PCM to ~12 MB (~3.5 min @ 16kHz Int16)
+              if (totalBytesReceived + buf.length <= 12 * 1024 * 1024) {
+                totalBytesReceived += buf.length;
+                pendingChunks.push(buf);
+                void drainQueue();
+              }
+            }
+            return;
+          }
+
+          try {
+            const msg = JSON.parse(data.toString('utf8')) as { type?: string };
+            if (msg.type === 'finish') {
+              finishing = true;
+              void drainQueue();
+            } else if (msg.type === 'cancel') {
+              closed = true;
+              if (sessionId) {
+                stt.cancelStreamSession(sessionId);
+                sessionId = null;
+              }
+              try {
+                ws.close(1000, 'cancelled');
+              } catch {
+                // ignore
+              }
+            }
+          } catch {
+            // ignore malformed control JSON
+          }
+        });
+
+        ws.on('close', () => {
+          closed = true;
+          pendingChunks = [];
+          if (sessionId) {
+            stt.cancelStreamSession(sessionId);
+            sessionId = null;
+          }
+        });
+
+        void stt
+          .startStreamSession()
+          .then((info) => {
+            if (closed) {
+              stt.cancelStreamSession(info.sessionId);
+              return;
+            }
+            sessionId = info.sessionId;
+            safeSend({ type: 'ready', modelId: info.modelId, modelName: info.modelName });
+            if (pendingChunks.length > 0 || finishing) {
+              void drainQueue();
+            }
+          })
+          .catch((err) => {
+            safeSend({
+              type: 'error',
+              error: err instanceof Error ? err.message : 'Could not start speech stream',
+            });
+            try {
+              ws.close(1011, 'init_error');
+            } catch {
+              // ignore
+            }
+          });
+      });
+      return;
+    }
+
     socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
     socket.destroy();
   });
@@ -1781,9 +3053,18 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     });
 
     if (!options.disableBackgroundLoops) {
+      void keepAwake.start();
+      void stt.initialize().catch((err) => {
+        console.error('[steward-stt] initialization failed:', err instanceof Error ? err.message : err);
+      });
       inventory.start(config.pollIntervalMs);
       scheduler.start(20_000);
       tasks.start(15_000);
+      // Startup reality check: after initial window inventory settles, reconcile stale waiting_user/blocked tasks
+      startupReconcileTimer = setTimeout(() => {
+        startupReconcileTimer = null;
+        void tasks.reconcileStaleTasks('reconcile_startup').catch(() => undefined);
+      }, 4000);
       fallbackHealthTimer = setInterval(() => {
         void refreshLocalFallbackHealth();
       }, 5000);
@@ -1818,6 +3099,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         },
         1500,
       );
+    } else if (options.keepAwakeBackend) {
+      await keepAwake.start();
     }
 
     const addr = server.address();
@@ -1826,7 +3109,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     return { port: actualPort, url: `${proto}://${config.host}:${actualPort}` };
   };
 
-  const close = async (): Promise<void> => {
+  const close = async (closeOptions?: { drainTimeoutMs?: number }): Promise<void> => {
     if (fallbackHealthTimer) {
       clearInterval(fallbackHealthTimer);
       fallbackHealthTimer = null;
@@ -1835,10 +3118,25 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       clearInterval(wsHeartbeatTimer);
       wsHeartbeatTimer = null;
     }
+    if (startupReconcileTimer) {
+      clearTimeout(startupReconcileTimer);
+      startupReconcileTimer = null;
+    }
     inventory.stop();
     scheduler.stop();
     tasks.stop();
     control.stopIdleMonitor();
+    chatQueue.pauseAllForShutdown();
+    const shutdownResult = await agent.prepareForShutdown({
+      drainTimeoutMs: closeOptions?.drainTimeoutMs ?? 0,
+    });
+    if (shutdownResult.persistedCount > 0) {
+      console.log(
+        `[steward-host] persisted ${shutdownResult.persistedCount} in-flight run(s) for recovery: ${shutdownResult.persistedChannels.join(', ')}`,
+      );
+    }
+    await keepAwake.dispose();
+    stt.dispose();
     vncProxy.closeAll();
     screenStream.closeAll();
     for (const ws of wsClients) {
@@ -1865,12 +3163,17 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     internalToken,
     auth,
     control,
+    keepAwake,
+    stt,
     inventory,
     relay,
     agent,
+    chatQueue,
+    media,
     store,
     debugLog,
     evolution,
+    recipeHealth,
     scheduler,
     tasks,
     push,

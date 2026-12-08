@@ -13,7 +13,7 @@ description: Inspect any running AI coding tool (Antigravity, VS Code Claude/Cod
 - When a VS Code window has multiple Claude tabs, pass `--chat "<tab title>"` (or `--new-chat` if you want a new Untitled tab) so the prompt goes to the intended conversation.
 
 ## Fast 1-Call Flows (Prefer These!)
-1. **Hand a task to an agent in 1 call** (resolves window by query or ID, focuses it, optionally opens a new chat via `ide-action new-chat`, and sends the prompt + optional media with verified delivery):
+1. **Hand a task to an agent in 1 call** (resolves window by query or ID, focuses it, runs the no-double-send guard, optionally opens a new chat via `ide-action new-chat`, sends the prompt + optional media, AND reads the chat back in the SAME call — returning `deliveryCheck` with `messageCount`, `messageAppearedOnce`, `agentStatus: "working" | "idle"`, and `chatTail`. **Do NOT make a separate `read-reply` or `read-window` call** when `ok: true` and `verified: true`!):
    - Existing chat:
      `scripts/steward-os.sh hand-task "VS Code full-stack" "<clean instruction>"`
    - New chat first:
@@ -23,10 +23,11 @@ description: Inspect any running AI coding tool (Antigravity, VS Code Claude/Cod
 2. **Switch to a window in 1 call** (by app/title query or exact window ID, across macOS Desktops/Spaces):
    - `scripts/steward-os.sh switch-window "VS Code full-stack"`
    - `scripts/steward-os.sh switch-window mac-132985`
-3. **Check & reuse saved recipes** (and save new working shortcuts as you discover them):
+3. **Check & reuse saved recipes** (and never block on a failing recipe):
    - `scripts/steward-os.sh recipe list`
    - `scripts/steward-os.sh recipe run <slug> [args...]`
-   - `scripts/steward-os.sh recipe save <slug> "<short description>" "<usage>" --cmd '<bash using "$OS_SH">'`
+   - `scripts/steward-os.sh recipe save <slug> "<short description>" "<usage>" --cmd '<bash using "$OS_SH">'` (prefer `click-element` Accessibility or window-relative coordinates — never fixed screen positions)
+   - If a saved recipe fails, **immediately fall back to normal `steward-os.sh` commands** to finish the user's request — Steward flags the broken recipe and repairs or deletes it in the background.
 
 ## Direct IDE & AX Primitives
 1. **Locate windows**:
@@ -38,7 +39,7 @@ description: Inspect any running AI coding tool (Antigravity, VS Code Claude/Cod
    - Start a new chat/session (~4s verified):
      `scripts/steward-os.sh ide-action new-chat <agent-kind> <pid> "<App>" <win-id> "<bundle-id>"`
      (For a specific VS Code panel, pass `'{"panel":"claude"}'` or `'{"panel":"codex"}'` as the 7th arg.)
-   - Send a prompt directly to the verified chat composer (focus-checked before every click/paste/key):
+   - Send a prompt directly to the verified chat composer (focus-checked before every click/paste/key, with no-double-send guard AND built-in post-send chat readback returning `deliveryCheck`: `messageCount`, `messageAppearedOnce`, `agentStatus: "working" | "idle"`, `chatTail` — skip any separate `read-reply` call when `ok: true` & `verified: true`!):
      `scripts/steward-os.sh ide-action send-message <agent-kind> <pid> "<App>" <win-id> "<bundle-id>" '{"message":"<clean instruction>"}'`
      (With media: `'{"message":"<clean instruction>","mediaPaths":["/abs/path/to/image.png"]}'`.)
    - List past chats or switch to an existing chat:
@@ -55,4 +56,4 @@ description: Inspect any running AI coding tool (Antigravity, VS Code Claude/Cod
      `scripts/steward-os.sh relay-message <pid> "<App>" "<clean instruction>" <win-id> "<bundle-id>" '["/abs/path/to/image.png"]'`
    - Inject a single media file without pressing Enter:
      `scripts/steward-os.sh paste-media <pid> "<App>" "/abs/path/to/image.png" <win-id> "<bundle-id>"`
-6. Re-read the window output (`read-window` or `ide-action read-reply`) when verification of the agent's reply is needed, and report concisely in clean Markdown.
+6. Only run a separate `read-window` or `ide-action read-reply` when checking on an agent later or investigating a failed send — `hand-task` and `ide-action send-message` already return verified post-send readback (`deliveryCheck`) in 1 call. Report concisely in clean Markdown.

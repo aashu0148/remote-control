@@ -261,10 +261,10 @@ export interface StreamTierSpec {
 }
 
 export const STREAM_TIERS: readonly StreamTierSpec[] = [
-  { index: 0, id: 'ultra_low', label: 'Ultra Saver', maxDim: 640, fps: 8, bitrate: 120_000, jpegQuality: 0.4 },
-  { index: 1, id: 'low', label: 'Data Saver', maxDim: 854, fps: 12, bitrate: 240_000, jpegQuality: 0.52 },
-  { index: 2, id: 'balanced', label: 'Balanced', maxDim: 1080, fps: 18, bitrate: 480_000, jpegQuality: 0.64 },
-  { index: 3, id: 'crisp', label: 'Crisp HD', maxDim: 1440, fps: 24, bitrate: 900_000, jpegQuality: 0.76 },
+  { index: 0, id: 'ultra_low', label: 'Ultra Saver', maxDim: 640, fps: 8, bitrate: 240_000, jpegQuality: 0.45 },
+  { index: 1, id: 'low', label: 'Data Saver', maxDim: 854, fps: 12, bitrate: 500_000, jpegQuality: 0.56 },
+  { index: 2, id: 'balanced', label: 'Balanced', maxDim: 1440, fps: 18, bitrate: 1_800_000, jpegQuality: 0.74 },
+  { index: 3, id: 'crisp', label: 'Crisp HD', maxDim: 1920, fps: 24, bitrate: 4_500_000, jpegQuality: 0.86 },
 ];
 
 export interface AbrTelemetrySample {
@@ -304,28 +304,47 @@ export class AdaptiveBitrateController {
   constructor(initialPreference: QualityPreference = 'auto', codec: 'hevc' | 'h264' | 'jpeg' = 'h264') {
     this.preference = initialPreference;
     this.codec = codec;
-    // Fast-start at Tier 1 (Data Saver ~170–240kbps) in Auto mode so first frame appears immediately even on slow cellular
-    this.tierIndex = initialPreference === 'crisp' || initialPreference === 'balanced' ? 2 : 1;
+    if (initialPreference === 'crisp') {
+      this.tierIndex = 3;
+    } else if (initialPreference === 'balanced') {
+      this.tierIndex = 2;
+    } else {
+      // Fast-start at Tier 1 (Data Saver) in Auto/Saver mode so first frame appears immediately even on slow cellular
+      this.tierIndex = 1;
+    }
   }
 
   public setCodec(codec: 'hevc' | 'h264' | 'jpeg'): void {
     this.codec = codec;
   }
 
+  public getPreference(): QualityPreference {
+    return this.preference;
+  }
+
   public setPreference(pref: QualityPreference): boolean {
-    if (this.preference === pref) return false;
+    const prevPref = this.preference;
+    const prevTarget = this.getEffectiveTarget();
     this.preference = pref;
     const cap = this.getMaxAllowedTier();
     if (pref === 'saver') {
-      this.tierIndex = Math.min(this.tierIndex, 1);
+      this.tierIndex = 1;
     } else if (pref === 'balanced') {
-      this.tierIndex = Math.min(2, cap);
+      this.tierIndex = 2;
     } else if (pref === 'crisp') {
-      this.tierIndex = Math.min(3, cap);
+      this.tierIndex = 3;
     } else {
       this.tierIndex = Math.min(this.tierIndex, cap);
     }
-    return true;
+    this.cleanIntervals = 0;
+    const nextTarget = this.getEffectiveTarget();
+    return (
+      prevPref !== pref ||
+      prevTarget.tier.index !== nextTarget.tier.index ||
+      prevTarget.maxDim !== nextTarget.maxDim ||
+      prevTarget.bitrate !== nextTarget.bitrate ||
+      prevTarget.fps !== nextTarget.fps
+    );
   }
 
   public updateViewport(viewportW: number, viewportH: number, dpr: number, zoom: number): boolean {
@@ -346,21 +365,31 @@ export class AdaptiveBitrateController {
 
   public getMaxBufferedBytes(): number {
     const bitrate = this.getEffectiveTarget().bitrate;
-    // Cap send queue at ~300ms of current bitrate so TCP bufferbloat can never build lag
-    return Math.max(24_576, Math.round((bitrate / 8) * 0.3));
+    // Allow enough headroom for a crisp screen-content IDR keyframe burst (~192 KB floor or ~750ms of bitrate)
+    // so sharp keyframes never trigger false bufferbloat frame-shedding.
+    return Math.max(196_608, Math.round((bitrate / 8) * 0.75));
+  }
+
+  public getMaxInFlightFrames(): number {
+    const fps = this.getCurrentTier().fps;
+    return Math.max(10, Math.ceil(fps * 0.65));
   }
 
   public getEffectiveTarget(): EffectiveStreamTarget {
     const tier = STREAM_TIERS[this.tierIndex];
-    // Zoom-aware resolution cap: avoid shipping 1440px when zoomed out at 1x on a 390px phone,
-    // but unlock full tier resolution as soon as the user pinches to zoom in to inspect code!
-    const phoneLongestCss = Math.max(this.viewportW, this.viewportH);
-    const effectiveScale = this.zoom >= 1.4 ? Math.min(3, this.dpr * 1.15) : Math.min(2, this.dpr);
-    const desiredMaxDim = Math.round(phoneLongestCss * effectiveScale * (this.zoom >= 1.4 ? 1.0 : 0.72));
-    const roundedDesired = Math.max(640, Math.min(1440, Math.round(desiredMaxDim / 64) * 64));
-    const maxDim = Math.min(tier.maxDim, Math.max(640, roundedDesired));
-    // HEVC achieves equivalent screen-text sharpness at ~30% lower bitrate than H.264
-    const bitrate = this.codec === 'hevc' ? Math.round(tier.bitrate * 0.7) : tier.bitrate;
+    let maxDim = tier.maxDim;
+    if (this.preference === 'auto') {
+      // In Auto mode, scale resolution with device screen pixels and pinch-zoom so zoomed-in code is crisp
+      // without artificially starving manual quality presets (saver / balanced / crisp).
+      const phoneLongestCss = Math.max(this.viewportW, this.viewportH);
+      const baseDpr = Math.max(2, this.dpr);
+      const effectiveScale = this.zoom >= 1.35 ? Math.min(3.5, baseDpr * 1.25) : Math.min(3, baseDpr);
+      const desiredMaxDim = Math.round(phoneLongestCss * effectiveScale * (this.zoom >= 1.35 ? 1.15 : 0.85));
+      const roundedDesired = Math.max(854, Math.min(1920, Math.round(desiredMaxDim / 64) * 64));
+      maxDim = Math.min(tier.maxDim, roundedDesired);
+    }
+    // HEVC achieves equivalent screen-text sharpness at ~25% lower bitrate than H.264
+    const bitrate = this.codec === 'hevc' ? Math.round(tier.bitrate * 0.75) : tier.bitrate;
 
     return {
       tier,
@@ -403,18 +432,20 @@ export class AdaptiveBitrateController {
 
     const queueDelayMs = this.baselineRttMs !== null ? Math.max(0, this.latestRttMs - this.baselineRttMs) : 0;
     const maxBuf = this.getMaxBufferedBytes();
+    const severeInFlight = this.getMaxInFlightFrames();
+    const mildInFlight = Math.max(6, Math.ceil(this.getCurrentTier().fps * 0.45));
     const severeCongestion =
       sample.droppedFramesDelta >= 2 ||
       sample.bufferedBytes > maxBuf ||
-      sample.inFlightFrames >= 6 ||
+      sample.inFlightFrames >= severeInFlight ||
       sample.decodeQueueSize >= 3 ||
       this.latestRttMs > 380 ||
       queueDelayMs > 150;
 
     const mildCongestion =
       sample.droppedFramesDelta >= 1 ||
-      sample.bufferedBytes > maxBuf * 0.55 ||
-      sample.inFlightFrames >= 4 ||
+      sample.bufferedBytes > maxBuf * 0.6 ||
+      sample.inFlightFrames >= mildInFlight ||
       sample.decodeQueueSize >= 2 ||
       this.latestRttMs > 220 ||
       queueDelayMs > 75;
@@ -422,6 +453,10 @@ export class AdaptiveBitrateController {
     if (severeCongestion) {
       this.health = 'poor';
       this.cleanIntervals = 0;
+      // Never override an explicit manual quality selection (saver / balanced / crisp).
+      if (this.preference !== 'auto') {
+        return false;
+      }
       if (this.tierIndex > 0 && sample.nowMs - this.lastDowngradeAtMs >= 1500) {
         this.tierIndex -= 1;
         this.lastDowngradeAtMs = sample.nowMs;
@@ -438,7 +473,12 @@ export class AdaptiveBitrateController {
 
     this.health = 'good';
 
-    // Additive increase: only ramp up when actively streaming with zero congestion for sustained intervals
+    // Manual quality modes stay locked to the chosen tier.
+    if (this.preference !== 'auto') {
+      return false;
+    }
+
+    // Additive increase: ramp up when streaming cleanly with zero congestion
     if (!sample.framesDeliveredRecently) {
       return false;
     }
@@ -447,12 +487,12 @@ export class AdaptiveBitrateController {
     const maxAllowed = this.getMaxAllowedTier();
     if (
       this.tierIndex < maxAllowed &&
-      this.cleanIntervals >= 5 &&
+      this.cleanIntervals >= 4 &&
       sample.nowMs - this.lastUpgradeAtMs >= 4500 &&
       sample.nowMs - this.lastDowngradeAtMs >= 5000
     ) {
-      // Only jump to Tier 3 (Crisp HD) automatically when zoomed in or on very clean low-RTT links
-      if (this.tierIndex === 2 && this.preference === 'auto' && this.zoom < 1.35 && this.latestRttMs > 90) {
+      // Only jump to Tier 3 (Crisp HD) automatically when zoomed in or on clean low-RTT links
+      if (this.tierIndex === 2 && this.zoom < 1.35 && this.latestRttMs > 90) {
         return false;
       }
       this.tierIndex += 1;
@@ -650,7 +690,7 @@ function createFfmpegBackend(initial: CaptureBackendConfig): CaptureBackend {
     killProc();
 
     const fps = Math.max(1, Math.min(30, current.fps));
-    const maxDim = Math.max(320, Math.min(1920, current.maxDim));
+    const maxDim = Math.max(320, Math.min(2048, current.maxDim));
     const kbps = Math.max(100, Math.round(current.bitrate / 1000));
     const scaleFilter = `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2`;
 
@@ -845,7 +885,8 @@ function createFfmpegBackend(initial: CaptureBackendConfig): CaptureBackend {
       const changed =
         (patch.maxDim !== undefined && patch.maxDim !== current.maxDim) ||
         (patch.fps !== undefined && patch.fps !== current.fps) ||
-        (patch.bitrate !== undefined && Math.abs(patch.bitrate - current.bitrate) > 100_000) ||
+        (patch.bitrate !== undefined && Math.abs(patch.bitrate - current.bitrate) > 50_000) ||
+        (patch.jpegQuality !== undefined && Math.abs(patch.jpegQuality - current.jpegQuality) > 0.03) ||
         (patch.format !== undefined && patch.format !== current.format);
       current = { ...current, ...patch };
       if (changed && !paused && !stopped) {
@@ -923,6 +964,7 @@ export class ScreenStreamManager {
     let totalDroppedFrames = 0;
     let bytesSentWindow = 0;
     let framesSentWindow = 0;
+    let hasDeliveredAnyFrame = false;
     let awaitingRecoveryKeyframe = false;
     let lastKeyframeReqAt = 0;
     let lastConfigPacket: Stv1Packet | null = null;
@@ -1048,6 +1090,7 @@ export class ScreenStreamManager {
         }
 
         const maxBuf = abr.getMaxBufferedBytes();
+        const maxInFlight = abr.getMaxInFlightFrames();
         if (pkt.seq < lastSentSeq) {
           lastSentSeq = 0;
           lastAckSeq = 0;
@@ -1067,7 +1110,7 @@ export class ScreenStreamManager {
             }
             return;
           }
-          if (ws.bufferedAmount > maxBuf || inFlight > 6) {
+          if (ws.bufferedAmount > maxBuf || inFlight > maxInFlight) {
             awaitingRecoveryKeyframe = true;
             droppedFramesWindow += 1;
             totalDroppedFrames += 1;
@@ -1091,6 +1134,7 @@ export class ScreenStreamManager {
         lastSentSeq = pkt.seq;
         bytesSentWindow += pkt.raw.length;
         framesSentWindow += 1;
+        hasDeliveredAnyFrame = true;
         ws.send(pkt.raw, { binary: true });
       });
     };
@@ -1106,17 +1150,21 @@ export class ScreenStreamManager {
       if (closed || !backend || paused) return;
       const nowMs = Date.now();
       const inFlight = Math.max(0, lastSentSeq - lastAckSeq);
+      // Treat an idle-but-connected healthy screen (static desktop skipping redundant frames) as ready to
+      // ramp up in Auto mode so users don't get stuck on the initial fast-start Data Saver frame forever.
+      const healthyIdle = hasDeliveredAnyFrame && ws.bufferedAmount === 0 && inFlight === 0 && abr.getRttMs() <= 150;
       const changed = abr.evaluate({
         nowMs,
         bufferedBytes: ws.bufferedAmount,
         inFlightFrames: inFlight,
         droppedFramesDelta: droppedFramesWindow,
         decodeQueueSize: clientDecodeQueue,
-        framesDeliveredRecently: framesSentWindow > 0,
+        framesDeliveredRecently: framesSentWindow > 0 || healthyIdle,
       });
 
       const target = abr.getEffectiveTarget();
       if (changed) {
+        awaitingRecoveryKeyframe = false;
         backend.reconfigure({
           maxDim: target.maxDim,
           fps: target.fps,
@@ -1139,6 +1187,7 @@ export class ScreenStreamManager {
         tierLabel: target.tier.label,
         health: target.health,
         txKbps,
+        targetBitrateKbps: Math.round(target.bitrate / 1000),
         fps: framesSentWindow,
         rttMs: abr.getRttMs(),
         droppedTotal: totalDroppedFrames,
@@ -1239,8 +1288,9 @@ export class ScreenStreamManager {
         case 'quality':
           if (msg.quality && ['auto', 'saver', 'balanced', 'crisp'].includes(msg.quality)) {
             const changed = abr.setPreference(msg.quality);
+            const target = abr.getEffectiveTarget();
             if (changed && backend) {
-              const target = abr.getEffectiveTarget();
+              awaitingRecoveryKeyframe = false;
               backend.reconfigure({
                 maxDim: target.maxDim,
                 fps: target.fps,
@@ -1249,6 +1299,19 @@ export class ScreenStreamManager {
                 jpegQuality: target.jpegQuality,
               });
             }
+            sendJson({
+              type: 'stats',
+              tier: target.tier.id,
+              tierLabel: target.tier.label,
+              health: target.health,
+              txKbps: Math.round((bytesSentWindow * 8) / 1000),
+              targetBitrateKbps: Math.round(target.bitrate / 1000),
+              fps: framesSentWindow,
+              rttMs: abr.getRttMs(),
+              droppedTotal: totalDroppedFrames,
+              maxDim: target.maxDim,
+              format,
+            });
           }
           break;
 

@@ -963,6 +963,37 @@ export class RelayEngine {
 
     let newChatOpened = false;
     if (options.newChat && isIdeQuickActionKind(win.agentKind)) {
+      // Check-before-retry guard: if the exact message is ALREADY visible in the active chat of this window
+      // (e.g. a previous attempt opened a new chat and delivered it right before a host restart),
+      // do NOT open a second blank chat and re-send it.
+      const { cleanMessage } = message.trim()
+        ? cleanRelayMessage(message)
+        : { cleanMessage: '' };
+      if (cleanMessage) {
+        const existingOut = await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null);
+        if (existingOut?.rawText && messageAlreadyInText(existingOut.rawText, cleanMessage)) {
+          await this.store.logAudit({
+            actor: options.actor ?? 'phone',
+            action: 'relay_message',
+            target: `${win.app} — ${win.title}`,
+            summary: `Skipped duplicate new-chat relay to ${win.app}: "${message.slice(0, 100)}" (already delivered)`,
+            details: { windowId: win.id, pid: win.pid, delivered: true, alreadyDelivered: true },
+            outcome: 'ok',
+            controlState: this.control.getState(),
+          });
+          return {
+            delivered: true,
+            alreadyDelivered: true,
+            windowId: win.id,
+            app: win.app,
+            message,
+            reply: existingOut,
+            newChatOpened: false,
+            title: win.title,
+          };
+        }
+      }
+
       const ncRes = await this.runIdeQuickAction(win.id, {
         action: 'new-chat',
         panel: options.panel,

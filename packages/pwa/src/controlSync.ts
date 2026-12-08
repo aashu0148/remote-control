@@ -24,8 +24,9 @@ export function mergeControlStatus(
 
 /**
  * Returns true if the mobile UI should treat Steward as unable to execute mutating actions.
+ * Local Mac input never switches control; only an explicit Pause / Quit does.
  */
 export function isControlReadOnly(control: ControlStatus | null): boolean {
   if (!control) return false;
-  return control.state !== 'active' || control.humanActive;
+  return control.state !== 'active';
 }

@@ -151,10 +151,10 @@ describe('Multi-Desktop Window Context, Debug Trace Logging, and Smart Memory', 
     await fs.writeFile(
       mockBin,
       [
-        '#!/usr/bin/env bash',
+        '#!/bin/sh',
         'echo \'{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git -C /tmp/apply-frontend branch"}}]}}\'',
         'echo "simulated stderr warning" >&2',
-        'sleep 5',
+        'sleep 15',
       ].join('\n'),
       { mode: 0o755 },
     );
@@ -162,7 +162,8 @@ describe('Multi-Desktop Window Context, Debug Trace Logging, and Smart Memory', 
     const host = await createStewardHost({ homeDir, port: 0, host: '127.0.0.1', disableBackgroundLoops: true });
     runtimes.push(host);
     host.config.claude.binary = mockBin;
-    host.config.claude.timeoutMs = 450;
+    host.config.claude.inputFormat = 'text';
+    host.config.claude.timeoutMs = 3500;
     host.control.resume('test');
 
     const runner = (host.inventory as unknown as { runner: { runOsScript: (action: string) => Promise<string> } }).runner;
@@ -189,7 +190,10 @@ describe('Multi-Desktop Window Context, Debug Trace Logging, and Smart Memory', 
 
     await host.inventory.refresh(false);
     const res = await host.agent.handleRequest('check conductor branches', { liveViewActive: true });
-    expect(res.markdown).toContain('traces.jsonl');
+    expect(res.markdown).toMatch(/paused/i);
+    expect(res.markdown).not.toContain('traces.jsonl');
+    expect(res.markdown).not.toMatch(/\d+ms/);
+    expect(res.suggestedActions?.map((a) => a.kind)).toEqual(['continue_run', 'retry_run']);
 
     const traces = await host.debugLog.readRecent(5);
     expect(traces.length).toBeGreaterThanOrEqual(1);

@@ -3,7 +3,6 @@ import {
   Activity,
   AlertTriangle,
   Brain,
-  Camera,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -15,7 +14,6 @@ import {
   Loader2,
   MessageSquareText,
   Search,
-  Sparkles,
   Square,
   Terminal,
   Wrench,
@@ -69,23 +67,6 @@ function ToolIcon({ toolName, className }: { toolName?: string; className?: stri
   }
 }
 
-function PhaseIcon({ phase, className }: { phase: ChatRunState['phase']; className?: string }) {
-  switch (phase) {
-    case 'thinking':
-      return <Brain className={className} />;
-    case 'tool':
-      return <Terminal className={className} />;
-    case 'responding':
-      return <Sparkles className={className} />;
-    case 'capturing':
-      return <Camera className={className} />;
-    case 'error':
-      return <AlertTriangle className={className} />;
-    default:
-      return <Loader2 className={`${className ?? ''} animate-spin`} />;
-  }
-}
-
 function TraceRow({
   item,
   onInspect,
@@ -99,62 +80,36 @@ function TraceRow({
 
   const thinkingTail =
     item.kind === 'thinking' && item.detail
-      ? isRunning && item.detail.length > 220
-        ? `…${item.detail.slice(-220).trimStart()}`
-        : item.detail.slice(0, 220)
+      ? isRunning && item.detail.length > 180
+        ? `…${item.detail.slice(-180).trimStart()}`
+        : item.detail.slice(0, 180)
       : '';
 
   return (
     <button
       type="button"
       onClick={() => onInspect(item)}
-      className={`w-full min-h-[44px] px-3 py-2.5 rounded-xl border text-left transition active:scale-[0.99] flex items-start gap-2.5 ${
-        item.kind === 'thinking'
-          ? 'bg-violet-50 border-violet-200 active:bg-violet-100/80 dark:bg-violet-500/[0.08] dark:border-violet-500/25 dark:active:bg-violet-500/15'
-          : isErr
-            ? 'bg-rose-50 border-rose-200 active:bg-rose-100/80 dark:bg-rose-500/[0.09] dark:border-rose-500/30 dark:active:bg-rose-500/15'
-            : item.kind === 'tool'
-              ? 'bg-white border-slate-200/90 active:bg-slate-100 dark:bg-[#161b24]/90 dark:border-white/[0.08] dark:active:bg-[#1e2532]'
-              : 'bg-slate-50 border-slate-200/80 active:bg-slate-100 dark:bg-white/[0.03] dark:border-white/[0.06] dark:active:bg-white/[0.07]'
-      }`}
+      className="w-full min-h-[46px] px-3.5 py-2.5 text-left active:bg-slate-100/80 dark:active:bg-[#1a1f2b] flex items-start gap-2.5 transition"
     >
-      {/* Leading Kind Icon */}
-      <div
-        className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
-          item.kind === 'thinking'
-            ? 'bg-violet-100 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300'
-            : isErr
-              ? 'bg-rose-100 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300'
-              : item.kind === 'tool'
-                ? 'bg-sky-100 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300'
-                : item.kind === 'text'
-                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/12 dark:text-emerald-300'
-                  : 'bg-slate-200/70 text-slate-600 dark:bg-white/[0.06] dark:text-slate-400'
-        }`}
-      >
+      <div className="w-6 h-6 rounded-lg bg-[#f5f6f8] dark:bg-[#181c26] text-slate-500 dark:text-[#9ba3b4] flex items-center justify-center shrink-0 mt-0.5">
         {item.kind === 'thinking' ? (
-          <Brain className={`w-3.5 h-3.5 ${isRunning ? 'animate-pulse' : ''}`} />
+          <Brain className={`w-3.5 h-3.5 ${isRunning ? 'animate-pulse text-emerald-500' : ''}`} />
         ) : item.kind === 'tool' ? (
           <ToolIcon toolName={item.toolName} className="w-3.5 h-3.5" />
         ) : item.kind === 'text' ? (
           <MessageSquareText className="w-3.5 h-3.5" />
         ) : item.kind === 'error' ? (
-          <AlertTriangle className="w-3.5 h-3.5" />
+          <AlertTriangle className="w-3.5 h-3.5 text-rose-500" />
         ) : (
           <Activity className="w-3.5 h-3.5" />
         )}
       </div>
 
-      {/* Main Content */}
       <div className="min-w-0 flex-1">
         <div className="flex items-center justify-between gap-2">
           <span
-            className={`text-[13px] font-semibold leading-snug truncate ${
-              item.kind === 'thinking'
-                ? 'text-violet-900 dark:text-violet-200'
-                : isErr
-                  ? 'text-rose-800 dark:text-rose-200'
-                  : 'text-slate-900 dark:text-slate-100'
+            className={`text-[13.5px] font-medium leading-snug truncate ${
+              isErr ? 'text-rose-700 dark:text-rose-300' : 'text-slate-900 dark:text-[#f4f6fa]'
             }`}
           >
             {item.title}
@@ -162,37 +117,36 @@ function TraceRow({
 
           <div className="flex items-center gap-1.5 shrink-0">
             {dur !== undefined && (
-              <span className="text-[12px] text-slate-500 dark:text-slate-400 tabular-nums">{formatDurationMs(dur)}</span>
+              <span className="text-[12px] text-slate-400 dark:text-[#687182] tabular-nums">
+                {formatDurationMs(dur)}
+              </span>
             )}
             {isRunning ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 dark:text-emerald-400" />
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-500" />
             ) : isErr ? (
-              <XCircle className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400" />
+              <XCircle className="w-3.5 h-3.5 text-rose-500" />
             ) : (
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400/80" />
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
             )}
           </div>
         </div>
 
         {item.kind === 'thinking' && thinkingTail && (
-          <p className="mt-1 text-[12px] text-violet-900/80 dark:text-violet-200/80 leading-relaxed whitespace-pre-wrap break-words line-clamp-3">
+          <p className="mt-1 text-[12px] text-slate-500 dark:text-[#9ba3b4] leading-snug line-clamp-2 break-words">
             {thinkingTail}
-            {isRunning && <span className="inline-block w-1.5 h-3 ml-1 bg-violet-500 dark:bg-violet-400 animate-pulse align-middle rounded-sm" />}
           </p>
         )}
 
         {item.kind === 'tool' && item.detail && (
-          <div className="mt-1 font-mono text-[12px] text-slate-700 dark:text-slate-300/90 leading-snug truncate">
+          <div className="mt-0.5 font-mono text-[11.5px] text-slate-500 dark:text-[#9ba3b4] truncate">
             {item.detail}
           </div>
         )}
 
         {item.kind === 'tool' && item.output && (
           <div
-            className={`mt-1.5 px-2 py-1 rounded-lg font-mono text-[12px] leading-snug line-clamp-2 break-words ${
-              isErr
-                ? 'bg-rose-100/80 text-rose-900 border border-rose-300 dark:bg-rose-950/60 dark:text-rose-200 dark:border-rose-500/25'
-                : 'bg-slate-100 text-slate-700 border border-slate-200 dark:bg-[#090c12] dark:text-slate-400 dark:border-white/[0.06]'
+            className={`mt-1 font-mono text-[11.5px] leading-snug line-clamp-1 break-words ${
+              isErr ? 'text-rose-700 dark:text-rose-300' : 'text-slate-500 dark:text-[#687182]'
             }`}
           >
             {item.output}
@@ -200,13 +154,13 @@ function TraceRow({
         )}
 
         {item.kind !== 'thinking' && item.kind !== 'tool' && item.detail && (
-          <p className="mt-1 text-[12px] text-slate-600 dark:text-slate-400 leading-snug line-clamp-2 break-words">
+          <p className="mt-0.5 text-[12px] text-slate-500 dark:text-[#9ba3b4] leading-snug line-clamp-2 break-words">
             {item.detail}
           </p>
         )}
       </div>
 
-      <ChevronRight className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0 mt-1" />
+      <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365] shrink-0 mt-1" />
     </button>
   );
 }
@@ -224,21 +178,26 @@ export const LiveActivityCard: React.FC<LiveActivityCardProps> = ({
   stopping,
   onInspectItem,
 }) => {
-  const [expanded, setExpanded] = useState(true);
+  // Collapsed by default so the streaming answer stays visible without a wall of tool rows
+  const [expanded, setExpanded] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(() =>
     Math.max(0, Math.floor((Date.now() - new Date(run.startedAt).getTime()) / 1000)),
   );
+  const [quietSec, setQuietSec] = useState(0);
   const feedRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const update = () => {
+      const nowMs = Date.now();
       const startMs = new Date(run.startedAt).getTime();
-      setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+      setElapsedSec(Math.max(0, Math.floor((nowMs - startMs) / 1000)));
+      const lastActMs = run.lastActivityAt ? new Date(run.lastActivityAt).getTime() : startMs;
+      setQuietSec(Math.max(0, Math.floor((nowMs - lastActMs) / 1000)));
     };
     update();
     const id = window.setInterval(update, 1000);
     return () => window.clearInterval(id);
-  }, [run.startedAt]);
+  }, [run.startedAt, run.lastActivityAt]);
 
   useEffect(() => {
     if (expanded && feedRef.current) {
@@ -246,86 +205,74 @@ export const LiveActivityCard: React.FC<LiveActivityCardProps> = ({
     }
   }, [run.trace.length, run.trace[run.trace.length - 1]?.detail?.length, expanded]);
 
+  const elapsedText =
+    elapsedSec < 60 ? `${elapsedSec}s` : `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s`;
   const toolCount = run.trace.filter((t) => t.kind === 'tool').length;
-  const thinkCount = run.trace.filter((t) => t.kind === 'thinking').length;
-  const metaParts: string[] = [];
-  if (run.model) metaParts.push(shortModelName(run.model));
-  if (thinkCount > 0) metaParts.push(thinkCount === 1 ? '1 thought' : `${thinkCount} thoughts`);
-  if (toolCount > 0) metaParts.push(toolCount === 1 ? '1 tool' : `${toolCount} tools`);
-  metaParts.push(elapsedSec < 60 ? `${elapsedSec}s` : `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s`);
-
-  const accentBg =
-    run.phase === 'thinking'
-      ? 'bg-violet-100 border-violet-300 text-violet-700 dark:bg-violet-500/15 dark:border-violet-500/35 dark:text-violet-300'
-      : run.phase === 'tool'
-        ? 'bg-sky-100 border-sky-300 text-sky-700 dark:bg-sky-500/15 dark:border-sky-500/35 dark:text-sky-300'
-        : 'bg-emerald-100 border-emerald-300 text-emerald-700 dark:bg-emerald-500/15 dark:border-emerald-500/35 dark:text-emerald-300';
+  const metaSummary =
+    toolCount > 0 ? `${toolCount} ${toolCount === 1 ? 'tool' : 'tools'} · ${elapsedText}` : elapsedText;
+  const isQuietLong = quietSec >= 35;
 
   return (
-    <div className="flex flex-col items-start">
-      <div className="w-full max-w-[96%] rounded-2xl rounded-bl-md bg-white border border-slate-200/90 shadow-md dark:bg-[#0f131a] dark:border-white/[0.1] dark:shadow-lg overflow-hidden">
-        {/* Header Bar */}
-        <div className="flex items-center gap-2 px-3 py-2 bg-slate-50 border-b border-slate-200/80 dark:bg-[#121824] dark:border-white/[0.07]">
+    <div className="space-y-2.5">
+      {/* Compact Live Status Pill + Stop */}
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="min-h-[44px] max-w-full px-3.5 py-2 rounded-full bg-white border border-emerald-500/30 active:bg-slate-50 dark:bg-[#12151c] dark:border-emerald-500/30 dark:active:bg-[#181c26] flex items-center gap-2 text-left transition min-w-0"
+        >
+          <span className="w-2 h-2 rounded-full bg-emerald-500 live-pulse-dot shrink-0" />
+          <span className="text-[13px] font-medium text-slate-900 dark:text-[#f4f6fa] truncate">
+            {run.statusText || 'Steward is working…'}
+          </span>
+          <span className="text-[12px] text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
+            {metaSummary}
+          </span>
+          {expanded ? (
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+          )}
+        </button>
+
+        {onStop && (
           <button
             type="button"
-            onClick={() => setExpanded((v) => !v)}
-            className="flex-1 min-w-0 min-h-[44px] flex items-center gap-2.5 text-left active:opacity-80"
+            onClick={onStop}
+            disabled={stopping}
+            aria-label="Stop Steward"
+            className="min-h-[44px] px-3.5 rounded-full bg-rose-50 active:bg-rose-100 text-rose-700 dark:bg-rose-500/12 dark:active:bg-rose-500/20 dark:text-rose-300 text-[13px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50 transition active:scale-95"
           >
-            <div className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${accentBg}`}>
-              <PhaseIcon phase={run.phase} className={`w-4 h-4 ${run.phase === 'thinking' ? 'animate-pulse' : ''}`} />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="text-[14px] font-semibold text-slate-950 dark:text-white leading-snug line-clamp-1">
-                {run.statusText || 'Claude is working…'}
-              </div>
-              <div className="text-[12px] text-slate-600 dark:text-slate-400 tabular-nums truncate mt-0.5">
-                {metaParts.join(' · ')}
-              </div>
-            </div>
-            {expanded ? (
-              <ChevronDown className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
-            ) : (
-              <ChevronRight className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
-            )}
+            <Square className="w-3 h-3 fill-current" />
+            <span>{stopping ? 'Stopping' : 'Stop'}</span>
           </button>
-
-          {onStop && (
-            <button
-              type="button"
-              onClick={onStop}
-              disabled={stopping}
-              aria-label="Stop Claude"
-              className="h-11 px-3 rounded-xl bg-rose-50 border border-rose-300 active:bg-rose-100 text-rose-700 dark:bg-rose-500/15 dark:border-rose-500/35 dark:active:bg-rose-500/25 dark:text-rose-200 active:scale-95 text-[13px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-            >
-              <Square className="w-3.5 h-3.5 fill-current" />
-              <span>{stopping ? 'Stopping' : 'Stop'}</span>
-            </button>
-          )}
-        </div>
-
-        {/* Live Trace Timeline */}
-        {expanded && run.trace.length > 0 && (
-          <div
-            ref={feedRef}
-            className="px-3 py-2.5 space-y-2 max-h-[260px] scroll-y-touch bg-slate-50/70 dark:bg-[#0b0f16]/60"
-          >
-            {run.trace.map((item) => (
-              <TraceRow key={item.id} item={item} onInspect={onInspectItem} />
-            ))}
-          </div>
-        )}
-
-        {/* Live Streaming Response Preview */}
-        {run.streamingMarkdown.trim().length > 0 && (
-          <div className="px-4 py-3 border-t border-slate-200/80 bg-white dark:border-white/[0.08] dark:bg-[#0f131a]">
-            <MarkdownView content={run.streamingMarkdown} />
-            <div className="mt-1.5 flex items-center gap-1.5 text-[12px] text-emerald-700 dark:text-emerald-400/90">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400 animate-pulse" />
-              <span>Streaming reply…</span>
-            </div>
-          </div>
         )}
       </div>
+
+      {isQuietLong && (
+        <div className="px-1 text-[12px] text-slate-500 dark:text-[#9ba3b4]">
+          Still working on the current step…
+        </div>
+      )}
+
+      {/* Expandable Live Steps Drawer */}
+      {expanded && run.trace.length > 0 && (
+        <div
+          ref={feedRef}
+          className="rounded-2xl bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] divide-y divide-slate-200/60 dark:divide-white/[0.06] max-h-[240px] scroll-y-touch overflow-hidden"
+        >
+          {run.trace.map((item) => (
+            <TraceRow key={item.id} item={item} onInspect={onInspectItem} />
+          ))}
+        </div>
+      )}
+
+      {/* Immediate Open Streaming Reply directly on canvas */}
+      {run.streamingMarkdown.trim().length > 0 && (
+        <div className="px-0.5 pt-1">
+          <MarkdownView content={run.streamingMarkdown} />
+        </div>
+      )}
     </div>
   );
 };
@@ -373,56 +320,34 @@ export const MessageTraceDrawer: React.FC<MessageTraceDrawerProps> = ({
   if (durationMs !== undefined) summaryParts.push(formatDurationMs(durationMs));
 
   return (
-    <div className="mb-3 rounded-xl bg-slate-50 border border-slate-200/90 dark:bg-[#0a0d13] dark:border-white/[0.08] overflow-hidden">
+    <div className="mb-2 space-y-2">
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="w-full min-h-[44px] px-3 py-2 flex items-center justify-between gap-2 text-left active:bg-slate-100 dark:active:bg-white/[0.04] transition"
+        className="min-h-[38px] px-3 py-1.5 rounded-full bg-white border border-slate-200/70 active:bg-slate-100 dark:bg-[#12151c] dark:border-white/[0.07] dark:active:bg-[#181c26] inline-flex items-center gap-1.5 text-left transition max-w-full"
       >
-        <div className="flex items-center gap-2 min-w-0">
-          <div className="flex items-center -space-x-1 shrink-0">
-            {thinkCount > 0 && (
-              <span className="w-6 h-6 rounded-lg bg-violet-100 border border-violet-300 text-violet-700 dark:bg-violet-500/15 dark:border-violet-500/30 dark:text-violet-300 flex items-center justify-center">
-                <Brain className="w-3.5 h-3.5" />
-              </span>
-            )}
-            {toolCount > 0 && (
-              <span className="w-6 h-6 rounded-lg bg-sky-100 border border-sky-300 text-sky-700 dark:bg-sky-500/15 dark:border-sky-500/30 dark:text-sky-300 flex items-center justify-center">
-                <Terminal className="w-3.5 h-3.5" />
-              </span>
-            )}
-            {thinkCount === 0 && toolCount === 0 && (
-              <span className="w-6 h-6 rounded-lg bg-emerald-100 border border-emerald-300 text-emerald-700 dark:bg-emerald-500/12 dark:border-emerald-500/25 dark:text-emerald-300 flex items-center justify-center">
-                <Activity className="w-3.5 h-3.5" />
-              </span>
-            )}
-          </div>
-          <span className="text-[13px] font-medium text-slate-700 dark:text-slate-300 truncate tabular-nums">
-            {summaryParts.join(' · ')}
+        {errCount > 0 ? (
+          <AlertTriangle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+        ) : (
+          <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+        )}
+        <span className="text-[12.5px] font-medium text-slate-600 dark:text-[#9ba3b4] truncate tabular-nums">
+          {summaryParts.join(' · ')}
+        </span>
+        {model && (
+          <span className="text-[11.5px] text-slate-400 dark:text-[#687182] shrink-0">
+            · {shortModelName(model)}
           </span>
-          {errCount > 0 && (
-            <span className="px-1.5 py-0.5 rounded-md bg-rose-100 border border-rose-300 text-rose-800 dark:bg-rose-500/15 dark:border-rose-500/30 dark:text-rose-300 text-[11px] font-semibold shrink-0">
-              {errCount} err
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {model && (
-            <span className="px-2 py-0.5 rounded-md bg-slate-200/80 text-slate-700 dark:bg-white/[0.05] dark:text-slate-400 text-[11px] font-medium">
-              {shortModelName(model)}
-            </span>
-          )}
-          {expanded ? (
-            <ChevronDown className="w-4 h-4 text-slate-500 dark:text-slate-400" />
-          ) : (
-            <ChevronRight className="w-4 h-4 text-slate-500 dark:text-slate-400" />
-          )}
-        </div>
+        )}
+        {expanded ? (
+          <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        )}
       </button>
 
       {expanded && (
-        <div className="px-2.5 pb-2.5 pt-1 space-y-2 border-t border-slate-200/80 dark:border-white/[0.06]">
+        <div className="rounded-2xl bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] divide-y divide-slate-200/60 dark:divide-white/[0.06] overflow-hidden">
           {items.map((item) => (
             <TraceRow key={item.id} item={item} onInspect={onInspectItem} />
           ))}
@@ -445,9 +370,7 @@ export const TraceDetailSheet: React.FC<TraceDetailSheetProps> = ({ item, onClos
   }, [item?.id]);
 
   const dur = item ? itemDurationMs(item) : undefined;
-  const copyPayload = item
-    ? [item.title, item.detail, item.output].filter(Boolean).join('\n\n')
-    : '';
+  const copyPayload = item ? [item.title, item.detail, item.output].filter(Boolean).join('\n\n') : '';
 
   const handleCopy = () => {
     if (!copyPayload) return;
@@ -462,7 +385,7 @@ export const TraceDetailSheet: React.FC<TraceDetailSheetProps> = ({ item, onClos
 
   const subtitleParts: string[] = [];
   if (item) {
-    subtitleParts.push(item.kind === 'thinking' ? 'Claude Thinking' : item.toolName || item.kind);
+    subtitleParts.push(item.kind === 'thinking' ? 'Thinking' : item.toolName || item.kind);
     subtitleParts.push(item.status === 'running' ? 'Running' : item.status === 'error' ? 'Failed' : 'Completed');
     if (dur !== undefined) subtitleParts.push(formatDurationMs(dur));
   }
@@ -478,7 +401,7 @@ export const TraceDetailSheet: React.FC<TraceDetailSheetProps> = ({ item, onClos
         <div className="space-y-4">
           {item.detail && (
             <div>
-              <div className="text-[12px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 mb-1.5">
+              <div className="text-[12.5px] font-semibold text-slate-500 dark:text-[#9ba3b4] mb-1.5">
                 {item.kind === 'thinking'
                   ? 'Reasoning'
                   : item.kind === 'tool'
@@ -486,10 +409,8 @@ export const TraceDetailSheet: React.FC<TraceDetailSheetProps> = ({ item, onClos
                     : 'Details'}
               </div>
               <pre
-                className={`p-3.5 rounded-2xl border text-[13px] leading-relaxed whitespace-pre-wrap break-words max-h-[42dvh] scroll-y-touch ${
-                  item.kind === 'thinking'
-                    ? 'bg-violet-50 border-violet-200 text-violet-950 dark:bg-violet-950/25 dark:border-violet-500/25 dark:text-violet-100 font-sans'
-                    : 'bg-slate-100 border-slate-200 text-slate-900 dark:bg-[#06080c] dark:border-white/[0.09] dark:text-slate-200 font-mono'
+                className={`p-3.5 rounded-2xl bg-[#f5f6f8] border border-slate-200/80 text-slate-900 dark:bg-[#090b0f] dark:border-white/[0.08] dark:text-slate-200 text-[13px] leading-relaxed whitespace-pre-wrap break-words max-h-[42dvh] scroll-y-touch ${
+                  item.kind === 'thinking' ? 'font-sans' : 'font-mono'
                 }`}
               >
                 {item.detail}
@@ -499,14 +420,14 @@ export const TraceDetailSheet: React.FC<TraceDetailSheetProps> = ({ item, onClos
 
           {item.output && (
             <div>
-              <div className="text-[12px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 mb-1.5">
+              <div className="text-[12.5px] font-semibold text-slate-500 dark:text-[#9ba3b4] mb-1.5">
                 {item.status === 'error' ? 'Error Output' : 'Tool Output'}
               </div>
               <pre
                 className={`p-3.5 rounded-2xl border font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-words max-h-[38dvh] scroll-y-touch ${
                   item.status === 'error'
-                    ? 'bg-rose-50 border-rose-300 text-rose-900 dark:bg-rose-950/35 dark:border-rose-500/35 dark:text-rose-100'
-                    : 'bg-slate-100 border-slate-200 text-slate-800 dark:bg-[#06080c] dark:border-white/[0.09] dark:text-slate-300'
+                    ? 'bg-rose-50 border-rose-200 text-rose-900 dark:bg-rose-500/12 dark:border-rose-500/30 dark:text-rose-200'
+                    : 'bg-[#f5f6f8] border-slate-200/80 text-slate-800 dark:bg-[#090b0f] dark:border-white/[0.08] dark:text-slate-300'
                 }`}
               >
                 {item.output}
@@ -515,19 +436,19 @@ export const TraceDetailSheet: React.FC<TraceDetailSheetProps> = ({ item, onClos
           )}
 
           {!item.detail && !item.output && (
-            <p className="text-[14px] text-slate-600 dark:text-slate-400">No extra details captured for this step.</p>
+            <p className="text-[14px] text-slate-500 dark:text-[#9ba3b4]">No extra details captured for this step.</p>
           )}
 
           {copyPayload && (
             <button
               type="button"
               onClick={handleCopy}
-              className="w-full h-12 rounded-2xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 text-slate-900 dark:bg-[#161b24] dark:border-white/[0.1] dark:active:bg-[#1e2532] dark:text-slate-100 font-semibold text-[15px] flex items-center justify-center gap-2 transition"
+              className="w-full h-12 rounded-2xl bg-[#f5f6f8] active:bg-slate-200 text-slate-900 dark:bg-[#181c26] dark:active:bg-[#222836] dark:text-[#f4f6fa] font-semibold text-[14.5px] flex items-center justify-center gap-2 transition"
             >
               {copied ? (
                 <>
                   <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                  <span className="text-emerald-700 dark:text-emerald-300">Copied to Clipboard</span>
+                  <span className="text-emerald-700 dark:text-emerald-400">Copied</span>
                 </>
               ) : (
                 <>

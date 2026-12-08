@@ -58,8 +58,8 @@ export const ThemeSheet: React.FC<{ open: boolean; onClose: () => void }> = ({ o
               aria-pressed={active}
               className={`w-full min-h-[60px] px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition active:scale-[0.985] ${
                 active
-                  ? 'bg-emerald-50 border-emerald-400/80 text-slate-950 dark:bg-emerald-500/15 dark:border-emerald-500/45 dark:text-white'
-                  : 'bg-slate-50 border-slate-200 text-slate-800 active:bg-slate-100 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-200 dark:active:bg-[#1e2532]'
+                  ? 'bg-emerald-50 border-emerald-400/70 text-slate-950 dark:bg-emerald-500/14 dark:border-emerald-500/40 dark:text-white'
+                  : 'bg-[#f5f6f8] border-slate-200/80 text-slate-800 active:bg-slate-200/70 dark:bg-[#181c26] dark:border-white/[0.07] dark:text-slate-200 dark:active:bg-[#222836]'
               }`}
             >
               <div className="flex items-center gap-3 min-w-0">
@@ -120,7 +120,7 @@ export const ThemeSegmentedControl: React.FC = () => {
   const { preference, resolved, setPreference } = useTheme();
 
   return (
-    <div className="rounded-2xl bg-white border border-slate-200/90 shadow-[0_1px_2px_rgba(15,23,42,0.04)] dark:bg-[#0f131a] dark:border-white/[0.08] dark:shadow-none p-4 space-y-3">
+    <div className="rounded-2xl bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] p-4 space-y-3">
       <div className="flex items-center justify-between gap-2">
         <div>
           <div className="text-[15px] font-semibold text-slate-950 dark:text-white">Appearance</div>
@@ -137,7 +137,7 @@ export const ThemeSegmentedControl: React.FC = () => {
       <div
         role="radiogroup"
         aria-label="Color theme"
-        className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-slate-100 border border-slate-200/80 dark:bg-[#06080c] dark:border-white/[0.08]"
+        className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-[#eef0f4] dark:bg-[#181c26]"
       >
         {THEME_OPTIONS.map((opt) => {
           const Icon = opt.icon;
@@ -151,8 +151,8 @@ export const ThemeSegmentedControl: React.FC = () => {
               onClick={() => setPreference(opt.id)}
               className={`min-h-[44px] px-2 rounded-xl text-[13px] font-semibold flex items-center justify-center gap-1.5 transition active:scale-95 ${
                 active
-                  ? 'bg-white text-emerald-700 border border-emerald-400/70 shadow-sm dark:bg-emerald-500/20 dark:text-emerald-200 dark:border-emerald-500/45 dark:shadow-none'
-                  : 'text-slate-600 border border-transparent active:bg-slate-200/70 dark:text-slate-400 dark:active:bg-white/[0.06]'
+                  ? 'bg-white text-slate-950 shadow-xs dark:bg-[#252b3b] dark:text-white dark:shadow-none'
+                  : 'text-slate-600 active:bg-black/[0.04] dark:text-slate-400 dark:active:bg-white/[0.06]'
               }`}
             >
               <Icon className="w-4 h-4 shrink-0" />

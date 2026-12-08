@@ -1,10 +1,13 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import EventEmitter from 'node:events';
 import fs from 'node:fs/promises';
+import { promisify } from 'node:util';
 import {
   type AgentTask,
   type ChatMessage,
   type InteractivePrompt,
+  type MediaAttachment,
   type StructuredOutput,
   type TaskActionDirective,
   type TaskActivityEntry,
@@ -23,13 +26,43 @@ import type { WindowInventory, WindowTransitionEvent } from './inventory.js';
 import type { RelayEngine } from './relay.js';
 import { computeNextCronDate } from './scheduler.js';
 
+const execFileAsync = promisify(execFile);
+
+export interface TaskRealitySnapshot {
+  checkedAt: string;
+  boundWindowExpected: boolean;
+  boundWindowOpen: boolean;
+  projectExists: boolean | null;
+  gitBranch?: string;
+  gitDirtyCount?: number;
+  recentCommitsSinceLastUpdate: string[];
+  summaryLines: string[];
+}
+
+export interface ResourceHandoffNote {
+  fromTaskId: string;
+  fromShortId: string;
+  fromTitle: string;
+  note: string;
+  at: string;
+}
+
 export interface TaskCheckContext {
   task: AgentTask;
   boundWindow: WindowEntry | null;
   boundWindowOutput: StructuredOutput | null;
   siblingWindowTasks: AgentTask[];
   otherActiveTasks: AgentTask[];
-  triggerReason: 'scheduled' | 'manual' | 'window_event' | 'user_answered';
+  recentHandoffNote?: ResourceHandoffNote;
+  realitySnapshot?: TaskRealitySnapshot;
+  triggerReason:
+    | 'scheduled'
+    | 'manual'
+    | 'window_event'
+    | 'user_answered'
+    | 'resource_freed'
+    | 'reconcile_startup'
+    | 'reconcile_human_return';
   effectiveActing: boolean;
 }
 
@@ -37,6 +70,7 @@ export interface TaskCheckExecutionResult {
   markdown: string;
   directive?: TaskCheckResultDirective;
   screenshotUrl?: string;
+  attachments?: MediaAttachment[];
 }
 
 export interface TaskOrchestratorCallbacks {
@@ -139,8 +173,12 @@ export class TaskOrchestrator extends EventEmitter {
   private timer: NodeJS.Timeout | null = null;
   private readonly checkingTaskIds = new Set<string>();
   private readonly activeWindowLocks = new Map<string, string>(); // windowKey -> taskId currently checking
+  private readonly activeProjectLocks = new Map<string, string>(); // projectKey -> taskId currently checking
   private readonly windowBusyOwner = new Map<string, { taskId: string; sinceMs: number }>(); // windowId -> task that last relayed
+  private readonly projectBusyOwner = new Map<string, { taskId: string; sinceMs: number }>(); // projectKey -> task currently owning folder
+  private readonly resourceHandoffs = new Map<string, ResourceHandoffNote>(); // windowKey/projectKey -> last handoff note
   private readonly windowEventDebounce = new Map<string, NodeJS.Timeout>();
+  private readonly wakeupTimers = new Set<NodeJS.Timeout>();
   private relayChain: Promise<void> = Promise.resolve();
 
   constructor(
@@ -225,6 +263,80 @@ export class TaskOrchestrator extends EventEmitter {
     return null;
   }
 
+  private projectKeyForTask(task: AgentTask): string | null {
+    const raw = task.projectPath?.trim();
+    if (!raw) return null;
+    return `proj:${raw.replace(/\/+$/, '').toLowerCase()}`;
+  }
+
+  private recordResourceHandoff(task: AgentTask, note: string): void {
+    const trimmed = note.trim();
+    if (!trimmed) return;
+    task.handoffNote = trimmed.slice(0, 280);
+    const handoff: ResourceHandoffNote = {
+      fromTaskId: task.id,
+      fromShortId: task.shortId,
+      fromTitle: task.title,
+      note: task.handoffNote,
+      at: new Date().toISOString(),
+    };
+    const winKey = this.windowKeyForTask(task);
+    const projKey = this.projectKeyForTask(task);
+    if (winKey) this.resourceHandoffs.set(winKey, handoff);
+    if (projKey) this.resourceHandoffs.set(projKey, handoff);
+  }
+
+  private releaseTaskResourcesAndWakeWaiters(task: AgentTask, handoffSummary?: string, triggerAutoWake = true): void {
+    if (handoffSummary) {
+      this.recordResourceHandoff(task, handoffSummary);
+    }
+    for (const [winId, owner] of this.windowBusyOwner.entries()) {
+      if (owner.taskId === task.id) this.windowBusyOwner.delete(winId);
+    }
+    for (const [projKey, owner] of this.projectBusyOwner.entries()) {
+      if (owner.taskId === task.id) this.projectBusyOwner.delete(projKey);
+    }
+
+    const waiters = this.tasks.filter(
+      (t) =>
+        t.id !== task.id &&
+        t.waitingOnTaskId === task.id &&
+        (t.status === 'active' || t.status === 'blocked') &&
+        t.schedule.enabled,
+    );
+    if (waiters.length === 0) return;
+
+    waiters.sort((a, b) => {
+      const pa = PRIORITY_RANK[a.priority] ?? 1;
+      const pb = PRIORITY_RANK[b.priority] ?? 1;
+      if (pa !== pb) return pa - pb;
+      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    });
+
+    for (const w of waiters) {
+      w.waitingOnTaskId = undefined;
+      w.waitingOnTaskShortId = undefined;
+      w.waitingOnReason = undefined;
+      w.schedule.nextCheckAt = new Date().toISOString();
+      this.appendActivity(w, {
+        kind: 'observation',
+        summary: `${task.shortId} released shared resource — ready to resume`,
+      });
+      this.emitTaskUpdate(w);
+    }
+
+    if (triggerAutoWake) {
+      const nextWaiter = waiters[0];
+      if (nextWaiter && !this.checkingTaskIds.has(nextWaiter.id)) {
+        const timer = setTimeout(() => {
+          this.wakeupTimers.delete(timer);
+          void this.runCheck(nextWaiter.id, 'resource_freed');
+        }, 40);
+        this.wakeupTimers.add(timer);
+      }
+    }
+  }
+
   private recomputeWindowQueues(): void {
     const byWindow = new Map<string, AgentTask[]>();
     for (const t of this.tasks) {
@@ -275,39 +387,62 @@ export class TaskOrchestrator extends EventEmitter {
     return this.tasks.find((t) => t.title.toLowerCase().includes(lower));
   }
 
+  private matchWindowByCriteria(criteria: {
+    windowId?: string;
+    windowApp?: string;
+    windowTitle?: string;
+    projectPath?: string;
+  }): WindowEntry | null {
+    const wins = this.inventory.getWindows();
+    if (criteria.windowId) {
+      const exact = wins.find((w) => w.id === criteria.windowId);
+      if (exact) return exact;
+    }
+
+    if (criteria.windowApp) {
+      const appLower = criteria.windowApp.toLowerCase();
+      const appMatches = wins.filter(
+        (w) => w.app.toLowerCase() === appLower || w.app.toLowerCase().includes(appLower),
+      );
+      if (criteria.projectPath) {
+        const byProject = appMatches.find((w) => w.projectPath === criteria.projectPath);
+        if (byProject) return byProject;
+      }
+      if (criteria.windowTitle) {
+        const titleLower = criteria.windowTitle.toLowerCase();
+        const byTitle = appMatches.find((w) => w.title.toLowerCase().includes(titleLower));
+        if (byTitle) return byTitle;
+      }
+      // Only fall back to an app-name-only match when unambiguous (strictly 1 window of that app)
+      // AND we weren't specifically constrained to a different projectPath/windowTitle.
+      if (appMatches.length === 1 && !criteria.projectPath && !criteria.windowTitle) {
+        return appMatches[0];
+      }
+      if (criteria.projectPath || criteria.windowTitle || criteria.windowId) {
+        // Never hijack a sibling window of a multi-window app (e.g. another VS Code window)
+        return null;
+      }
+    }
+
+    if (criteria.projectPath) {
+      const projMatches = wins.filter((w) => w.projectPath === criteria.projectPath && w.isAgentApp);
+      if (projMatches.length === 1) return projMatches[0];
+    }
+    return null;
+  }
+
   /**
    * Resolves the live WindowEntry associated with a task, matching by windowId first and
    * gracefully falling back to windowApp + projectPath / title if the OS window ID changed.
+   * Never silently rebinds to an unrelated sibling window of a multi-window app.
    */
   public resolveTaskWindow(task: AgentTask): WindowEntry | null {
-    const wins = this.inventory.getWindows();
-    if (task.windowId) {
-      const exact = wins.find((w) => w.id === task.windowId);
-      if (exact) return exact;
-    }
-    if (task.windowApp) {
-      const appLower = task.windowApp.toLowerCase();
-      if (task.projectPath) {
-        const byProject = wins.find(
-          (w) => w.app.toLowerCase().includes(appLower) && w.projectPath === task.projectPath,
-        );
-        if (byProject) return byProject;
-      }
-      if (task.windowTitle) {
-        const titleLower = task.windowTitle.toLowerCase();
-        const byTitle = wins.find(
-          (w) => w.app.toLowerCase().includes(appLower) && w.title.toLowerCase().includes(titleLower),
-        );
-        if (byTitle) return byTitle;
-      }
-      const byApp = wins.find((w) => w.app.toLowerCase().includes(appLower));
-      if (byApp) return byApp;
-    }
-    if (task.projectPath) {
-      const byProj = wins.find((w) => w.projectPath === task.projectPath && w.isAgentApp);
-      if (byProj) return byProj;
-    }
-    return null;
+    return this.matchWindowByCriteria({
+      windowId: task.windowId,
+      windowApp: task.windowApp,
+      windowTitle: task.windowTitle,
+      projectPath: task.projectPath,
+    });
   }
 
   private appendActivity(task: AgentTask, entry: Omit<TaskActivityEntry, 'id' | 'timestamp'>): TaskActivityEntry {
@@ -329,16 +464,13 @@ export class TaskOrchestrator extends EventEmitter {
     const nowIso = now.toISOString();
     const shortId = `T${this.nextSeq++}`;
 
-    // Resolve bound window metadata if provided
-    let resolvedWin: WindowEntry | null = null;
-    if (input.windowId) {
-      resolvedWin = this.inventory.getWindow(input.windowId) ?? null;
-    } else if (input.windowApp) {
-      resolvedWin = this.inventory.findWindowByApp(input.windowApp) ?? null;
-    } else if (input.projectPath) {
-      resolvedWin =
-        this.inventory.getWindows().find((w) => w.projectPath === input.projectPath && w.isAgentApp) ?? null;
-    }
+    // Resolve bound window metadata if provided (strictly disambiguating multi-window apps)
+    const resolvedWin = this.matchWindowByCriteria({
+      windowId: input.windowId,
+      windowApp: input.windowApp,
+      windowTitle: input.windowTitle,
+      projectPath: input.projectPath,
+    });
 
     const mode = input.schedule?.mode ?? (input.schedule?.cron ? 'cron' : input.schedule?.runAt ? 'once' : 'interval');
     const schedule: TaskSchedule = {
@@ -492,7 +624,11 @@ export class TaskOrchestrator extends EventEmitter {
         task.windowId = undefined;
         task.windowTitle = undefined;
       } else {
-        const win = this.inventory.findWindowByApp(patch.windowApp);
+        const win = this.matchWindowByCriteria({
+          windowApp: patch.windowApp,
+          windowTitle: patch.windowTitle ?? task.windowTitle,
+          projectPath: patch.projectPath ?? task.projectPath,
+        });
         task.windowApp = win?.app ?? patch.windowApp;
         if (win) {
           task.windowId = win.id;
@@ -550,10 +686,14 @@ export class TaskOrchestrator extends EventEmitter {
     task.status = 'paused';
     task.schedule.enabled = false;
     task.schedule.nextCheckAt = undefined;
+    task.waitingOnTaskId = undefined;
+    task.waitingOnTaskShortId = undefined;
+    task.waitingOnReason = undefined;
     this.appendActivity(task, {
       kind: 'paused',
       summary: reason ? `Paused: ${reason}` : 'Paused autonomous checks',
     });
+    this.releaseTaskResourcesAndWakeWaiters(task, reason ? `Paused: ${reason}` : task.lastSummary || 'Paused by user');
     await this.save();
     this.emitTaskUpdate(task);
     return this.cloneTask(task);
@@ -589,6 +729,10 @@ export class TaskOrchestrator extends EventEmitter {
     task.schedule.nextCheckAt = undefined;
     task.currentBlocker = undefined;
     task.pendingQuestion = undefined;
+    task.staleNote = undefined;
+    task.waitingOnTaskId = undefined;
+    task.waitingOnTaskShortId = undefined;
+    task.waitingOnReason = undefined;
     for (const m of task.milestones) {
       if (!m.done) {
         m.done = true;
@@ -600,6 +744,7 @@ export class TaskOrchestrator extends EventEmitter {
       kind: 'completed',
       summary: summary || 'Marked objective complete',
     });
+    this.releaseTaskResourcesAndWakeWaiters(task, summary || task.lastSummary || 'Objective completed');
     await this.save();
     this.emitTaskUpdate(task);
     this.callbacks.onNotify?.('task_completed', `Completed ${task.shortId}: ${task.title}`, task.lastSummary || 'Objective complete.', {
@@ -613,9 +758,7 @@ export class TaskOrchestrator extends EventEmitter {
     const task = this.findTaskMutable(idOrRef);
     if (!task) return false;
     this.tasks = this.tasks.filter((t) => t.id !== task.id);
-    for (const [winId, owner] of this.windowBusyOwner.entries()) {
-      if (owner.taskId === task.id) this.windowBusyOwner.delete(winId);
-    }
+    this.releaseTaskResourcesAndWakeWaiters(task, 'Task removed');
     await this.save();
     await this.store.logAudit({
       actor: 'phone',
@@ -654,6 +797,7 @@ export class TaskOrchestrator extends EventEmitter {
     const questionTitle = task.pendingQuestion?.question;
     task.pendingQuestion = undefined;
     task.currentBlocker = undefined;
+    task.staleNote = undefined;
     task.status = 'active';
     task.schedule.enabled = true;
     task.instructions = `${task.instructions}\n\n[User decision${questionTitle ? ` on "${questionTitle}"` : ''}]: ${answerText}`.trim();
@@ -674,6 +818,207 @@ export class TaskOrchestrator extends EventEmitter {
       void this.runCheck(task.id, 'user_answered');
     }
     return this.cloneTask(task);
+  }
+
+  /**
+   * Dismisses a stale or unwanted pending question / blocker so it stops nagging the user.
+   * By default pauses the task cleanly until resumed; optionally keeps it active.
+   */
+  public async dismissTaskPrompt(
+    idOrRef: string,
+    options?: { pause?: boolean; reason?: string },
+  ): Promise<AgentTask | null> {
+    const task = this.findTaskMutable(idOrRef);
+    if (!task) return null;
+    const pause = options?.pause !== false;
+    const hadQuestion = Boolean(task.pendingQuestion);
+    const hadBlocker = Boolean(task.currentBlocker);
+    task.pendingQuestion = undefined;
+    task.currentBlocker = undefined;
+    task.staleNote = undefined;
+    if (pause && task.status !== 'completed' && task.status !== 'failed') {
+      task.status = 'paused';
+      task.schedule.nextCheckAt = undefined;
+    } else if (task.status === 'waiting_user' || task.status === 'blocked') {
+      task.status = 'active';
+      task.schedule.enabled = true;
+      task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date());
+    }
+    const reasonText =
+      options?.reason?.trim() ||
+      (pause
+        ? hadQuestion || hadBlocker
+          ? 'Dismissed prompt and paused task'
+          : 'Paused task'
+        : 'Dismissed stale prompt');
+    task.lastSummary = reasonText;
+    this.appendActivity(task, {
+      kind: pause ? 'paused' : 'user_updated',
+      summary: reasonText,
+    });
+    if (pause) {
+      this.releaseTaskResourcesAndWakeWaiters(task, reasonText);
+    }
+    await this.save();
+    this.emitTaskUpdate(task);
+    return this.cloneTask(task);
+  }
+
+  /**
+   * Captures a fast, bounded read-only snapshot of real Mac & git state for a task
+   * so Steward can tell if the user already completed or closed the work directly.
+   */
+  private async gatherRealitySnapshot(
+    task: AgentTask,
+    resolvedWin: WindowEntry | null,
+  ): Promise<TaskRealitySnapshot> {
+    const checkedAt = new Date().toISOString();
+    const boundWindowExpected = Boolean(task.windowId || task.windowApp);
+    const boundWindowOpen = Boolean(resolvedWin);
+    let projectExists: boolean | null = null;
+    let gitBranch: string | undefined;
+    let gitDirtyCount: number | undefined;
+    const recentCommitsSinceLastUpdate: string[] = [];
+    const summaryLines: string[] = [];
+
+    if (boundWindowExpected) {
+      if (resolvedWin) {
+        summaryLines.push(
+          `Bound window ${resolvedWin.app} is open (status=${resolvedWin.status}${resolvedWin.gitBranch ? `, branch=${resolvedWin.gitBranch}` : ''}).`,
+        );
+      } else {
+        summaryLines.push(`Previously bound window (${task.windowApp || task.windowId}) is currently CLOSED.`);
+      }
+    }
+
+    const projectDir = task.projectPath || resolvedWin?.projectPath;
+    if (projectDir) {
+      try {
+        await fs.access(projectDir);
+        projectExists = true;
+      } catch {
+        projectExists = false;
+        summaryLines.push(`Project folder "${projectDir}" no longer exists on disk.`);
+      }
+
+      if (projectExists) {
+        const sinceIso = task.pendingQuestion?.askedAt || task.schedule.lastCheckAt || task.updatedAt;
+        try {
+          const { stdout: branchOut } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+            cwd: projectDir,
+            timeout: 2000,
+          });
+          gitBranch = branchOut.trim() || undefined;
+        } catch {
+          // Not a git repo or git unavailable
+        }
+
+        if (gitBranch) {
+          try {
+            const { stdout: statusOut } = await execFileAsync('git', ['status', '--short'], {
+              cwd: projectDir,
+              timeout: 2000,
+            });
+            const lines = statusOut
+              .split('\n')
+              .map((l) => l.trim())
+              .filter(Boolean);
+            gitDirtyCount = lines.length;
+          } catch {
+            // ignore
+          }
+
+          try {
+            const { stdout: logOut } = await execFileAsync(
+              'git',
+              ['log', `--since=${sinceIso}`, '--pretty=format:%h %s (%cr)', '-n', '8'],
+              { cwd: projectDir, timeout: 2000 },
+            );
+            for (const line of logOut.split('\n').map((l) => l.trim()).filter(Boolean)) {
+              recentCommitsSinceLastUpdate.push(line);
+            }
+          } catch {
+            // ignore
+          }
+
+          summaryLines.push(
+            `Git repo (${projectDir}) on branch "${gitBranch}", ${gitDirtyCount ?? 0} uncommitted file(s), ${recentCommitsSinceLastUpdate.length} commit(s) since last task update.`,
+          );
+          if (recentCommitsSinceLastUpdate.length > 0) {
+            summaryLines.push(`Recent commits: ${recentCommitsSinceLastUpdate.slice(0, 5).join(' | ')}`);
+          }
+        }
+      }
+    }
+
+    return {
+      checkedAt,
+      boundWindowExpected,
+      boundWindowOpen,
+      projectExists,
+      gitBranch,
+      gitDirtyCount,
+      recentCommitsSinceLastUpdate,
+      summaryLines,
+    };
+  }
+
+  /**
+   * Context-aware reconciliation: inspects stale `waiting_user` / `blocked` tasks after startup
+   * (or offline gap) or after the user finishes working directly on their Mac, so Steward
+   * notices work you already completed or windows you closed instead of replaying old prompts.
+   */
+  public async reconcileStaleTasks(
+    reason: 'reconcile_startup' | 'reconcile_human_return',
+    options?: { staleAfterMs?: number; maxTasks?: number; force?: boolean },
+  ): Promise<AgentTask[]> {
+    const staleAfterMs = options?.staleAfterMs ?? (reason === 'reconcile_startup' ? 30 * 60_000 : 0);
+    const maxTasks = options?.maxTasks ?? 4;
+    const nowMs = Date.now();
+
+    const candidates = this.tasks.filter(
+      (t) =>
+        (t.status === 'waiting_user' || t.status === 'blocked') &&
+        !this.checkingTaskIds.has(t.id),
+    );
+    if (candidates.length === 0) return [];
+
+    const reconciled: AgentTask[] = [];
+    for (const task of candidates) {
+      if (reconciled.length >= maxTasks) break;
+      const refIso = task.pendingQuestion?.askedAt || task.schedule.lastCheckAt || task.updatedAt;
+      const ageMs = Math.max(0, nowMs - new Date(refIso).getTime());
+      const resolvedWin = this.resolveTaskWindow(task);
+      const windowMissing = Boolean((task.windowId || task.windowApp) && !resolvedWin);
+
+      let shouldRun = Boolean(options?.force);
+      if (reason === 'reconcile_startup') {
+        shouldRun = shouldRun || ageMs >= staleAfterMs || windowMissing;
+      } else {
+        // Human returned from Mac: check if window closed, git repo changed, or question has been sitting > 5 min
+        if (windowMissing || ageMs >= 5 * 60_000) {
+          shouldRun = true;
+        } else if (task.projectPath || resolvedWin?.projectPath) {
+          const snap = await this.gatherRealitySnapshot(task, resolvedWin);
+          if (snap.recentCommitsSinceLastUpdate.length > 0 || snap.projectExists === false) {
+            shouldRun = true;
+          }
+        }
+      }
+
+      if (!shouldRun) continue;
+
+      if (windowMissing) {
+        task.staleNote = `${task.windowApp || 'Bound window'} is closed — checking if still needed`;
+        await this.save();
+        this.emitTaskUpdate(task);
+      }
+
+      const updated = await this.runCheck(task.id, reason);
+      if (updated) reconciled.push(updated);
+    }
+
+    return reconciled;
   }
 
   /**
@@ -872,7 +1217,14 @@ export class TaskOrchestrator extends EventEmitter {
   public onWindowTransition(tr: WindowTransitionEvent): void {
     const winId = tr.window.id;
     if (tr.nextStatus === 'idle' || tr.nextStatus === 'waiting_for_input' || tr.nextStatus === 'error') {
+      const prevOwner = this.windowBusyOwner.get(winId);
       this.windowBusyOwner.delete(winId);
+      if (prevOwner) {
+        const ownerTask = this.tasks.find((t) => t.id === prevOwner.taskId);
+        if (ownerTask && tr.nextStatus === 'idle') {
+          this.releaseTaskResourcesAndWakeWaiters(ownerTask, ownerTask.lastSummary, false);
+        }
+      }
     }
 
     const interesting =
@@ -938,11 +1290,17 @@ export class TaskOrchestrator extends EventEmitter {
     if (this.checkingTaskIds.has(task.id)) {
       return this.cloneTask(task);
     }
+    const isReconcile =
+      triggerReason === 'reconcile_startup' || triggerReason === 'reconcile_human_return';
     if (
       triggerReason !== 'manual' &&
       triggerReason !== 'user_answered' &&
+      !isReconcile &&
       (task.status === 'paused' || task.status === 'completed' || task.status === 'failed' || task.status === 'waiting_user')
     ) {
+      return this.cloneTask(task);
+    }
+    if (isReconcile && (task.status === 'paused' || task.status === 'completed' || task.status === 'failed')) {
       return this.cloneTask(task);
     }
 
@@ -956,12 +1314,16 @@ export class TaskOrchestrator extends EventEmitter {
       }
     }
 
-    // Same-window multi-task coordination: prevent clobbering a sibling task currently driving the same window
+    // Same-window & same-project multi-task coordination: prevent clobbering a sibling task currently driving the same resource
     const winKey = this.windowKeyForTask(task);
+    const projKey = this.projectKeyForTask(task);
     if (winKey) {
       const lockOwner = this.activeWindowLocks.get(winKey);
       if (lockOwner && lockOwner !== task.id) {
         const ownerTask = this.tasks.find((t) => t.id === lockOwner);
+        task.waitingOnTaskId = ownerTask?.id ?? lockOwner;
+        task.waitingOnTaskShortId = ownerTask?.shortId;
+        task.waitingOnReason = `Using ${task.windowApp || 'shared window'}`;
         task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date(), 2);
         this.appendActivity(task, {
           kind: 'observation',
@@ -978,29 +1340,64 @@ export class TaskOrchestrator extends EventEmitter {
         const busyOwner = this.windowBusyOwner.get(resolvedWin.id);
         if (busyOwner && busyOwner.taskId !== task.id && Date.now() - busyOwner.sinceMs < 15 * 60_000) {
           const ownerTask = this.tasks.find((t) => t.id === busyOwner.taskId);
+          if (ownerTask && (ownerTask.status === 'active' || ownerTask.status === 'blocked')) {
+            task.waitingOnTaskId = ownerTask.id;
+            task.waitingOnTaskShortId = ownerTask.shortId;
+            task.waitingOnReason = `Using ${resolvedWin.app}`;
+            task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date(), 2);
+            task.lastSummary = `Waiting for ${resolvedWin.app} to finish ${ownerTask.shortId} before next step.`;
+            this.appendActivity(task, {
+              kind: 'observation',
+              summary: `${resolvedWin.app} is currently busy with ${ownerTask.shortId} — deferred 2m to avoid interleaving`,
+              windowId: resolvedWin.id,
+              windowApp: resolvedWin.app,
+            });
+            await this.save();
+            this.emitTaskUpdate(task);
+            return this.cloneTask(task);
+          }
+          this.windowBusyOwner.delete(resolvedWin.id);
+        }
+      }
+    }
+
+    if (projKey) {
+      const projLockOwner = this.activeProjectLocks.get(projKey);
+      const projBusy = this.projectBusyOwner.get(projKey);
+      const blockingOwnerId =
+        projLockOwner && projLockOwner !== task.id
+          ? projLockOwner
+          : projBusy && projBusy.taskId !== task.id && Date.now() - projBusy.sinceMs < 15 * 60_000
+            ? projBusy.taskId
+            : null;
+      if (blockingOwnerId) {
+        const ownerTask = this.tasks.find((t) => t.id === blockingOwnerId);
+        if (ownerTask && (ownerTask.status === 'active' || ownerTask.status === 'blocked')) {
+          const folderLabel = task.projectPath ? task.projectPath.split('/').filter(Boolean).pop() || task.projectPath : 'project folder';
+          task.waitingOnTaskId = ownerTask.id;
+          task.waitingOnTaskShortId = ownerTask.shortId;
+          task.waitingOnReason = `Using ${folderLabel}`;
           task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date(), 2);
-          task.lastSummary = `Waiting for ${resolvedWin.app} to finish ${ownerTask?.shortId || 'another task'} before next step.`;
+          task.lastSummary = `Waiting on ${ownerTask.shortId} (using ${folderLabel}) — will resume automatically.`;
           this.appendActivity(task, {
             kind: 'observation',
-            summary: `${resolvedWin.app} is currently busy with ${ownerTask?.shortId || 'another task'} — deferred 2m to avoid interleaving`,
-            windowId: resolvedWin.id,
-            windowApp: resolvedWin.app,
+            summary: `Shared project folder "${folderLabel}" is in use by ${ownerTask.shortId} — waiting for handoff`,
+            windowId: task.windowId,
+            windowApp: task.windowApp,
           });
           await this.save();
           this.emitTaskUpdate(task);
           return this.cloneTask(task);
         }
+        this.projectBusyOwner.delete(projKey);
       }
     }
 
     const effectiveActing = this.control.getStatus().effectiveActing;
     if (!effectiveActing && triggerReason === 'scheduled') {
-      // Respect paused/human-active mode politely: do not interrupt the user at their Mac
-      const humanActive = this.control.getStatus().humanActive;
+      // Respect explicit paused (read-only) mode
       task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date(), Math.min(5, task.schedule.intervalMinutes ?? 5));
-      task.lastSummary = humanActive
-        ? 'Deferred check while you are active at your Mac.'
-        : 'Deferred check while Steward is paused (read-only mode).';
+      task.lastSummary = 'Deferred check while Steward is paused (read-only mode).';
       this.appendActivity(task, {
         kind: 'observation',
         summary: task.lastSummary,
@@ -1014,6 +1411,10 @@ export class TaskOrchestrator extends EventEmitter {
 
     this.checkingTaskIds.add(task.id);
     if (winKey) this.activeWindowLocks.set(winKey, task.id);
+    if (projKey) this.activeProjectLocks.set(projKey, task.id);
+    task.waitingOnTaskId = undefined;
+    task.waitingOnTaskShortId = undefined;
+    task.waitingOnReason = undefined;
     task.isChecking = true;
     const now = new Date();
     task.schedule.lastCheckAt = now.toISOString();
@@ -1035,25 +1436,60 @@ export class TaskOrchestrator extends EventEmitter {
         .filter((t) => t.id !== task.id && (t.status === 'active' || t.status === 'blocked' || t.status === 'waiting_user'))
         .map((t) => this.cloneTask(t));
 
+      const candidateHandoff =
+        (projKey ? this.resourceHandoffs.get(projKey) : undefined) ??
+        (winKey ? this.resourceHandoffs.get(winKey) : undefined);
+      const recentHandoffNote =
+        candidateHandoff && candidateHandoff.fromTaskId !== task.id ? candidateHandoff : undefined;
+
+      const realitySnapshot =
+        isReconcile || task.status === 'waiting_user' || task.status === 'blocked'
+          ? await this.gatherRealitySnapshot(task, resolvedWin)
+          : undefined;
+
       const execRes = await this.callbacks.executeTaskCheck({
         task: this.cloneTask(task),
         boundWindow: resolvedWin,
         boundWindowOutput,
         siblingWindowTasks,
         otherActiveTasks,
+        recentHandoffNote,
+        realitySnapshot,
         triggerReason,
-        effectiveActing,
+        effectiveActing: isReconcile ? false : effectiveActing,
       });
 
       const dir = execRes.directive;
       let relayedNote: string | undefined;
 
       // Dispatch relay instruction to coding agent window if requested & acting is permitted
-      if (dir?.relayInstruction && effectiveActing) {
-        const relayTargetWin =
-          (dir.relayInstruction.windowId ? this.inventory.getWindow(dir.relayInstruction.windowId) : undefined) ??
-          (dir.relayInstruction.windowApp ? this.inventory.findWindowByApp(dir.relayInstruction.windowApp) : undefined) ??
-          resolvedWin;
+      // (Never fire OS relays during read-only reconciliation checks)
+      if (dir?.relayInstruction && effectiveActing && !isReconcile) {
+        let relayTargetWin: WindowEntry | null = null;
+        if (dir.relayInstruction.windowId) {
+          // Strict: if a specific windowId was requested, never silently fall back to a sibling window
+          relayTargetWin = this.inventory.getWindow(dir.relayInstruction.windowId) ?? null;
+        } else if (dir.relayInstruction.windowApp) {
+          const appLower = dir.relayInstruction.windowApp.toLowerCase();
+          if (resolvedWin && resolvedWin.app.toLowerCase().includes(appLower)) {
+            relayTargetWin = resolvedWin;
+          } else {
+            const matches = this.inventory.findWindowsByApp(dir.relayInstruction.windowApp);
+            relayTargetWin = matches.length === 1 ? matches[0] : null;
+          }
+        } else {
+          relayTargetWin = resolvedWin;
+        }
+
+        if (!relayTargetWin && dir.relayInstruction.windowId) {
+          relayedNote = `Skipped relay: target window ${dir.relayInstruction.windowId} was not found`;
+          this.appendActivity(task, {
+            kind: 'error',
+            summary: relayedNote,
+            windowId: dir.relayInstruction.windowId,
+            windowApp: dir.relayInstruction.windowApp ?? task.windowApp,
+          });
+        }
 
         if (relayTargetWin) {
           try {
@@ -1061,9 +1497,11 @@ export class TaskOrchestrator extends EventEmitter {
               this.relay.relayToWindow(relayTargetWin.id, dir.relayInstruction!.message, {
                 liveViewActive: false,
                 actor: 'scheduler',
+                mediaPaths: dir.relayInstruction!.mediaPaths,
               }),
             );
             this.windowBusyOwner.set(relayTargetWin.id, { taskId: task.id, sinceMs: Date.now() });
+            if (projKey) this.projectBusyOwner.set(projKey, { taskId: task.id, sinceMs: Date.now() });
             relayedNote = `Instructed ${relayTargetWin.app}: "${dir.relayInstruction.message.slice(0, 140)}" (${relayRes.delivered ? 'confirmed' : 'sent'})`;
             this.appendActivity(task, {
               kind: 'instructed_window',
@@ -1142,16 +1580,33 @@ export class TaskOrchestrator extends EventEmitter {
           ...dir.userQuestion,
           id: `tq_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
           taskId: task.id,
+          askedAt: finishIso,
         };
         task.pendingQuestion = newQuestion;
         task.status = 'waiting_user';
+        task.staleNote = undefined;
         task.schedule.nextCheckAt = undefined;
       } else if (dir?.status) {
         task.status = dir.status;
+        if (dir.status === 'active' || dir.status === 'completed') {
+          task.pendingQuestion = undefined;
+          task.staleNote = undefined;
+        }
       } else if (task.currentBlocker) {
         task.status = 'blocked';
       } else if (task.status === 'blocked' && !task.currentBlocker) {
         task.status = 'active';
+        task.staleNote = undefined;
+      }
+
+      if (
+        isReconcile &&
+        task.status === 'waiting_user' &&
+        realitySnapshot &&
+        realitySnapshot.boundWindowExpected &&
+        !realitySnapshot.boundWindowOpen
+      ) {
+        task.staleNote = `${task.windowApp || 'Bound window'} is closed · Still need this?`;
       }
 
       // Completion handling
@@ -1162,6 +1617,7 @@ export class TaskOrchestrator extends EventEmitter {
         task.schedule.nextCheckAt = undefined;
         task.currentBlocker = undefined;
         task.pendingQuestion = undefined;
+        task.staleNote = undefined;
       } else if (task.status === 'paused' || task.status === 'failed' || task.status === 'waiting_user') {
         task.schedule.nextCheckAt = undefined;
       } else {
@@ -1244,11 +1700,12 @@ export class TaskOrchestrator extends EventEmitter {
 
         const msg: ChatMessage = {
           id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
-          channel: 'general',
+          channel: `task:${task.id}`,
           role: 'steward',
           markdown: bodyLines.join('\n'),
           timestamp: new Date().toISOString(),
           screenshotUrl: execRes.screenshotUrl,
+          attachments: execRes.attachments && execRes.attachments.length > 0 ? execRes.attachments : undefined,
           interactivePrompt: newQuestion,
           referencedTaskIds: [task.id],
           taskUpdates: [
@@ -1303,6 +1760,31 @@ export class TaskOrchestrator extends EventEmitter {
       if (winKey && this.activeWindowLocks.get(winKey) === task.id) {
         this.activeWindowLocks.delete(winKey);
       }
+      if (projKey && this.activeProjectLocks.get(projKey) === task.id) {
+        this.activeProjectLocks.delete(projKey);
+      }
+      const handoffText = [task.lastSummary, task.nextPlannedAction ? `Next: ${task.nextPlannedAction}` : '']
+        .filter(Boolean)
+        .join(' · ');
+      const stillOwnsBusyWindow = Boolean(
+        task.windowId && this.windowBusyOwner.get(task.windowId)?.taskId === task.id,
+      );
+      const stillOwnsBusyProject = Boolean(
+        projKey && this.projectBusyOwner.get(projKey)?.taskId === task.id,
+      );
+      const isTerminalOrPaused =
+        task.status === 'completed' ||
+        task.status === 'paused' ||
+        task.status === 'waiting_user' ||
+        task.status === 'failed';
+      if (isTerminalOrPaused || (!stillOwnsBusyWindow && !stillOwnsBusyProject)) {
+        this.releaseTaskResourcesAndWakeWaiters(
+          task,
+          handoffText || 'Finished check cycle and released shared resource',
+        );
+      } else if (handoffText) {
+        this.recordResourceHandoff(task, handoffText);
+      }
       await this.save();
       this.emitTaskUpdate(task);
     }
@@ -1315,6 +1797,18 @@ export class TaskOrchestrator extends EventEmitter {
    * Tasks on different windows run concurrently; tasks sharing the same window are automatically coordinated.
    */
   public async tick(now = new Date()): Promise<AgentTask[]> {
+    // Safety net: clear stale waitingOnTaskId references if the owner is gone or no longer holding resources
+    for (const t of this.tasks) {
+      if (!t.waitingOnTaskId) continue;
+      const owner = this.tasks.find((o) => o.id === t.waitingOnTaskId);
+      if (!owner || owner.status === 'completed' || owner.status === 'paused' || owner.status === 'waiting_user' || owner.status === 'failed') {
+        t.waitingOnTaskId = undefined;
+        t.waitingOnTaskShortId = undefined;
+        t.waitingOnReason = undefined;
+        t.schedule.nextCheckAt = now.toISOString();
+      }
+    }
+
     const due = this.tasks.filter((t) => {
       if (this.checkingTaskIds.has(t.id)) return false;
       if (t.status !== 'active' && t.status !== 'blocked') return false;
@@ -1429,5 +1923,9 @@ export class TaskOrchestrator extends EventEmitter {
       clearTimeout(timer);
     }
     this.windowEventDebounce.clear();
+    for (const timer of this.wakeupTimers) {
+      clearTimeout(timer);
+    }
+    this.wakeupTimers.clear();
   }
 }

@@ -7,8 +7,29 @@ ACTION="${1:-}"
 shift || true
 
 if [[ -z "$ACTION" ]]; then
-  echo "Usage: steward-os.sh <list-windows|read-window|focus-window|relay-message|open-app|close-app|screenshot|mouse-click|type-text|idle-time|ocr|host-health> [args...]" >&2
+  echo "Usage: steward-os.sh <list-windows|read-window|focus-window|switch-window|hand-task|ide-action|click-element|inspect-ui|relay-message|paste-media|recipe|open-app|close-app|screenshot|mouse-click|type-text|idle-time|ocr|host-health> [args...]" >&2
   exit 1
+fi
+
+# Cross-platform reusable recipes CLI (`recipe list|save|run|show|delete`)
+if [[ "$ACTION" == "recipe" ]]; then
+  SUB="${1:-list}"
+  if [[ "$SUB" == "run" ]]; then
+    ACTIVITY_DIR="${STEWARD_HOME:-$HOME/.steward}/.synthetic-activity"
+    LEASE_FILE="$ACTIVITY_DIR/active.$$.$RANDOM"
+    mkdir -p "$ACTIVITY_DIR" 2>/dev/null || true
+    : > "$LEASE_FILE" 2>/dev/null || true
+    : > "$ACTIVITY_DIR/last" 2>/dev/null || true
+    cleanup_recipe_lease() {
+      : > "$ACTIVITY_DIR/last" 2>/dev/null || true
+      rm -f "$LEASE_FILE" 2>/dev/null || true
+    }
+    trap cleanup_recipe_lease EXIT INT TERM
+    status=0
+    node "$SCRIPTS_DIR/lib/fast-flows.mjs" recipe "$@" || status=$?
+    exit "$status"
+  fi
+  exec node "$SCRIPTS_DIR/lib/fast-flows.mjs" recipe "$@"
 fi
 
 OS_NAME="$(uname -s)"
@@ -36,7 +57,7 @@ fi
 # a settling grace window afterward.
 is_mutating_action() {
   case "$1" in
-    focus-window|relay-message|open-app|close-app|mouse-click|mouse-move|right-click|mouse-drag|mouse-scroll|click-button|click-element|type-text|hotkey|chrome|ide-action)
+    focus-window|switch-window|hand-task|relay-message|paste-media|open-app|close-app|mouse-click|mouse-move|right-click|mouse-drag|mouse-scroll|click-button|click-element|type-text|hotkey|chrome|ide-action)
       return 0
       ;;
     *)

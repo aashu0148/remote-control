@@ -48,6 +48,12 @@ if [[ "$ARG1" =~ ^[0-9]+$ ]]; then
       exit 0
     fi
 
+    # Do not trigger blind app activation when the requested window does not exist or belongs to another PID
+    if [[ -n "$RESULT" ]] && echo "$RESULT" | grep -qE '"reason"[[:space:]]*:[[:space:]]*"(window_not_found|window_pid_mismatch|invalid_window_id)"'; then
+      echo "$RESULT"
+      exit "$STATUS"
+    fi
+
     # Second pass: explicit LaunchServices + AppleScript activation then re-raise & verify
     activate_fallback "$PID" "$APP" "$BUNDLE_ID"
     sleep 0.25

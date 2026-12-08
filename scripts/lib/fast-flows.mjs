@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  buildDeliveryVerification,
   extractChatContent,
   messageAlreadyInChat,
   messageNewlyAppearedInChat,
@@ -441,6 +442,10 @@ async function cmdHandTask(args) {
       );
       const sendJson = sendOut ? parseJsonLine(sendOut) : {};
       const ok = Boolean(sendJson.ok && sendJson.verified && sendJson.delivered !== false);
+      const replyText =
+        typeof sendJson.replyText === 'string' && sendJson.replyText.length > 2000
+          ? sendJson.replyText.slice(-2000)
+          : sendJson.replyText || undefined;
       console.log(
         JSON.stringify({
           ok,
@@ -455,6 +460,14 @@ async function cmdHandTask(args) {
           selectedChat: sendJson.selectedChat || undefined,
           switchedFromTab: sendJson.switchedFromTab || undefined,
           availableChats: sendJson.availableChats || undefined,
+          messageCount: sendJson.messageCount,
+          messageAppearedOnce: sendJson.messageAppearedOnce,
+          duplicateDetected: sendJson.duplicateDetected,
+          agentStatus: sendJson.agentStatus,
+          agentWorking: sendJson.agentWorking,
+          chatTail: sendJson.chatTail || undefined,
+          deliveryCheck: sendJson.deliveryCheck || undefined,
+          replyText: ok ? replyText : undefined,
           reason: ok ? undefined : sendJson.reason || undefined,
           window: summarizeWin(win),
           detail: ok ? sendJson.detail || `Delivered task to ${win.app} (${win.title})` : undefined,
@@ -496,6 +509,16 @@ async function cmdHandTask(args) {
           const readJson = readOut ? parseJsonLine(readOut) : {};
           const readChat = extractChatContent(readJson.replyText || '', null, { id: agentKind });
           if (readJson.ok && readJson.verified && messageAlreadyInChat(readChat, message)) {
+            const recoveryCheck = buildDeliveryVerification({
+              afterChat: readChat,
+              afterReadText: readJson.replyText || '',
+              message,
+              alreadyDelivered: true,
+            });
+            const agentStatus = readJson.agentStatus || recoveryCheck.agentStatus;
+            const agentWorking = typeof readJson.agentWorking === 'boolean' ? readJson.agentWorking : recoveryCheck.agentWorking;
+            recoveryCheck.agentStatus = agentStatus;
+            recoveryCheck.agentWorking = agentWorking;
             console.log(
               JSON.stringify({
                 ok: true,
@@ -505,8 +528,15 @@ async function cmdHandTask(args) {
                 newChatOpened,
                 method: 'post_error_chat_verified',
                 selectedChat: readJson.selectedChat || parsed.selectedChat || undefined,
+                messageCount: recoveryCheck.messageCount,
+                messageAppearedOnce: recoveryCheck.messageAppearedOnce,
+                duplicateDetected: recoveryCheck.duplicateDetected,
+                agentStatus,
+                agentWorking,
+                chatTail: recoveryCheck.chatTail,
+                deliveryCheck: recoveryCheck,
                 window: summarizeWin(win),
-                detail: `Message confirmed in ${win.app}${readJson.selectedChat ? ` (chat: "${readJson.selectedChat}")` : ''} after script error — not retrying.`,
+                detail: `Message confirmed in ${win.app}${readJson.selectedChat ? ` (chat: "${readJson.selectedChat}")` : ''} (${recoveryCheck.messageCount}x, agent ${agentStatus}) after script error — not retrying.`,
               }),
             );
             process.exit(0);
@@ -549,6 +579,13 @@ async function cmdHandTask(args) {
   const beforeRaw = message ? await readWindowText() : '';
   const beforeChat = { allNonChromeLines: beforeRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), allNonChromeText: beforeRaw, text: beforeRaw };
   if (message && messageAlreadyInChat(beforeChat, message)) {
+    const deliveryCheck = buildDeliveryVerification({
+      beforeChat,
+      afterChat: beforeChat,
+      afterReadText: beforeRaw,
+      message,
+      alreadyDelivered: true,
+    });
     console.log(
       JSON.stringify({
         ok: true,
@@ -557,8 +594,15 @@ async function cmdHandTask(args) {
         alreadyDelivered: true,
         newChatOpened,
         method: 'already_in_chat',
+        messageCount: deliveryCheck.messageCount,
+        messageAppearedOnce: deliveryCheck.messageAppearedOnce,
+        duplicateDetected: deliveryCheck.duplicateDetected,
+        agentStatus: deliveryCheck.agentStatus,
+        agentWorking: deliveryCheck.agentWorking,
+        chatTail: deliveryCheck.chatTail,
+        deliveryCheck,
         window: summarizeWin(win),
-        detail: `Message is already present in ${win.app} (${win.title}) — skipped resend (already delivered).`,
+        detail: `Message is already present in ${win.app} (${win.title}) (${deliveryCheck.messageCount}x, agent ${deliveryCheck.agentStatus}) — skipped resend (already delivered).`,
       }),
     );
     process.exit(0);
@@ -570,6 +614,15 @@ async function cmdHandTask(args) {
     const relayOut = await runPlatformScript('relay-message', relayArgs, 20000);
     const relayJson = relayOut ? parseJsonLine(relayOut) : {};
     if (relayJson.alreadyDelivered) {
+      const checkRaw = await readWindowText();
+      const checkChat = { allNonChromeLines: checkRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), allNonChromeText: checkRaw, text: checkRaw };
+      const deliveryCheck = buildDeliveryVerification({
+        beforeChat,
+        afterChat: checkChat.text ? checkChat : beforeChat,
+        afterReadText: checkRaw || beforeRaw,
+        message,
+        alreadyDelivered: true,
+      });
       console.log(
         JSON.stringify({
           ok: true,
@@ -578,8 +631,15 @@ async function cmdHandTask(args) {
           alreadyDelivered: true,
           newChatOpened,
           method: 'already_in_chat',
+          messageCount: deliveryCheck.messageCount,
+          messageAppearedOnce: deliveryCheck.messageAppearedOnce,
+          duplicateDetected: deliveryCheck.duplicateDetected,
+          agentStatus: deliveryCheck.agentStatus,
+          agentWorking: deliveryCheck.agentWorking,
+          chatTail: deliveryCheck.chatTail,
+          deliveryCheck,
           window: summarizeWin(win),
-          detail: `Message is already present in ${win.app} (${win.title}) — skipped resend (already delivered).`,
+          detail: `Message is already present in ${win.app} (${win.title}) (${deliveryCheck.messageCount}x, agent ${deliveryCheck.agentStatus}) — skipped resend (already delivered).`,
         }),
       );
       process.exit(0);
@@ -587,12 +647,37 @@ async function cmdHandTask(args) {
 
     const scriptOk = relayJson.sent !== false && !relayJson.refused;
     let verifiedDelivery = scriptOk;
+    let deliveryCheck;
     if (scriptOk && message) {
       await new Promise((r) => setTimeout(r, 450));
-      const afterRaw = await readWindowText();
+      let afterRaw = await readWindowText();
       if (afterRaw.trim()) {
-        const afterChat = { allNonChromeLines: afterRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), allNonChromeText: afterRaw, text: afterRaw };
+        let afterChat = { allNonChromeLines: afterRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), allNonChromeText: afterRaw, text: afterRaw };
         verifiedDelivery = messageNewlyAppearedInChat(beforeChat, afterChat, message);
+        if (verifiedDelivery) {
+          deliveryCheck = buildDeliveryVerification({
+            beforeChat,
+            afterChat,
+            afterReadText: afterRaw,
+            message,
+            alreadyDelivered: false,
+          });
+          if (!deliveryCheck.agentWorking) {
+            await new Promise((r) => setTimeout(r, 800));
+            const refreshedRaw = await readWindowText();
+            if (refreshedRaw.trim()) {
+              afterRaw = refreshedRaw;
+              afterChat = { allNonChromeLines: afterRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), allNonChromeText: afterRaw, text: afterRaw };
+              deliveryCheck = buildDeliveryVerification({
+                beforeChat,
+                afterChat,
+                afterReadText: afterRaw,
+                message,
+                alreadyDelivered: false,
+              });
+            }
+          }
+        }
       } else {
         verifiedDelivery = false;
       }
@@ -605,9 +690,22 @@ async function cmdHandTask(args) {
         delivered: verifiedDelivery,
         newChatOpened,
         method: 'relay-message',
+        ...(deliveryCheck
+          ? {
+              messageCount: deliveryCheck.messageCount,
+              messageAppearedOnce: deliveryCheck.messageAppearedOnce,
+              duplicateDetected: deliveryCheck.duplicateDetected,
+              agentStatus: deliveryCheck.agentStatus,
+              agentWorking: deliveryCheck.agentWorking,
+              chatTail: deliveryCheck.chatTail,
+              deliveryCheck,
+            }
+          : {}),
         reason: verifiedDelivery ? undefined : scriptOk ? 'message_not_seen_in_window' : relayJson.reason || 'relay_failed',
         window: summarizeWin(win),
-        detail: verifiedDelivery ? `Delivered task to ${win.app} (${win.title})` : undefined,
+        detail: verifiedDelivery
+          ? `Delivered task to ${win.app} (${win.title})${deliveryCheck ? ` — verified ${deliveryCheck.messageAppearedOnce ? 'once (1x)' : `${deliveryCheck.messageCount}x`}, agent ${deliveryCheck.agentStatus}.` : ''}`
+          : undefined,
         error: verifiedDelivery
           ? undefined
           : scriptOk
@@ -712,10 +810,27 @@ function listRecipesSync() {
       usage: meta.usage || parseHeader(content, 'usage') || `steward-os.sh recipe run ${slug}`,
       useCount: meta.useCount || 0,
       lastUsedAt: meta.lastUsedAt || null,
+      autoGenerated: meta.autoGenerated ?? (parseHeader(content, 'auto-generated') === 'true' ? true : undefined),
+      occurrences: meta.occurrences,
+      sourceSequence: meta.sourceSequence,
+      status: meta.status || 'healthy',
+      failureCount: meta.failureCount || 0,
+      consecutiveFailures: meta.consecutiveFailures || 0,
+      lastFailedAt: meta.lastFailedAt || null,
+      brokenReason: meta.brokenReason || undefined,
+      repairCount: meta.repairCount || 0,
+      lastRepairedAt: meta.lastRepairedAt || null,
+      repairedFrom: meta.repairedFrom || undefined,
       path: full,
     });
   }
-  return out.sort((a, b) => (b.useCount - a.useCount) || a.name.localeCompare(b.name));
+  return out.sort(
+    (a, b) =>
+      ((a.status === 'broken' ? 1 : 0) - (b.status === 'broken' ? 1 : 0)) ||
+      (b.useCount - a.useCount) ||
+      ((b.occurrences || 0) - (a.occurrences || 0)) ||
+      a.name.localeCompare(b.name),
+  );
 }
 
 async function cmdRecipe(args) {
@@ -854,14 +969,61 @@ async function cmdRecipe(args) {
       console.log(JSON.stringify({ ok: false, error: `Recipe "${rest[0] || ''}" not found.` }));
       process.exit(1);
     }
-    const idx = readRecipeIndex();
-    if (idx.recipes[slug]) {
-      idx.recipes[slug].useCount = (idx.recipes[slug].useCount || 0) + 1;
-      idx.recipes[slug].lastUsedAt = new Date().toISOString();
-      writeRecipeIndex(idx);
-    }
+
+    const scriptContent = fs.readFileSync(filePath, 'utf8');
+    const classifyFailureReason = (content, outputText) => {
+      const hay = String(outputText || '');
+      if (/click_outside_window_bounds|outside target window bounds|moved or resized/i.test(hay)) {
+        return 'window_moved_or_resized';
+      }
+      if (/\b(?:mouse-click|right-click|mouse-move|mouse-drag)\s+\d+(?:\.\d+)?\s+\d+(?:\.\d+)?\b/.test(content)) {
+        return 'fixed_screen_coordinates';
+      }
+      if (/window_not_matched|not found|no open window|missing_target_window|focus_lost|wrong window/i.test(hay)) {
+        return 'target_not_found';
+      }
+      if (/syntax error|command not found|unbound variable|No such file/i.test(hay)) {
+        return 'syntax_or_runtime_error';
+      }
+      return 'action_failed';
+    };
+
+    const detectStructuredFailure = (stdoutText) => {
+      const lines = String(stdoutText || '')
+        .trim()
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith('{') && l.endsWith('}'));
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const obj = JSON.parse(lines[i]);
+          if (
+            obj.ok === false ||
+            obj.refused === true ||
+            obj.clicked === false ||
+            obj.verified === false ||
+            obj.delivered === false ||
+            obj.focused === false
+          ) {
+            return {
+              failed: true,
+              error: obj.error || obj.reason || 'Recipe step returned failure JSON',
+            };
+          }
+          if (obj.ok === true || obj.verified === true || obj.clicked === true) {
+            return { failed: false };
+          }
+        } catch {}
+      }
+      return { failed: false };
+    };
+
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    const appendCap = (buf, chunk) => (buf + chunk).slice(-16384);
+
     const child = spawn('bash', [filePath, ...runArgs], {
-      stdio: 'inherit',
+      stdio: ['inherit', 'pipe', 'pipe'],
       env: {
         ...process.env,
         STEWARD_HOME,
@@ -869,11 +1031,92 @@ async function cmdRecipe(args) {
         OS_SH: OS_DISPATCHER,
       },
     });
-    child.on('close', (code) => process.exit(code ?? 1));
-    child.on('error', (err) => {
-      console.error(err.message);
-      process.exit(1);
+    child.stdout.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      stdoutBuf = appendCap(stdoutBuf, text);
+      process.stdout.write(chunk);
     });
+    child.stderr.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      stderrBuf = appendCap(stderrBuf, text);
+      process.stderr.write(chunk);
+    });
+
+    const finalize = (code, spawnErr = null) => {
+      const nowIso = new Date().toISOString();
+      const jsonCheck = detectStructuredFailure(stdoutBuf);
+      const failed = Boolean(spawnErr) || (code ?? 1) !== 0 || jsonCheck.failed;
+      const idx = readRecipeIndex();
+      const prev = idx.recipes[slug] || {
+        name: slug,
+        description: parseHeader(scriptContent, 'description') || `Recipe ${slug}`,
+        usage: parseHeader(scriptContent, 'usage') || `steward-os.sh recipe run ${slug}`,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        useCount: 0,
+      };
+
+      if (!failed) {
+        idx.recipes[slug] = {
+          ...prev,
+          useCount: (prev.useCount || 0) + 1,
+          lastUsedAt: nowIso,
+          updatedAt: nowIso,
+          status: 'healthy',
+          consecutiveFailures: 0,
+          lastError: undefined,
+          brokenReason: undefined,
+        };
+        writeRecipeIndex(idx);
+        process.exit(0);
+      }
+
+      const combined = `${stderrBuf}\n${stdoutBuf}\n${spawnErr ? spawnErr.message : ''}`.trim();
+      const reason = classifyFailureReason(scriptContent, combined);
+      const errSummary = (
+        spawnErr?.message ||
+        jsonCheck.error ||
+        stderrBuf.trim().split('\n').pop() ||
+        stdoutBuf.trim().split('\n').pop() ||
+        `Recipe exited with code ${code ?? 1}`
+      ).slice(0, 400);
+
+      idx.recipes[slug] = {
+        ...prev,
+        updatedAt: nowIso,
+        status: 'broken',
+        failureCount: (prev.failureCount || 0) + 1,
+        consecutiveFailures: (prev.consecutiveFailures || 0) + 1,
+        lastFailedAt: nowIso,
+        lastError: errSummary,
+        brokenReason: reason,
+      };
+      writeRecipeIndex(idx);
+
+      try {
+        fs.mkdirSync(RECIPES_DIR, { recursive: true });
+        fs.appendFileSync(
+          path.join(RECIPES_DIR, 'failures.jsonl'),
+          JSON.stringify({
+            timestamp: nowIso,
+            slug,
+            args: runArgs,
+            exitCode: code ?? 1,
+            reason,
+            error: errSummary,
+          }) + '\n',
+          'utf8',
+        );
+      } catch {}
+
+      process.stderr.write(
+        `[steward-recipe] Recipe "${slug}" failed (${reason}) and was flagged broken. Fall back to normal steward-os.sh commands immediately to finish the request; background repair/cleanup will run separately.\n`,
+      );
+      process.exit(code && code !== 0 ? code : 1);
+    };
+
+    child.on('close', (code) => finalize(code));
+    child.on('error', (err) => finalize(1, err));
     return;
   }
 
@@ -881,7 +1124,16 @@ async function cmdRecipe(args) {
   process.exit(1);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
+const isDirectMain = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(process.argv[1]) === path.resolve(__filename);
+  }
+})();
+
+if (isDirectMain) {
   const [cmd, ...rest] = process.argv.slice(2);
   if (cmd === 'switch-window') {
     cmdSwitchWindow(rest).catch((err) => {

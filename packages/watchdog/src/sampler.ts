@@ -112,8 +112,8 @@ async function sampleMacMemory(): Promise<{
   const levelNum = Number(pressureOut.trim());
   const freePct = totalMb > 0 ? (freeMb / totalMb) * 100 : 100;
   let pressure: 'green' | 'yellow' | 'red' = 'green';
-  if (levelNum >= 4 || freePct < 8) pressure = 'red';
-  else if (levelNum >= 2 || freePct < 15) pressure = 'yellow';
+  if (levelNum >= 4 || freePct < 5) pressure = 'red';
+  else if (levelNum >= 2 || freePct < 8) pressure = 'yellow';
 
   const swapThrashing = swapTotalMb > 1024 && swapUsedMb / Math.max(1, swapTotalMb) > 0.85 && freePct < 10;
   return { totalMb, freeMb, pressure, swapUsedMb, swapTotalMb, swapThrashing };
@@ -156,8 +156,8 @@ async function sampleLinuxMemory(): Promise<{
     else if (full10 > 5 || some10 > 15) pressure = 'yellow';
   } catch {
     const freePct = totalMb > 0 ? (freeMb / totalMb) * 100 : 100;
-    if (freePct < 8) pressure = 'red';
-    else if (freePct < 15) pressure = 'yellow';
+    if (freePct < 5) pressure = 'red';
+    else if (freePct < 8) pressure = 'yellow';
   }
 
   const freePct = totalMb > 0 ? (freeMb / totalMb) * 100 : 100;

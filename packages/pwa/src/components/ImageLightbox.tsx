@@ -1,6 +1,6 @@
 import React, { useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Download, RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-react';
 
 interface ImageLightboxProps {
   src: string | null;
@@ -138,6 +138,14 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ src, caption, onCl
         >
           <ZoomIn className="w-5 h-5" />
         </button>
+        <a
+          href={src.includes('/api/media/') ? `${src}${src.includes('?') ? '&' : '?'}download=1` : src}
+          download={caption ? caption.replace(/[^a-zA-Z0-9._-]+/g, '_') : 'steward-media'}
+          aria-label="Download image"
+          className="w-11 h-11 rounded-full bg-white/10 active:bg-white/20 flex items-center justify-center text-white"
+        >
+          <Download className="w-5 h-5" />
+        </a>
       </div>
     </div>
   );

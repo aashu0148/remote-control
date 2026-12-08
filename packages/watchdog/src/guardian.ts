@@ -137,10 +137,13 @@ export class MemoryGuardianEngine {
     if (sample.memoryFreePercent < this.cfg.protectFreePercent || sample.swapThrashing) {
       return 'protect';
     }
-    if (sample.memoryFreePercent < this.cfg.actFreePercent || sample.memoryPressure === 'red') {
+    if (
+      sample.memoryFreePercent < this.cfg.actFreePercent ||
+      (sample.memoryPressure === 'red' && sample.memoryFreePercent < this.cfg.warnFreePercent)
+    ) {
       return 'act';
     }
-    if (sample.memoryFreePercent < this.cfg.warnFreePercent || sample.memoryPressure === 'yellow') {
+    if (sample.memoryFreePercent < this.cfg.warnFreePercent) {
       return 'warn';
     }
     const hasHugeProc = sample.processes.some((p) => !p.protected && p.rssMb >= this.cfg.watchProcessMb);
@@ -227,7 +230,7 @@ export class MemoryGuardianEngine {
         ? `Warn: ${sample.memoryFreePercent}% free · asking ${target.name} (${Math.round(target.rssMb)} MB) to reduce memory`
         : `Warn: ${sample.memoryFreePercent}% free`;
       const health = toHostHealth(sample, level, note);
-      if (now - this.lastWarnAt > 30_000) {
+      if (now - this.lastWarnAt > 300_000) {
         this.lastWarnAt = now;
         events.push({
           level,

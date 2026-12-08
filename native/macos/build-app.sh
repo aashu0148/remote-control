@@ -106,9 +106,17 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardHelper.swift" \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
+  -framework IOKit \
   -framework Vision \
   -o "$SCRIPT_DIR/bin/steward-helper"
 cp "$SCRIPT_DIR/bin/steward-helper" "$MACOS_DIR/steward-helper"
+
+echo "==> Building StewardSleepGuard binary..."
+swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardSleepGuard.swift" \
+  -framework Foundation \
+  -framework IOKit \
+  -o "$SCRIPT_DIR/bin/steward-sleep-guard"
+cp "$SCRIPT_DIR/bin/steward-sleep-guard" "$MACOS_DIR/steward-sleep-guard"
 
 echo "==> Building StewardStream (ScreenCaptureKit + VideoToolbox) binary..."
 swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardStream.swift" \
@@ -122,6 +130,15 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardStream.swift" \
   -framework VideoToolbox \
   -o "$SCRIPT_DIR/bin/steward-stream"
 cp "$SCRIPT_DIR/bin/steward-stream" "$MACOS_DIR/steward-stream"
+
+if [[ "${REBUILD_STT:-0}" == "1" ]] || [[ ! -x "$SCRIPT_DIR/bin/steward-stt" ]] || [[ "$SCRIPT_DIR/stt/Sources/StewardSTT/StewardSTTCLI.swift" -nt "$SCRIPT_DIR/bin/steward-stt" ]] || [[ "$SCRIPT_DIR/stt/Package.swift" -nt "$SCRIPT_DIR/bin/steward-stt" ]]; then
+  echo "==> Building StewardSTT (FluidAudio Parakeet + WhisperKit) binary..."
+  (cd "$SCRIPT_DIR/stt" && swift build -c release)
+  cp "$SCRIPT_DIR/stt/.build/release/steward-stt" "$SCRIPT_DIR/bin/steward-stt"
+else
+  echo "==> Reusing up-to-date StewardSTT binary..."
+fi
+cp "$SCRIPT_DIR/bin/steward-stt" "$MACOS_DIR/steward-stt"
 
 SWIFT_EXTRA_FLAGS=()
 HAS_SPARKLE=0
@@ -145,10 +162,11 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardApp.swift" \
   -framework CoreImage \
   -framework Network \
   -framework Security \
+  -framework ServiceManagement \
   ${SWIFT_EXTRA_FLAGS[@]+"${SWIFT_EXTRA_FLAGS[@]}"} \
   -o "$MACOS_DIR/Steward"
 
-chmod +x "$MACOS_DIR/Steward" "$MACOS_DIR/steward-helper" "$MACOS_DIR/steward-stream"
+chmod +x "$MACOS_DIR/Steward" "$MACOS_DIR/steward-helper" "$MACOS_DIR/steward-sleep-guard" "$MACOS_DIR/steward-stream" "$MACOS_DIR/steward-stt"
 
 SPARKLE_PLIST_BLOCK=""
 if [[ "$HAS_SPARKLE" == "1" ]]; then
@@ -236,7 +254,9 @@ if [[ "$SIGN_ID" != "-" ]]; then
     done
   fi
   codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$MACOS_DIR/steward-helper"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$MACOS_DIR/steward-sleep-guard"
   codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$MACOS_DIR/steward-stream"
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$MACOS_DIR/steward-stt"
   codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$SIGN_ID" "$APP_DIR"
 else
   echo "    No Apple Developer certificate accessible; falling back to ad-hoc signature."

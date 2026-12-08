@@ -10,8 +10,13 @@ import type {
   HostHealth,
   IdeActionKind,
   IdeActionResult,
+  KeepAwakeStatus,
+  MediaAttachment,
+  PasskeyListResponse,
+  QueuedChatItem,
   ScheduleItem,
   SkillMetadata,
+  SttStatus,
   StructuredOutput,
   TaskPriority,
   TaskStatus,
@@ -36,6 +41,69 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export function formatPasskeyError(
+  err: unknown,
+  mode: 'login' | 'register',
+  currentHost?: string,
+): string {
+  const host = currentHost || (typeof window !== 'undefined' ? window.location.hostname : '');
+  const hostLabel = host ? ` for ${host}` : '';
+  const name = err instanceof Error ? err.name : '';
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+      ? (err as { code: string }).code
+      : '';
+  const causeName =
+    typeof err === 'object' &&
+    err !== null &&
+    'cause' in err &&
+    (err as { cause?: unknown }).cause instanceof Error
+      ? ((err as { cause: Error }).cause).name
+      : '';
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  const lower = rawMessage.toLowerCase();
+
+  if (
+    name === 'InvalidStateError' ||
+    causeName === 'InvalidStateError' ||
+    code === 'ERROR_AUTHENTICATOR_PREVIOUSLY_REGISTERED'
+  ) {
+    return `A passkey is already saved on this device${hostLabel}.`;
+  }
+
+  if (
+    name === 'SecurityError' ||
+    causeName === 'SecurityError' ||
+    code === 'ERROR_INVALID_DOMAIN' ||
+    code === 'ERROR_INVALID_RP_ID'
+  ) {
+    return 'Passkeys require HTTPS on a domain name (not an IP address).';
+  }
+
+  if (
+    name === 'NotAllowedError' ||
+    causeName === 'NotAllowedError' ||
+    lower.includes('either timed out or was not allowed') ||
+    lower.includes('no passkey')
+  ) {
+    if (mode === 'login') {
+      return `No passkey was found on this device${hostLabel}, or Face ID was cancelled. Unlock with your passcode, then add a passkey in Host → Security.`;
+    }
+    return 'Passkey setup was cancelled or blocked by the browser. Try again from your HTTPS address.';
+  }
+
+  if (name === 'AbortError' || causeName === 'AbortError' || code === 'ERROR_CEREMONY_ABORTED') {
+    return mode === 'login' ? 'Passkey unlock was cancelled.' : 'Passkey setup was cancelled.';
+  }
+
+  if (name === 'NotSupportedError' || causeName === 'NotSupportedError') {
+    return 'This browser or device does not support passkeys here.';
+  }
+
+  const cleaned = rawMessage.replace(/\s*See:\s*https?:\/\/\S+/gi, '').trim();
+  return cleaned || (mode === 'login' ? 'Passkey unlock failed.' : 'Passkey setup failed.');
+}
+
 export const api = {
   authStatus: () => apiFetch<AuthStatus>('/api/auth/status'),
   pair: (code: string, passcode: string) =>
@@ -49,40 +117,93 @@ export const api = {
       body: JSON.stringify({ passcode }),
     }),
   logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+  listPasskeys: () => apiFetch<PasskeyListResponse>('/api/auth/passkeys'),
+  deletePasskey: (id: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/auth/passkeys/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   registerPasskey: async () => {
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      throw new Error('Passkeys require HTTPS (or localhost).');
+    }
+    if (typeof PublicKeyCredential === 'undefined') {
+      throw new Error('This browser does not support passkeys.');
+    }
     const options = await apiFetch<Parameters<typeof startRegistration>[0]['optionsJSON']>(
       '/api/auth/passkey/register/options',
       { method: 'POST' },
     );
-    const attResp = await startRegistration({ optionsJSON: options });
-    return apiFetch<{ verified: boolean }>('/api/auth/passkey/register/verify', {
-      method: 'POST',
-      body: JSON.stringify(attResp),
-    });
+    try {
+      const attResp = await startRegistration({ optionsJSON: options });
+      return await apiFetch<{ verified: boolean; rpId?: string }>('/api/auth/passkey/register/verify', {
+        method: 'POST',
+        body: JSON.stringify(attResp),
+      });
+    } catch (err) {
+      throw new Error(formatPasskeyError(err, 'register'));
+    }
   },
   loginPasskey: async () => {
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      throw new Error('Passkeys require HTTPS (or localhost). Unlock with your passcode instead.');
+    }
+    if (typeof PublicKeyCredential === 'undefined') {
+      throw new Error('This browser does not support passkeys. Unlock with your passcode instead.');
+    }
     const options = await apiFetch<Parameters<typeof startAuthentication>[0]['optionsJSON']>(
       '/api/auth/passkey/auth/options',
       { method: 'POST' },
     );
-    const asseResp = await startAuthentication({ optionsJSON: options });
-    return apiFetch<{ ok: boolean; token: string }>('/api/auth/passkey/auth/verify', {
-      method: 'POST',
-      body: JSON.stringify(asseResp),
-    });
+    try {
+      const asseResp = await startAuthentication({ optionsJSON: options });
+      return await apiFetch<{ ok: boolean; token: string }>('/api/auth/passkey/auth/verify', {
+        method: 'POST',
+        body: JSON.stringify(asseResp),
+      });
+    } catch (err) {
+      throw new Error(formatPasskeyError(err, 'login'));
+    }
   },
   vncCredentials: () => apiFetch<{ hasPassword: boolean; password: string }>('/api/vnc/credentials'),
   snapshot: () =>
     apiFetch<{
       control: ControlStatus;
+      keepAwake?: KeepAwakeStatus;
+      stt?: SttStatus;
       health: HostHealth;
       windows: WindowEntry[];
       screenBounds: { width: number; height: number };
       confirmations: ConfirmationRequest[];
       tasks?: AgentTask[];
       schedules?: ScheduleItem[];
+      chatQueues?: Record<string, QueuedChatItem[]>;
       vncConfigured: boolean;
     }>('/api/snapshot'),
+  getKeepAwake: () => apiFetch<KeepAwakeStatus>('/api/keep-awake'),
+  getStt: () => apiFetch<SttStatus>('/api/stt'),
+  scanStt: () => apiFetch<SttStatus>('/api/stt/scan', { method: 'POST' }),
+  downloadSttModel: (modelId: string) =>
+    apiFetch<SttStatus>('/api/stt/download', { method: 'POST', body: JSON.stringify({ modelId }) }),
+  cancelSttDownload: () => apiFetch<SttStatus>('/api/stt/cancel', { method: 'POST' }),
+  activateSttModel: (modelId: string) =>
+    apiFetch<SttStatus>('/api/stt/activate', { method: 'POST', body: JSON.stringify({ modelId }) }),
+  deleteSttModel: (modelId: string) =>
+    apiFetch<SttStatus>(`/api/stt/models/${encodeURIComponent(modelId)}`, { method: 'DELETE' }),
+  transcribeAudio: async (blob: Blob, mimeType: string) => {
+    const res = await fetch('/api/stt/transcribe', {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: {
+        'Content-Type': mimeType || 'audio/wav',
+        'x-steward-mime': mimeType || 'audio/wav',
+      },
+      body: blob,
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({ error: res.statusText }));
+      throw new Error(errBody.error || `HTTP ${res.status}`);
+    }
+    return res.json() as Promise<{ text: string; durationMs: number; modelId: string; modelName: string }>;
+  },
   refreshWindows: () => apiFetch<{ windows: WindowEntry[] }>('/api/windows?refresh=1'),
   windowOutput: (id: string) => apiFetch<StructuredOutput>(`/api/windows/${encodeURIComponent(id)}/output`),
   focusWindow: (id: string, options?: { captureScreenshot?: boolean; readOutput?: boolean }) =>
@@ -101,6 +222,7 @@ export const api = {
       chatTitle?: string;
       chatIndex?: number;
       message?: string;
+      attachmentIds?: string[];
       captureScreenshot?: boolean;
     },
   ) =>
@@ -108,11 +230,65 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  relayToWindow: (id: string, message: string, liveViewActive = false) =>
+  relayToWindow: (id: string, message: string, liveViewActive = false, attachmentIds?: string[]) =>
     apiFetch<{ delivered: boolean; screenshots?: { beforeUrl?: string; afterUrl?: string } }>(
       `/api/windows/${encodeURIComponent(id)}/relay`,
-      { method: 'POST', body: JSON.stringify({ message, liveViewActive }) },
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          message,
+          liveViewActive,
+          ...(attachmentIds && attachmentIds.length > 0 ? { attachmentIds } : {}),
+        }),
+      },
     ),
+  uploadMedia: async (file: File): Promise<MediaAttachment> => {
+    let width: number | undefined;
+    let height: number | undefined;
+    if (file.type.startsWith('image/') && !/heic|heif/i.test(file.type)) {
+      try {
+        const dims = await new Promise<{ w: number; h: number } | null>((resolve) => {
+          const objUrl = URL.createObjectURL(file);
+          const img = new Image();
+          img.onload = () => {
+            URL.revokeObjectURL(objUrl);
+            resolve(img.naturalWidth > 0 && img.naturalHeight > 0 ? { w: img.naturalWidth, h: img.naturalHeight } : null);
+          };
+          img.onerror = () => {
+            URL.revokeObjectURL(objUrl);
+            resolve(null);
+          };
+          img.src = objUrl;
+        });
+        if (dims) {
+          width = dims.w;
+          height = dims.h;
+        }
+      } catch {
+        // Ignore dimension probe failures
+      }
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': file.type || 'application/octet-stream',
+      'X-Steward-Filename': encodeURIComponent(file.name || 'attachment'),
+    };
+    if (width) headers['X-Steward-Width'] = String(width);
+    if (height) headers['X-Steward-Height'] = String(height);
+
+    const res = await fetch('/api/media/upload', {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+      headers,
+      body: file,
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({ error: res.statusText }));
+      throw new Error(errBody.error || `Upload failed (HTTP ${res.status})`);
+    }
+    return res.json() as Promise<MediaAttachment>;
+  },
   screenshotWindow: (id: string) =>
     apiFetch<{ url: string; filename: string; windowId?: string; app?: string; title?: string; capturedAt?: string }>(
       `/api/windows/${encodeURIComponent(id)}/screenshot`,
@@ -132,7 +308,9 @@ export const api = {
   resume: () => apiFetch<ControlStatus>('/api/control/resume', { method: 'POST' }),
   quitHost: () => apiFetch<ControlStatus>('/api/control/quit', { method: 'POST' }),
   getChat: (channel = 'general') =>
-    apiFetch<{ messages: ChatMessage[]; activeRun?: ChatRunState | null }>(`/api/chat?channel=${encodeURIComponent(channel)}`),
+    apiFetch<{ messages: ChatMessage[]; activeRun?: ChatRunState | null; queue?: QueuedChatItem[] }>(
+      `/api/chat?channel=${encodeURIComponent(channel)}`,
+    ),
   sendChat: (
     message: string,
     channel = 'general',
@@ -143,11 +321,37 @@ export const api = {
       replyToMessageId?: string;
       selectedOptionIds?: string[];
       customAnswer?: string;
+      attachmentIds?: string[];
+      recoveryAction?: 'continue' | 'retry';
     },
   ) =>
-    apiFetch<ChatMessage | { accepted: boolean; userMessage?: ChatMessage }>('/api/chat', {
+    apiFetch<
+      | ChatMessage
+      | {
+          accepted: boolean;
+          queued?: boolean;
+          userMessage?: ChatMessage;
+          queueItem?: QueuedChatItem;
+          queue?: QueuedChatItem[];
+        }
+    >('/api/chat', {
       method: 'POST',
       body: JSON.stringify({ message, channel, liveViewActive, async: runAsync, ...(extra ?? {}) }),
+    }),
+  deleteQueuedChat: (id: string, channel = 'general') =>
+    apiFetch<{ deleted: boolean; channel: string; queue: QueuedChatItem[] }>(
+      `/api/chat/queue/${encodeURIComponent(id)}?channel=${encodeURIComponent(channel)}`,
+      { method: 'DELETE' },
+    ),
+  sendQueuedChatNow: (id: string, channel = 'general') =>
+    apiFetch<{
+      action: 'steered' | 'started';
+      channel: string;
+      userMessage?: ChatMessage;
+      queue: QueuedChatItem[];
+    }>(`/api/chat/queue/${encodeURIComponent(id)}/send-now`, {
+      method: 'POST',
+      body: JSON.stringify({ channel }),
     }),
   cancelChat: (channel = 'general') =>
     apiFetch<{ cancelled: boolean; channel: string }>('/api/chat/cancel', {
@@ -234,6 +438,16 @@ export const api = {
     apiFetch<AgentTask>(`/api/tasks/${encodeURIComponent(id)}/answer`, {
       method: 'POST',
       body: JSON.stringify(answer),
+    }),
+  dismissTaskPrompt: (id: string, body: { pause?: boolean; reason?: string } = {}) =>
+    apiFetch<AgentTask>(`/api/tasks/${encodeURIComponent(id)}/dismiss`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  recheckTask: (id: string) =>
+    apiFetch<AgentTask>(`/api/tasks/${encodeURIComponent(id)}/recheck`, {
+      method: 'POST',
+      body: JSON.stringify({}),
     }),
   deleteTask: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),

@@ -8,6 +8,7 @@ export interface StreamStats {
   tierLabel: string;
   health: 'good' | 'fair' | 'poor';
   txKbps: number;
+  targetBitrateKbps?: number;
   fps: number;
   rttMs: number;
   width: number;
@@ -133,6 +134,7 @@ export class AdaptiveStreamClient {
   private lastPliSentAt = 0;
   private lastRxSeq = 0;
   private lastAckedSeq = -1;
+  private framesSinceAck = 0;
   private lastConfigHex = '';
   private gotFirstFrame = false;
   private reconnectAttempt = 0;
@@ -205,6 +207,7 @@ export class AdaptiveStreamClient {
       if (this.allowH264) codecs.push('h264');
       codecs.push('jpeg');
       this.lastAckedSeq = -1;
+      this.framesSinceAck = 0;
       this.sendJson({
         type: 'hello',
         codecs,
@@ -220,12 +223,13 @@ export class AdaptiveStreamClient {
         this.sendJson({ type: 'pause' });
       }
 
-      // Idle-quiet feedback: only transmits when new frames were actually received
+      // Idle-quiet feedback: only transmits when new frames were actually received.
+      // 150ms interval + burst ACK every 4 frames keeps in-flight counts accurate at 18–24 fps.
       this.feedbackTimer = window.setInterval(() => {
         if (this.lastRxSeq !== this.lastAckedSeq) {
           this.sendFeedback();
         }
-      }, 350);
+      }, 150);
     };
 
     ws.onmessage = (ev) => {
@@ -273,6 +277,8 @@ export class AdaptiveStreamClient {
           backend: typeof msg.backend === 'string' ? msg.backend : undefined,
           tier: typeof msg.tier === 'string' ? msg.tier : this.stats.tier,
           tierLabel: typeof msg.tierLabel === 'string' ? msg.tierLabel : this.stats.tierLabel,
+          targetBitrateKbps:
+            typeof msg.bitrateKbps === 'number' ? msg.bitrateKbps : this.stats.targetBitrateKbps,
         };
         this.onStats(this.stats);
         break;
@@ -289,6 +295,10 @@ export class AdaptiveStreamClient {
               ? msg.health
               : this.stats.health,
           txKbps: typeof msg.txKbps === 'number' ? msg.txKbps : this.stats.txKbps,
+          targetBitrateKbps:
+            typeof msg.targetBitrateKbps === 'number'
+              ? msg.targetBitrateKbps
+              : this.stats.targetBitrateKbps,
           fps: typeof msg.fps === 'number' ? msg.fps : this.stats.fps,
           rttMs: typeof msg.rttMs === 'number' ? msg.rttMs : this.stats.rttMs,
           droppedTotal: typeof msg.droppedTotal === 'number' ? msg.droppedTotal : this.stats.droppedTotal,
@@ -319,6 +329,12 @@ export class AdaptiveStreamClient {
 
     if (seq > this.lastRxSeq || this.lastRxSeq - seq > 1000) {
       this.lastRxSeq = seq;
+    }
+    if ((flags & FLAG_CONFIG) === 0) {
+      this.framesSinceAck += 1;
+      if (this.framesSinceAck >= 4) {
+        this.sendFeedback();
+      }
     }
 
     if ((flags & FLAG_JPEG) !== 0) {
@@ -551,6 +567,7 @@ export class AdaptiveStreamClient {
 
   private sendFeedback(): void {
     this.lastAckedSeq = this.lastRxSeq;
+    this.framesSinceAck = 0;
     this.sendJson({
       type: 'feedback',
       lastSeq: this.lastRxSeq,

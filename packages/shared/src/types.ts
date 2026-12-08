@@ -30,6 +30,117 @@ export const GuardianLevelSchema = z.enum([
 ]);
 export type GuardianLevel = z.infer<typeof GuardianLevelSchema>;
 
+export const ThermalStateSchema = z.enum([
+  'nominal',
+  'fair',
+  'serious',
+  'critical',
+  'unknown',
+]);
+export type ThermalState = z.infer<typeof ThermalStateSchema>;
+
+export const KeepAwakeModeSchema = z.enum([
+  'off',
+  'idle_only',
+  'full',
+  'safety_released',
+]);
+export type KeepAwakeMode = z.infer<typeof KeepAwakeModeSchema>;
+
+export const KeepAwakeWhenSchema = z.enum(['tunnel', 'always', 'control']);
+export type KeepAwakeWhen = z.infer<typeof KeepAwakeWhenSchema>;
+
+export const KeepAwakeSafetyReasonSchema = z.enum([
+  'low_battery',
+  'thermal_lid_closed',
+  'thermal_critical',
+]);
+export type KeepAwakeSafetyReason = z.infer<typeof KeepAwakeSafetyReasonSchema>;
+
+export const KeepAwakeStatusSchema = z.object({
+  enabled: z.boolean(),
+  when: KeepAwakeWhenSchema.default('tunnel'),
+  tunnelActive: z.boolean().default(false),
+  allowLidClosed: z.boolean(),
+  active: z.boolean(),
+  mode: KeepAwakeModeSchema,
+  idleAssertionActive: z.boolean(),
+  lidClosedAssertionActive: z.boolean(),
+  clamshellHelperInstalled: z.boolean(),
+  lidClosed: z.boolean().nullable(),
+  thermalState: ThermalStateSchema,
+  powerSource: z.enum(['ac', 'battery', 'unknown']),
+  batteryPercent: z.number().nullable(),
+  minBatteryPercent: z.number(),
+  safetyReason: KeepAwakeSafetyReasonSchema.nullable(),
+  safetyMessage: z.string().nullable(),
+  lastChangedAt: z.string(),
+  lastError: z.string().nullable().optional(),
+});
+export type KeepAwakeStatus = z.infer<typeof KeepAwakeStatusSchema>;
+
+export const SttEngineSchema = z.enum(['parakeet', 'whisperkit']);
+export type SttEngine = z.infer<typeof SttEngineSchema>;
+
+export const SttModelStateSchema = z.enum([
+  'available',
+  'downloading',
+  'ready',
+  'active',
+  'error',
+]);
+export type SttModelState = z.infer<typeof SttModelStateSchema>;
+
+export const SttModelSourceSchema = z.enum([
+  'steward',
+  'hex',
+  'fluidaudio',
+  'typewhisper',
+  'macparakeet',
+  'superwhisper',
+  'huggingface',
+  'custom',
+]);
+export type SttModelSource = z.infer<typeof SttModelSourceSchema>;
+
+export const SttModelEntrySchema = z.object({
+  id: z.string(),
+  engine: SttEngineSchema,
+  name: z.string(),
+  description: z.string(),
+  languages: z.string(),
+  sizeLabel: z.string(),
+  recommended: z.boolean().default(false),
+  state: SttModelStateSchema,
+  installed: z.boolean(),
+  active: z.boolean(),
+  source: SttModelSourceSchema.nullable().default(null),
+  sourceLabel: z.string().nullable().default(null),
+  localPath: z.string().nullable().default(null),
+  downloadProgress: z.number().min(0).max(1).nullable().default(null),
+  downloadMessage: z.string().nullable().default(null),
+  error: z.string().nullable().default(null),
+  canDelete: z.boolean().default(false),
+});
+export type SttModelEntry = z.infer<typeof SttModelEntrySchema>;
+
+export const SttStatusSchema = z.object({
+  supported: z.boolean(),
+  enabled: z.boolean(),
+  active: z.boolean(),
+  activeModelId: z.string().nullable(),
+  activeModelName: z.string().nullable(),
+  activeModelSource: SttModelSourceSchema.nullable(),
+  activeModelSourceLabel: z.string().nullable(),
+  downloadingModelId: z.string().nullable(),
+  downloadProgress: z.number().min(0).max(1).nullable(),
+  downloadMessage: z.string().nullable(),
+  lastError: z.string().nullable(),
+  removeFillerWords: z.boolean().default(true),
+  models: z.array(SttModelEntrySchema),
+});
+export type SttStatus = z.infer<typeof SttStatusSchema>;
+
 export const WindowBoundsSchema = z.object({
   x: z.number(),
   y: z.number(),
@@ -134,6 +245,19 @@ export const IdeActionKindSchema = z.enum([
 ]);
 export type IdeActionKind = z.infer<typeof IdeActionKindSchema>;
 
+export const IdeDeliveryVerificationSchema = z.object({
+  verified: z.boolean(),
+  messageCount: z.number().int().nonnegative(),
+  occurrencesAdded: z.number().int().nonnegative(),
+  messageAppearedOnce: z.boolean(),
+  duplicateDetected: z.boolean(),
+  agentStatus: z.enum(['working', 'idle', 'unknown']),
+  agentWorking: z.boolean(),
+  agentSignals: z.array(z.string()).default([]),
+  chatTail: z.string().default(''),
+});
+export type IdeDeliveryVerification = z.infer<typeof IdeDeliveryVerificationSchema>;
+
 export const IdeActionResultSchema = z.object({
   ok: z.boolean(),
   verified: z.boolean(),
@@ -150,6 +274,15 @@ export const IdeActionResultSchema = z.object({
   chats: z.array(IdeChatItemSchema).optional(),
   selectedChat: z.string().optional(),
   delivered: z.boolean().optional(),
+  alreadyDelivered: z.boolean().optional(),
+  queued: z.boolean().optional(),
+  messageCount: z.number().int().nonnegative().optional(),
+  messageAppearedOnce: z.boolean().optional(),
+  duplicateDetected: z.boolean().optional(),
+  agentStatus: z.enum(['working', 'idle', 'unknown']).optional(),
+  agentWorking: z.boolean().optional(),
+  chatTail: z.string().optional(),
+  deliveryCheck: IdeDeliveryVerificationSchema.optional(),
   replyText: z.string().optional(),
   screenshotUrl: z.string().optional(),
   output: StructuredOutputSchema.nullable().optional(),
@@ -183,6 +316,8 @@ export const HostHealthSchema = z.object({
   cpuPercent: z.number(),
   powerSource: z.enum(['ac', 'battery', 'unknown']),
   batteryPercent: z.number().nullable(),
+  thermalState: ThermalStateSchema.optional(),
+  lidClosed: z.boolean().nullable().optional(),
   guardianLevel: GuardianLevelSchema,
   guardianNote: z.string().optional(),
   topProcesses: z.array(ProcessMemInfoSchema),
@@ -199,7 +334,7 @@ export const ControlStatusSchema = z.object({
   updatedAt: z.string(),
   updatedBy: z.enum(['host', 'phone', 'system', 'idle']),
   startupState: z.enum(['active', 'paused']),
-  autoYieldOnHumanInput: z.boolean().default(true),
+  autoYieldOnHumanInput: z.boolean().default(false).transform(() => false),
 });
 export type ControlStatus = z.infer<typeof ControlStatusSchema>;
 
@@ -209,6 +344,26 @@ export const ScreenshotPairSchema = z.object({
   capturedAt: z.string(),
 });
 export type ScreenshotPair = z.infer<typeof ScreenshotPairSchema>;
+
+export const MediaKindSchema = z.enum(['image', 'video', 'audio', 'file']);
+export type MediaKind = z.infer<typeof MediaKindSchema>;
+
+export const MediaAttachmentSchema = z.object({
+  id: z.string(),
+  filename: z.string(),
+  originalName: z.string(),
+  mimeType: z.string(),
+  kind: MediaKindSchema,
+  sizeBytes: z.number().int().min(0),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  url: z.string(),
+  localPath: z.string().optional(),
+  caption: z.string().optional(),
+  source: z.enum(['user', 'steward']).default('user'),
+  createdAt: z.string(),
+});
+export type MediaAttachment = z.infer<typeof MediaAttachmentSchema>;
 
 export const AuditEntrySchema = z.object({
   id: z.string(),
@@ -260,12 +415,29 @@ export const ChatRunStateSchema = z.object({
   statusText: z.string(),
   model: z.string().optional(),
   startedAt: z.string(),
+  lastActivityAt: z.string().optional(),
   finishedAt: z.string().optional(),
   durationMs: z.number().optional(),
   trace: z.array(ChatTraceItemSchema),
   streamingMarkdown: z.string().default(''),
 });
 export type ChatRunState = z.infer<typeof ChatRunStateSchema>;
+
+export const QueuedChatItemSchema = z.object({
+  id: z.string(),
+  channel: z.string(),
+  message: z.string(),
+  createdAt: z.string(),
+  taskContextId: z.string().optional(),
+  replyToMessageId: z.string().optional(),
+  selectedOptionIds: z.array(z.string()).optional(),
+  customAnswer: z.string().optional(),
+  attachments: z.array(MediaAttachmentSchema).optional(),
+  attachmentIds: z.array(z.string()).optional(),
+  liveViewActive: z.boolean().optional(),
+  recoveryAction: z.enum(['continue', 'retry']).optional(),
+});
+export type QueuedChatItem = z.infer<typeof QueuedChatItemSchema>;
 
 export const InteractiveOptionSchema = z.object({
   id: z.string(),
@@ -288,6 +460,7 @@ export const InteractivePromptSchema = z.object({
   answered: z.boolean().optional(),
   selectedOptionIds: z.array(z.string()).optional(),
   customAnswer: z.string().optional(),
+  askedAt: z.string().optional(),
   answeredAt: z.string().optional(),
 });
 export type InteractivePrompt = z.infer<typeof InteractivePromptSchema>;
@@ -296,7 +469,7 @@ export const SuggestedActionSchema = z.object({
   id: z.string(),
   label: z.string(),
   prompt: z.string().optional(),
-  kind: z.enum(['prompt', 'delegate', 'view_task', 'run_task', 'focus_window']).default('prompt'),
+  kind: z.enum(['prompt', 'delegate', 'view_task', 'run_task', 'focus_window', 'continue_run', 'retry_run']).default('prompt'),
   taskId: z.string().optional(),
   windowId: z.string().optional(),
 });
@@ -405,6 +578,11 @@ export const AgentTaskSchema = z.object({
   nextPlannedAction: z.string().optional(),
   lastSummary: z.string().optional(),
   lastDecision: z.string().optional(),
+  waitingOnTaskId: z.string().optional(),
+  waitingOnTaskShortId: z.string().optional(),
+  waitingOnReason: z.string().optional(),
+  handoffNote: z.string().optional(),
+  staleNote: z.string().optional(),
   pendingQuestion: InteractivePromptSchema.optional(),
   activity: z.array(TaskActivityEntrySchema).default([]),
   createdAt: z.string(),
@@ -434,6 +612,7 @@ export const ChatMessageSchema = z.object({
   timestamp: z.string(),
   screenshots: ScreenshotPairSchema.optional(),
   screenshotUrl: z.string().optional(),
+  attachments: z.array(MediaAttachmentSchema).optional(),
   confirmationId: z.string().optional(),
   deliveryConfirmed: z.boolean().optional(),
   steps: z.array(z.string()).optional(),
@@ -511,7 +690,7 @@ export const StewardConfigSchema = z.object({
   tlsCertPath: z.string().optional(),
   tlsKeyPath: z.string().optional(),
   startupState: z.enum(['active', 'paused']).default('paused'),
-  autoYieldOnHumanInput: z.boolean().default(true),
+  autoYieldOnHumanInput: z.boolean().default(false).transform(() => false),
   humanIdleResumeSeconds: z.number().default(60),
   pollIntervalMs: z.number().default(2500),
   vncHost: z.string().default('127.0.0.1'),
@@ -526,15 +705,17 @@ export const StewardConfigSchema = z.object({
     extraArgs: z.array(z.string()).default([]),
     env: z.record(z.string()).default({}),
     timeoutMs: z.number().default(180000),
+    maxRunMs: z.number().default(1800000),
+    inputFormat: z.enum(['auto', 'stream-json', 'text']).default('auto'),
   }).default({}),
   guardian: z.object({
     pollIntervalMs: z.number().default(3000),
-    watchFreePercent: z.number().default(25),
+    watchFreePercent: z.number().default(15),
     watchProcessMb: z.number().default(4096),
-    warnFreePercent: z.number().default(15),
-    actFreePercent: z.number().default(8),
-    protectFreePercent: z.number().default(4),
-    recoveryFreePercent: z.number().default(30),
+    warnFreePercent: z.number().default(8),
+    actFreePercent: z.number().default(5),
+    protectFreePercent: z.number().default(3),
+    recoveryFreePercent: z.number().default(20),
     recoveryStableMs: z.number().default(120000),
     protectedProcessPatterns: z.array(z.string()).default([
       'steward',
@@ -576,6 +757,19 @@ export const StewardConfigSchema = z.object({
     maxDimension: z.number().int().min(640).max(3840).default(1600),
     quality: z.number().int().min(40).max(95).default(80),
   }).default({}),
+  keepAwake: z.object({
+    enabled: z.boolean().default(true),
+    when: KeepAwakeWhenSchema.default('tunnel'),
+    allowLidClosed: z.boolean().default(true),
+    minBatteryPercent: z.number().int().min(5).max(50).default(10),
+    releaseOnThermalSeriousLidClosed: z.boolean().default(true),
+  }).default({}),
+  stt: z.object({
+    enabled: z.boolean().default(true),
+    activeModelId: z.string().nullable().default(null),
+    autoDetectExternal: z.boolean().default(true),
+    removeFillerWords: z.boolean().default(true),
+  }).default({}),
   rpId: z.string().default('localhost'),
   rpOrigin: z.string().default('http://localhost:8443'),
 });
@@ -585,17 +779,29 @@ export const WsEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('snapshot'), payload: z.object({
     control: ControlStatusSchema,
     health: HostHealthSchema,
+    keepAwake: KeepAwakeStatusSchema.optional(),
+    stt: SttStatusSchema.optional(),
     windows: z.array(WindowEntrySchema),
     confirmations: z.array(ConfirmationRequestSchema),
     activeRuns: z.array(ChatRunStateSchema).optional(),
+    chatQueues: z.record(z.string(), z.array(QueuedChatItemSchema)).optional(),
     tasks: z.array(AgentTaskSchema).optional(),
     schedules: z.array(ScheduleItemSchema).optional(),
   }) }),
   z.object({ type: z.literal('windows'), payload: z.array(WindowEntrySchema) }),
   z.object({ type: z.literal('health'), payload: HostHealthSchema }),
   z.object({ type: z.literal('control'), payload: ControlStatusSchema }),
+  z.object({ type: z.literal('keep_awake'), payload: KeepAwakeStatusSchema }),
+  z.object({ type: z.literal('stt'), payload: SttStatusSchema }),
   z.object({ type: z.literal('chat_message'), payload: ChatMessageSchema }),
   z.object({ type: z.literal('chat_progress'), payload: ChatRunStateSchema }),
+  z.object({
+    type: z.literal('chat_queue'),
+    payload: z.object({
+      channel: z.string(),
+      items: z.array(QueuedChatItemSchema),
+    }),
+  }),
   z.object({ type: z.literal('tasks'), payload: z.array(AgentTaskSchema) }),
   z.object({ type: z.literal('task_updated'), payload: AgentTaskSchema }),
   z.object({ type: z.literal('schedules'), payload: z.array(ScheduleItemSchema) }),
@@ -607,6 +813,7 @@ export const WsEventSchema = z.discriminatedUnion('type', [
       'agent_finished',
       'agent_error',
       'memory_alert',
+      'keep_awake_safety',
       'confirmation',
       'reminder',
       'review',

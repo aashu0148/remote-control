@@ -4,8 +4,8 @@ export type ThemePreference = 'light' | 'dark' | 'system';
 export type ResolvedTheme = 'light' | 'dark';
 
 export const THEME_STORAGE_KEY = 'steward.theme';
-export const LIGHT_THEME_COLOR = '#f4f6f9';
-export const DARK_THEME_COLOR = '#06080c';
+export const LIGHT_THEME_COLOR = '#f5f6f8';
+export const DARK_THEME_COLOR = '#090b0f';
 
 const listeners = new Set<() => void>();
 let initialized = false;

@@ -38,14 +38,14 @@ export const BottomSheet: React.FC<BottomSheetProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-[430px] mx-auto rounded-t-[28px] bg-white border-t border-x border-slate-200/90 dark:bg-[#11151e] dark:border-white/10 shadow-2xl animate-sheet-up max-h-[88dvh] flex flex-col overflow-hidden">
+      <div className="w-full max-w-[430px] mx-auto rounded-t-[28px] bg-white border-t border-x border-slate-200/80 dark:bg-[#12151c] dark:border-white/[0.08] shadow-2xl animate-sheet-up max-h-[88dvh] flex flex-col overflow-hidden">
         {/* Grab handle */}
         <div className="pt-2.5 pb-1 flex justify-center shrink-0">
           <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-white/20" />
         </div>
 
         {/* Header */}
-        <div className="px-5 pt-2 pb-3 flex items-start justify-between gap-3 border-b border-slate-200/80 dark:border-white/[0.07] shrink-0">
+        <div className="px-5 pt-2 pb-3 flex items-start justify-between gap-3 border-b border-slate-200/60 dark:border-white/[0.06] shrink-0">
           <div className="min-w-0">
             <h3 className="text-[17px] font-semibold text-slate-950 dark:text-white tracking-tight">{title}</h3>
             {subtitle && <p className="text-[13px] text-slate-600 dark:text-slate-400 mt-0.5 leading-snug">{subtitle}</p>}

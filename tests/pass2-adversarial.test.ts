@@ -153,6 +153,7 @@ describe('Pass 2 Adversarial Requirement Verification', () => {
       .set('x-steward-internal-token', host.internalToken)
       .send({ events: [] });
     expect(wdResp.status).toBe(200);
-    expect(wdResp.body.guardianConfig.watchFreePercent).toBe(25);
+    expect(wdResp.body.guardianConfig.watchFreePercent).toBe(15);
+    expect(wdResp.body.guardianConfig.warnFreePercent).toBe(8);
   });
 });

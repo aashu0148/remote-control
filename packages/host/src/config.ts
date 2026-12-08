@@ -17,18 +17,23 @@ export interface StewardPaths {
   contextMemoryPath: string;
   journalDir: string;
   skillsDir: string;
+  recipesDir: string;
   reviewsDir: string;
   auditDir: string;
   auditLogPath: string;
+  chatsDir: string;
   logsDir: string;
   tracesLogPath: string;
   screenshotsDir: string;
+  mediaDir: string;
+  modelsDir: string;
   authPath: string;
   vapidPath: string;
   pushSubsPath: string;
   schedulesPath: string;
   tasksPath: string;
   internalTokenPath: string;
+  controlStatePath: string;
   repoRoot: string;
   scriptsDir: string;
 }
@@ -47,18 +52,23 @@ export function resolveStewardPaths(customHome?: string, customRepoRoot?: string
     contextMemoryPath: path.join(homeDir, 'memory', 'context.md'),
     journalDir: path.join(homeDir, 'journal'),
     skillsDir: path.join(homeDir, 'skills'),
+    recipesDir: path.join(homeDir, 'recipes'),
     reviewsDir: path.join(homeDir, 'reviews'),
     auditDir: path.join(homeDir, 'audit'),
     auditLogPath: path.join(homeDir, 'audit', 'audit.jsonl'),
+    chatsDir: path.join(homeDir, 'chats'),
     logsDir: path.join(homeDir, 'logs'),
     tracesLogPath: path.join(homeDir, 'logs', 'traces.jsonl'),
     screenshotsDir: path.join(homeDir, 'screenshots'),
+    mediaDir: path.join(homeDir, 'media'),
+    modelsDir: path.join(homeDir, 'models'),
     authPath: path.join(homeDir, 'auth.json'),
     vapidPath: path.join(homeDir, 'vapid.json'),
     pushSubsPath: path.join(homeDir, 'push-subscriptions.json'),
     schedulesPath: path.join(homeDir, 'schedules.json'),
     tasksPath: path.join(homeDir, 'tasks.json'),
     internalTokenPath: path.join(homeDir, '.internal-token'),
+    controlStatePath: path.join(homeDir, '.control-runtime.json'),
     repoRoot,
     scriptsDir: path.join(repoRoot, 'scripts'),
   };
@@ -82,10 +92,14 @@ export async function initializeStewardHome(paths: StewardPaths): Promise<{
     fs.mkdir(paths.memoryDir, { recursive: true }),
     fs.mkdir(paths.journalDir, { recursive: true }),
     fs.mkdir(paths.skillsDir, { recursive: true }),
+    fs.mkdir(paths.recipesDir, { recursive: true }),
     fs.mkdir(paths.reviewsDir, { recursive: true }),
     fs.mkdir(paths.auditDir, { recursive: true }),
+    fs.mkdir(paths.chatsDir, { recursive: true }),
     fs.mkdir(paths.logsDir, { recursive: true }),
     fs.mkdir(paths.screenshotsDir, { recursive: true }),
+    fs.mkdir(paths.mediaDir, { recursive: true }),
+    fs.mkdir(paths.modelsDir, { recursive: true }),
   ]);
 
   if (!(await exists(paths.workingMemoryPath))) {
@@ -117,11 +131,14 @@ export async function initializeStewardHome(paths: StewardPaths): Promise<{
       gitignorePath,
       [
         '.internal-token',
+        '.control-runtime.json',
         '.synthetic-activity/',
         'auth.json',
         'vapid.json',
         'push-subscriptions.json',
         'screenshots/',
+        'media/',
+        'models/',
         'audit/',
         'logs/',
       ].join('\n') + '\n',
@@ -147,6 +164,23 @@ export async function initializeStewardHome(paths: StewardPaths): Promise<{
   if (await exists(paths.configPath)) {
     const raw = await fs.readFile(paths.configPath, 'utf8');
     config = StewardConfigSchema.parse(JSON.parse(raw));
+    // Migrate unmodified legacy guardian defaults (25/15/8/4) to quieter thresholds (15/8/5/3)
+    const g = config.guardian;
+    if (
+      g.watchFreePercent === 25 &&
+      g.warnFreePercent === 15 &&
+      g.actFreePercent === 8 &&
+      g.protectFreePercent === 4
+    ) {
+      g.watchFreePercent = 15;
+      g.warnFreePercent = 8;
+      g.actFreePercent = 5;
+      g.protectFreePercent = 3;
+      if (g.recoveryFreePercent === 30) {
+        g.recoveryFreePercent = 20;
+      }
+      await fs.writeFile(paths.configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');
+    }
   } else {
     config = StewardConfigSchema.parse({});
     await fs.writeFile(paths.configPath, JSON.stringify(config, null, 2) + '\n', 'utf8');

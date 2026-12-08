@@ -1,27 +1,23 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
-  Bot,
-  CalendarClock,
   Check,
   CheckCircle2,
   ChevronRight,
   Clock,
-  Layers,
   ListChecks,
-  Loader2,
-  MessageSquare,
+  MoreHorizontal,
   Pause,
   Play,
   Plus,
   RefreshCw,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { api, relativeTimeUntil } from '../api';
 import type { AgentTask, ScheduleItem, TaskPriority, WindowEntry } from '../types';
 import { BottomSheet, ConfirmSheet } from './BottomSheet';
 import { InteractiveQuestionCard } from './InteractiveCards';
+import { TaskPromptActionsSheet, formatStalePromptAge } from './TaskPromptActionsSheet';
 
 interface Props {
   tasks: AgentTask[];
@@ -35,71 +31,26 @@ interface Props {
   onNotify: (title: string, body: string) => void;
 }
 
-type TaskFilter = 'active' | 'attention' | 'scheduled' | 'done' | 'all';
-
-function taskBadge(task: AgentTask) {
-  if (task.isChecking) {
-    return {
-      label: 'Checking…',
-      cls: 'bg-emerald-50 text-emerald-800 border-emerald-300 dark:bg-emerald-500/18 dark:text-emerald-300 dark:border-emerald-500/40',
-      dot: 'bg-emerald-500 animate-pulse',
-    };
-  }
-  switch (task.status) {
-    case 'waiting_user':
-      return {
-        label: 'Needs You',
-        cls: 'bg-amber-100/90 text-amber-900 border-amber-300 dark:bg-amber-500/18 dark:text-amber-300 dark:border-amber-500/40',
-        dot: 'bg-amber-500 animate-pulse',
-      };
-    case 'blocked':
-      return {
-        label: 'Blocked',
-        cls: 'bg-rose-100/90 text-rose-800 border-rose-300 dark:bg-rose-500/18 dark:text-rose-300 dark:border-rose-500/40',
-        dot: 'bg-rose-500',
-      };
-    case 'active':
-      return {
-        label: 'Driving',
-        cls: 'bg-emerald-50 text-emerald-800 border-emerald-300 dark:bg-emerald-500/15 dark:text-emerald-300 dark:border-emerald-500/35',
-        dot: 'bg-emerald-500',
-      };
-    case 'paused':
-      return {
-        label: 'Paused',
-        cls: 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-white/[0.05] dark:text-slate-400 dark:border-white/[0.09]',
-        dot: 'bg-slate-400',
-      };
-    case 'completed':
-      return {
-        label: 'Done',
-        cls: 'bg-sky-50 text-sky-800 border-sky-300 dark:bg-sky-500/15 dark:text-sky-300 dark:border-sky-500/35',
-        dot: 'bg-sky-500',
-      };
-    default:
-      return {
-        label: 'Failed',
-        cls: 'bg-rose-100/90 text-rose-800 border-rose-300 dark:bg-rose-500/18 dark:text-rose-300 dark:border-rose-500/40',
-        dot: 'bg-rose-500',
-      };
-  }
-}
+type TaskTab = 'active' | 'schedule' | 'done';
+type ReminderTimingMode = '15m' | '30m' | '60m' | 'daily18' | 'cron';
 
 export const TasksView: React.FC<Props> = ({
   tasks,
   schedules,
   windows,
   onSelectTask,
-  onDiscussTask,
   onTasksChanged,
   onTaskUpdated,
   onSchedulesChanged,
   onNotify,
 }) => {
-  const [filter, setFilter] = useState<TaskFilter>('active');
+  const [segment, setSegment] = useState<TaskTab>('active');
   const [showCreateSheet, setShowCreateSheet] = useState(false);
+  const [showReminderSheet, setShowReminderSheet] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [activeScheduleSheet, setActiveScheduleSheet] = useState<ScheduleItem | null>(null);
   const [confirmDeleteSched, setConfirmDeleteSched] = useState<ScheduleItem | null>(null);
+  const [promptActionTask, setPromptActionTask] = useState<AgentTask | null>(null);
 
   // Delegate form state
   const [title, setTitle] = useState('');
@@ -113,15 +64,12 @@ export const TasksView: React.FC<Props> = ({
   const [runNowOnCreate, setRunNowOnCreate] = useState(true);
   const [creating, setCreating] = useState(false);
 
-  const counts = useMemo(() => {
-    const active = tasks.filter((t) => t.status !== 'completed' && t.status !== 'failed').length;
-    const attention = tasks.filter((t) => t.status === 'waiting_user' || t.status === 'blocked').length;
-    const done = tasks.filter((t) => t.status === 'completed' || t.status === 'failed').length;
-    const scheduledCount =
-      tasks.filter((t) => t.schedule.enabled && Boolean(t.schedule.nextCheckAt)).length +
-      schedules.filter((s) => s.enabled).length;
-    return { active, attention, done, scheduledCount, all: tasks.length };
-  }, [tasks, schedules]);
+  // Reminder form state (unified from old System -> Timers)
+  const [remLabel, setRemLabel] = useState('');
+  const [remPrompt, setRemPrompt] = useState('');
+  const [remTiming, setRemTiming] = useState<ReminderTimingMode>('30m');
+  const [remCron, setRemCron] = useState('0 18 * * *');
+  const [savingRem, setSavingRem] = useState(false);
 
   const sortedTasks = useMemo(() => {
     const rank = (t: AgentTask) => {
@@ -140,41 +88,47 @@ export const TasksView: React.FC<Props> = ({
     });
   }, [tasks]);
 
-  const visibleTasks = useMemo(() => {
-    switch (filter) {
-      case 'active':
-        return sortedTasks.filter((t) => t.status !== 'completed' && t.status !== 'failed');
-      case 'attention':
-        return sortedTasks.filter((t) => t.status === 'waiting_user' || t.status === 'blocked');
-      case 'done':
-        return sortedTasks.filter((t) => t.status === 'completed' || t.status === 'failed');
-      case 'scheduled':
-        return sortedTasks.filter((t) => t.schedule.enabled && t.status !== 'completed' && t.status !== 'failed');
-      default:
-        return sortedTasks;
-    }
-  }, [sortedTasks, filter]);
+  const activeTasks = useMemo(
+    () => sortedTasks.filter((t) => t.status !== 'completed' && t.status !== 'failed'),
+    [sortedTasks],
+  );
+  const needsYouTasks = useMemo(
+    () => activeTasks.filter((t) => t.status === 'waiting_user' || t.status === 'blocked'),
+    [activeTasks],
+  );
+  const autonomousTasks = useMemo(
+    () => activeTasks.filter((t) => t.status !== 'waiting_user' && t.status !== 'blocked'),
+    [activeTasks],
+  );
+  const doneTasks = useMemo(
+    () => sortedTasks.filter((t) => t.status === 'completed' || t.status === 'failed'),
+    [sortedTasks],
+  );
 
   const upcomingChecks = useMemo(() => {
     const entries: Array<{
       id: string;
       kind: 'task' | 'schedule';
       label: string;
-      shortId?: string;
-      windowApp?: string;
+      subtitle: string;
       nextAt: string;
       task?: AgentTask;
       schedule?: ScheduleItem;
     }> = [];
 
-    for (const t of tasks) {
-      if (t.schedule.enabled && t.schedule.nextCheckAt && t.status !== 'completed' && t.status !== 'failed') {
+    for (const t of activeTasks) {
+      if (t.schedule.enabled && t.schedule.nextCheckAt) {
+        const cadence =
+          t.schedule.mode === 'interval'
+            ? `Every ${t.schedule.intervalMinutes ?? 10}m`
+            : t.schedule.mode === 'cron' && t.schedule.cron
+              ? `Cron ${t.schedule.cron}`
+              : 'Scheduled';
         entries.push({
           id: `t_${t.id}`,
           kind: 'task',
           label: t.title,
-          shortId: t.shortId,
-          windowApp: t.windowApp,
+          subtitle: `${cadence}${t.windowApp ? ` · ${t.windowApp}` : ''}`,
           nextAt: t.schedule.nextCheckAt,
           task: t,
         });
@@ -187,6 +141,7 @@ export const TasksView: React.FC<Props> = ({
           id: `s_${s.id}`,
           kind: 'schedule',
           label: s.label,
+          subtitle: s.prompt,
           nextAt: next,
           schedule: s,
         });
@@ -194,7 +149,9 @@ export const TasksView: React.FC<Props> = ({
     }
     entries.sort((a, b) => new Date(a.nextAt).getTime() - new Date(b.nextAt).getTime());
     return entries;
-  }, [tasks, schedules]);
+  }, [activeTasks, schedules]);
+
+  const pausedSchedules = useMemo(() => schedules.filter((s) => !s.enabled), [schedules]);
 
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -225,7 +182,7 @@ export const TasksView: React.FC<Props> = ({
       setObjective('');
       setCriteriaText('');
       setWindowId('');
-      onNotify('Task Delegated', `Steward took ownership of #${created.shortId}: ${created.title}`);
+      onNotify('Task Delegated', `Steward took ownership of ${created.title}`);
     } catch (err) {
       onNotify('Delegation Failed', err instanceof Error ? err.message : 'Could not create task');
     } finally {
@@ -233,30 +190,30 @@ export const TasksView: React.FC<Props> = ({
     }
   };
 
-  const handleQuickTogglePause = async (e: React.MouseEvent, task: AgentTask) => {
-    e.stopPropagation();
-    setBusyId(task.id);
+  const handleCreateReminder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!remLabel.trim() || !remPrompt.trim()) return;
+    setSavingRem(true);
     try {
-      const updated = task.status === 'paused' ? await api.resumeTask(task.id) : await api.pauseTask(task.id);
-      onTaskUpdated(updated);
+      const isCron = remTiming === 'daily18' || remTiming === 'cron';
+      const minutesOffset = remTiming === '15m' ? 15 : remTiming === '60m' ? 60 : 30;
+      const cronValue = remTiming === 'daily18' ? '0 18 * * *' : remCron.trim();
+      const created = await api.addSchedule({
+        label: remLabel.trim(),
+        prompt: remPrompt.trim(),
+        kind: isCron ? 'cron' : 'once',
+        cron: isCron ? cronValue : undefined,
+        runAt: isCron ? undefined : new Date(Date.now() + minutesOffset * 60_000).toISOString(),
+      });
+      onSchedulesChanged([created, ...schedules]);
+      setRemLabel('');
+      setRemPrompt('');
+      setShowReminderSheet(false);
+      onNotify('Reminder Added', `Scheduled "${created.label}"`);
     } catch (err) {
-      onNotify('Error', err instanceof Error ? err.message : 'Failed to update task');
+      onNotify('Schedule Failed', err instanceof Error ? err.message : 'Could not add reminder');
     } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleQuickRunNow = async (e: React.MouseEvent, task: AgentTask) => {
-    e.stopPropagation();
-    setBusyId(task.id);
-    try {
-      const res = await api.runTaskNow(task.id);
-      onTaskUpdated(res.task);
-      onNotify('Check Started', `Inspecting #${task.shortId} now`);
-    } catch (err) {
-      onNotify('Check Failed', err instanceof Error ? err.message : 'Could not start check');
-    } finally {
-      setBusyId(null);
+      setSavingRem(false);
     }
   };
 
@@ -272,7 +229,7 @@ export const TasksView: React.FC<Props> = ({
         runImmediately: true,
       });
       onTaskUpdated(updated);
-      onNotify('Decision Applied', `Resumed #${task.shortId} with your choice`);
+      onNotify('Decision Applied', `Resumed ${task.title}`);
     } catch (err) {
       onNotify('Error', err instanceof Error ? err.message : 'Could not submit answer');
     } finally {
@@ -286,7 +243,7 @@ export const TasksView: React.FC<Props> = ({
       const updated = await api.updateSchedule(sched.id, { enabled: !sched.enabled });
       onSchedulesChanged(schedules.map((s) => (s.id === updated.id ? updated : s)));
     } catch (err) {
-      onNotify('Error', err instanceof Error ? err.message : 'Failed to toggle schedule');
+      onNotify('Error', err instanceof Error ? err.message : 'Failed to update schedule');
     } finally {
       setBusyId(null);
     }
@@ -320,440 +277,487 @@ export const TasksView: React.FC<Props> = ({
   };
 
   return (
-    <div className="flex-1 min-h-0 scroll-y-touch px-4 pt-3.5 pb-6 space-y-4">
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2">
-        <div className="min-w-0">
-          <h2 className="text-[20px] font-bold tracking-tight text-slate-950 dark:text-white">Tasks</h2>
-          <p className="text-[13px] text-slate-600 dark:text-slate-400">
-            {counts.attention > 0 ? (
-              <span className="text-amber-700 dark:text-amber-300 font-medium">
-                {counts.attention} need your attention
-              </span>
-            ) : (
-              <span>
-                {counts.active} owned {counts.active === 1 ? 'objective' : 'objectives'}
-              </span>
-            )}
-          </p>
+    <div className="flex-1 min-h-0 flex flex-col">
+      {/* Header + Clean 3-Way Segmented Control */}
+      <div className="shrink-0 px-4 pt-1 pb-3 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-[22px] font-bold tracking-tight text-slate-950 dark:text-[#f4f6fa]">Tasks</h2>
+          <button
+            type="button"
+            onClick={() => (segment === 'schedule' ? setShowReminderSheet(true) : setShowCreateSheet(true))}
+            className="h-11 px-4 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[13.5px] flex items-center gap-1.5 shrink-0 transition active:scale-95"
+          >
+            <Plus className="w-4 h-4" />
+            <span>{segment === 'schedule' ? 'Reminder' : 'New'}</span>
+          </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowCreateSheet(true)}
-          className="h-11 px-3.5 rounded-xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[14px] flex items-center gap-1.5 shrink-0 transition active:scale-[0.98]"
+        <div
+          role="tablist"
+          aria-label="Task views"
+          className="grid grid-cols-3 gap-1 p-1 rounded-[14px] bg-[#e8ecf1] dark:bg-[#151922]"
         >
-          <Plus className="w-4 h-4" />
-          <span>Delegate</span>
-        </button>
+          {(
+            [
+              { id: 'active' as TaskTab, label: 'Active', count: activeTasks.length },
+              { id: 'schedule' as TaskTab, label: 'Schedule', count: upcomingChecks.length },
+              { id: 'done' as TaskTab, label: 'Done', count: doneTasks.length },
+            ] as const
+          ).map((item) => {
+            const active = segment === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSegment(item.id)}
+                className={`min-h-[40px] rounded-[10px] text-[13px] font-semibold flex items-center justify-center gap-1.5 transition ${
+                  active
+                    ? 'bg-white text-slate-950 shadow-xs dark:bg-[#232938] dark:text-[#f4f6fa] dark:shadow-none'
+                    : 'text-slate-600 dark:text-[#9ba3b4]'
+                }`}
+              >
+                <span>{item.label}</span>
+                {item.count > 0 && (
+                  <span className="text-[12px] opacity-70 tabular-nums">{item.count}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
-      {/* Filter Pills */}
-      <div className="flex items-center gap-2 overflow-x-auto no-scrollbar -mx-4 px-4">
-        {(
-          [
-            { id: 'active' as TaskFilter, label: 'Active', count: counts.active },
-            { id: 'attention' as TaskFilter, label: 'Needs You', count: counts.attention },
-            { id: 'scheduled' as TaskFilter, label: 'Upcoming', count: counts.scheduledCount },
-            { id: 'done' as TaskFilter, label: 'Done', count: counts.done },
-            { id: 'all' as TaskFilter, label: 'All', count: counts.all },
-          ] as const
-        ).map((chip) => {
-          const active = filter === chip.id;
-          const warn = chip.id === 'attention' && chip.count > 0;
-          return (
-            <button
-              key={chip.id}
-              type="button"
-              onClick={() => setFilter(chip.id)}
-              className={`min-h-[44px] px-3.5 rounded-full text-[13px] font-medium shrink-0 border flex items-center gap-1.5 transition ${
-                active
-                  ? warn
-                    ? 'bg-amber-100 border-amber-400 text-amber-900 dark:bg-amber-500/20 dark:border-amber-500/50 dark:text-amber-200'
-                    : 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/20 dark:border-emerald-500/45 dark:text-emerald-200'
-                  : 'bg-white border-slate-200/90 text-slate-600 active:bg-slate-100 dark:bg-[#0f131a] dark:border-white/[0.08] dark:text-slate-400 dark:active:bg-[#161b24]'
-              }`}
-            >
-              <span>{chip.label}</span>
-              <span className="text-[12px] opacity-75 tabular-nums">{chip.count}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Upcoming Scheduled Checks Timeline (shown in Upcoming tab, or compact preview when active checks exist) */}
-      {filter === 'scheduled' && (
-        <section className="space-y-2.5">
-          <div className="text-[12px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-            <CalendarClock className="w-3.5 h-3.5" />
-            <span>Scheduled Checks & Timers ({upcomingChecks.length})</span>
-          </div>
-
-          {upcomingChecks.length === 0 && schedules.length === 0 ? (
-            <div className="rounded-2xl bg-white border border-slate-200/90 dark:bg-[#0f131a] dark:border-white/[0.08] p-5 text-center text-[13px] text-slate-600 dark:text-slate-400">
-              No upcoming scheduled checks. Delegate an objective or ask Steward in Chat to schedule recurring checks.
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {upcomingChecks.map((u) => (
-                <div
-                  key={u.id}
-                  onClick={() => u.task && onSelectTask(u.task)}
-                  className="rounded-2xl bg-white border border-slate-200/90 dark:bg-[#0f131a] dark:border-white/[0.08] p-3.5 flex items-center justify-between gap-2.5"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      {u.shortId ? (
-                        <span className="px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 text-[11px] font-bold tabular-nums">
-                          #{u.shortId}
-                        </span>
-                      ) : (
-                        <span className="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 dark:bg-white/[0.07] dark:text-slate-300 text-[11px] font-semibold">
-                          Timer
-                        </span>
-                      )}
-                      <span className="text-[14px] font-semibold text-slate-950 dark:text-white truncate">
-                        {u.label}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 text-[12px] text-slate-600 dark:text-slate-400 mt-1">
-                      <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-medium tabular-nums">
-                        <Clock className="w-3.5 h-3.5" />
-                        {relativeTimeUntil(u.nextAt)}
-                      </span>
-                      {u.windowApp && (
-                        <span className="inline-flex items-center gap-1 truncate">
-                          <Bot className="w-3.5 h-3.5" />
-                          {u.windowApp}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  {u.task && (
-                    <button
-                      type="button"
-                      disabled={busyId === u.task.id || u.task.isChecking}
-                      onClick={(e) => void handleQuickRunNow(e, u.task!)}
-                      className="h-11 px-3 rounded-xl bg-slate-100 active:bg-slate-200 text-slate-800 dark:bg-white/[0.06] dark:active:bg-white/[0.12] dark:text-slate-200 text-[13px] font-semibold shrink-0"
-                    >
-                      Run
-                    </button>
-                  )}
-                  {u.schedule && (
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        disabled={busyId === u.schedule.id}
-                        onClick={() => void handleRunScheduleNow(u.schedule!)}
-                        aria-label="Run schedule now"
-                        className="w-11 h-11 rounded-xl bg-slate-100 active:bg-slate-200 text-slate-700 dark:bg-white/[0.06] dark:text-slate-200 flex items-center justify-center"
-                      >
-                        <RefreshCw className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busyId === u.schedule.id}
-                        onClick={() => void handleToggleSchedule(u.schedule!)}
-                        aria-label="Pause schedule"
-                        className="w-11 h-11 rounded-xl bg-slate-100 active:bg-slate-200 text-slate-700 dark:bg-white/[0.06] dark:text-slate-200 flex items-center justify-center"
-                      >
-                        <Pause className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteSched(u.schedule!)}
-                        aria-label="Delete schedule"
-                        className="w-11 h-11 rounded-xl bg-rose-50 active:bg-rose-100 text-rose-600 dark:bg-rose-500/12 dark:text-rose-400 flex items-center justify-center"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  )}
+      {/* Scrollable Tab Content */}
+      <div className="flex-1 min-h-0 scroll-y-touch px-4 pb-6 space-y-5">
+        {segment === 'active' && (
+          <>
+            {activeTasks.length === 0 ? (
+              <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] px-5 py-10 text-center space-y-3">
+                <div className="w-12 h-12 rounded-2xl bg-[#f5f6f8] dark:bg-[#181c26] text-emerald-600 dark:text-emerald-400 mx-auto flex items-center justify-center">
+                  <ListChecks className="w-6 h-6" />
                 </div>
-              ))}
-
-              {/* Paused standalone schedules */}
-              {schedules
-                .filter((s) => !s.enabled)
-                .map((s) => (
-                  <div
-                    key={s.id}
-                    className="rounded-2xl bg-slate-50 border border-slate-200/80 dark:bg-[#0c1017] dark:border-white/[0.06] p-3.5 flex items-center justify-between gap-2 opacity-80"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-[14px] font-medium text-slate-700 dark:text-slate-300 truncate">{s.label}</div>
-                      <div className="text-[12px] text-slate-500 mt-0.5">Paused · {s.cron || 'One-shot'}</div>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleSchedule(s)}
-                        aria-label="Resume schedule"
-                        className="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300 flex items-center justify-center"
-                      >
-                        <Play className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteSched(s)}
-                        aria-label="Delete schedule"
-                        className="w-11 h-11 rounded-xl bg-rose-50 text-rose-600 dark:bg-rose-500/12 dark:text-rose-400 flex items-center justify-center"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Task Cards List */}
-      {filter !== 'scheduled' && (
-        <>
-          {visibleTasks.length === 0 ? (
-            <div className="rounded-2xl bg-white border border-slate-200/90 dark:bg-[#0f131a] dark:border-white/[0.08] p-6 text-center space-y-3">
-              <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-700 dark:bg-emerald-500/12 dark:border-emerald-500/30 dark:text-emerald-400 mx-auto flex items-center justify-center">
-                <ListChecks className="w-6 h-6" />
-              </div>
-              <div className="space-y-1">
-                <div className="text-[16px] font-bold text-slate-950 dark:text-white">
-                  {filter === 'attention'
-                    ? 'Nothing blocked right now'
-                    : filter === 'done'
-                      ? 'No completed tasks yet'
-                      : 'Delegate work to Steward'}
+                <div className="text-[16px] font-semibold text-slate-950 dark:text-white">
+                  Delegate work to Steward
                 </div>
-                <p className="text-[13px] text-slate-600 dark:text-slate-400 leading-relaxed">
-                  {filter === 'attention'
-                    ? 'Steward is driving active objectives autonomously without blockers.'
-                    : 'Hand off an objective like "Keep working on this game design until complete." Steward will check progress, instruct coding windows, and iterate until done.'}
+                <p className="text-[13.5px] text-slate-500 dark:text-[#9ba3b4] leading-relaxed max-w-[260px] mx-auto">
+                  Hand off an objective and Steward will monitor your coding windows, guide progress, and check in until it is done.
                 </p>
-              </div>
-              {filter !== 'attention' && filter !== 'done' && (
                 <button
                   type="button"
                   onClick={() => setShowCreateSheet(true)}
-                  className="h-11 px-5 rounded-xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:text-slate-950 font-semibold text-[14px] inline-flex items-center gap-1.5"
+                  className="h-11 px-5 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:text-slate-950 font-semibold text-[14px] inline-flex items-center gap-1.5"
                 >
-                  <Sparkles className="w-4 h-4" />
-                  <span>Delegate Objective</span>
+                  <Plus className="w-4 h-4" />
+                  <span>New Objective</span>
                 </button>
+              </div>
+            ) : (
+              <>
+                {/* Tasks Needing Your Input */}
+                {needsYouTasks.length > 0 && (
+                  <section className="space-y-2.5">
+                    <div className="px-1 text-[13px] font-semibold text-amber-700 dark:text-amber-400">
+                      Needs Your Choice · {needsYouTasks.length}
+                    </div>
+                    {needsYouTasks.map((t) => {
+                      const staleAge = formatStalePromptAge(t.pendingQuestion?.askedAt ?? t.updatedAt);
+                      return (
+                      <div
+                        key={t.id}
+                        onClick={() => onSelectTask(t)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            onSelectTask(t);
+                          }
+                        }}
+                        className="rounded-[18px] bg-amber-50/90 border border-amber-300/80 dark:bg-amber-500/[0.09] dark:border-amber-500/28 p-4 space-y-2.5 transition"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 flex-wrap text-[12px] min-w-0">
+                            <span className="font-semibold text-amber-700 dark:text-amber-400">
+                              {t.status === 'blocked' ? 'Blocked' : 'Waiting on You'}
+                            </span>
+                            {staleAge && (
+                              <span className="text-amber-800/75 dark:text-amber-300/75">· {staleAge}</span>
+                            )}
+                            <span className="text-slate-500 dark:text-[#9ba3b4] tabular-nums">
+                              · {t.progress}%{t.windowApp ? ` · ${t.windowApp}` : ''}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setPromptActionTask(t);
+                            }}
+                            aria-label={`Prompt actions for ${t.title}`}
+                            className="w-11 h-11 -mr-2 -my-2.5 rounded-xl flex items-center justify-center text-amber-800/75 active:bg-amber-200/60 dark:text-amber-300/80 dark:active:bg-amber-500/20 shrink-0 transition"
+                          >
+                            <MoreHorizontal className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[15.5px] font-semibold text-slate-950 dark:text-[#f4f6fa] leading-snug">
+                              {t.title}
+                            </div>
+                            {t.staleNote && (
+                              <div className="text-[12.5px] text-amber-800 dark:text-amber-300/90 mt-0.5 leading-snug">
+                                {t.staleNote}
+                              </div>
+                            )}
+                          </div>
+                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0 mt-1" />
+                        </div>
+
+                        {t.currentBlocker && (
+                          <div className="rounded-xl bg-rose-50 border border-rose-200 dark:bg-rose-500/12 dark:border-rose-500/30 px-3 py-2 flex items-start gap-2 text-[13px] text-rose-800 dark:text-rose-200">
+                            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                            <span className="leading-snug">{t.currentBlocker}</span>
+                          </div>
+                        )}
+
+                        {t.pendingQuestion && !t.pendingQuestion.answered && (
+                          <div onClick={(e) => e.stopPropagation()} className="space-y-2.5 pt-0.5">
+                            {!t.pendingQuestion.multiSelect &&
+                            t.pendingQuestion.options.length > 0 &&
+                            t.pendingQuestion.options.length <= 2 ? (
+                              <>
+                                <div className="text-[14px] text-slate-800 dark:text-slate-200 leading-snug">
+                                  {t.pendingQuestion.question}
+                                </div>
+                                <div className="grid grid-cols-2 gap-2">
+                                  {t.pendingQuestion.options.map((opt, idx) => {
+                                    const primary = opt.recommended || idx === 0;
+                                    return (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        disabled={busyId === t.id}
+                                        onClick={() =>
+                                          void handleAnswerInline(t, {
+                                            selectedOptionIds: [opt.id],
+                                            displayText: opt.label,
+                                          })
+                                        }
+                                        className={`h-11 px-3 rounded-xl font-semibold text-[13.5px] truncate transition active:scale-[0.98] disabled:opacity-50 ${
+                                          primary
+                                            ? 'bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950'
+                                            : 'bg-white border border-slate-200/80 active:bg-slate-100 text-slate-900 dark:bg-[#181c26] dark:border-white/[0.08] dark:text-[#f4f6fa]'
+                                        }`}
+                                      >
+                                        {opt.label}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </>
+                            ) : (
+                              <InteractiveQuestionCard
+                                prompt={t.pendingQuestion}
+                                disabled={busyId === t.id}
+                                embedded
+                                onSubmitAnswer={(p) => void handleAnswerInline(t, p)}
+                              />
+                            )}
+                          </div>
+                        )}
+                      </div>
+                      );
+                    })}
+                  </section>
+                )}
+
+                {/* Running Autonomously / Paused — Clean Hairline Grouped Rows */}
+                {autonomousTasks.length > 0 && (
+                  <section className="space-y-2">
+                    <div className="px-1 text-[13px] font-semibold text-slate-500 dark:text-[#9ba3b4]">
+                      Running Autonomously
+                    </div>
+                    <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] divide-y divide-slate-200/60 dark:divide-white/[0.06] overflow-hidden">
+                      {autonomousTasks.map((t) => {
+                        const isPaused = t.status === 'paused';
+                        const isWaitingOnSibling = Boolean(t.waitingOnTaskShortId);
+                        const statusSummary = t.isChecking
+                          ? `Checking now${t.windowApp ? ` · ${t.windowApp}` : ''}`
+                          : isWaitingOnSibling
+                            ? `Waiting on ${t.waitingOnTaskShortId}${t.waitingOnReason ? ` · ${t.waitingOnReason}` : ''} · Resumes automatically`
+                            : t.lastSummary || (isPaused ? 'Paused' : t.nextPlannedAction || 'Monitoring progress');
+
+                        return (
+                          <button
+                            key={t.id}
+                            type="button"
+                            onClick={() => onSelectTask(t)}
+                            className="w-full px-4 py-3.5 text-left space-y-2 active:bg-slate-100/80 dark:active:bg-[#1a1f2b] transition"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span
+                                  className={`w-2 h-2 rounded-full shrink-0 ${
+                                    t.isChecking
+                                      ? 'bg-emerald-500 live-pulse-dot'
+                                      : isWaitingOnSibling
+                                        ? 'bg-amber-500'
+                                        : isPaused
+                                          ? 'bg-slate-400 dark:bg-slate-500'
+                                          : 'bg-emerald-500'
+                                  }`}
+                                />
+                                <span className="text-[15px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
+                                  {t.title}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <span
+                                  className={`text-[13px] font-semibold tabular-nums ${
+                                    t.isChecking
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : 'text-slate-500 dark:text-[#9ba3b4]'
+                                  }`}
+                                >
+                                  {t.progress}%
+                                </span>
+                                <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365]" />
+                              </div>
+                            </div>
+
+                            <div
+                              className={`text-[13px] truncate ${
+                                isWaitingOnSibling
+                                  ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                  : 'text-slate-600 dark:text-[#9ba3b4]'
+                              }`}
+                            >
+                              {statusSummary}
+                            </div>
+
+                            <div className="flex items-center gap-3">
+                              <div className="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-[#1e2330] overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-all ${
+                                    isPaused
+                                      ? 'bg-slate-400 dark:bg-slate-500'
+                                      : isWaitingOnSibling
+                                        ? 'bg-amber-500'
+                                        : 'bg-emerald-500'
+                                  }`}
+                                  style={{ width: `${Math.max(4, t.progress)}%` }}
+                                />
+                              </div>
+                              <span className="text-[12px] text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
+                                {isPaused
+                                  ? 'Paused'
+                                  : isWaitingOnSibling
+                                    ? `Waiting on ${t.waitingOnTaskShortId}`
+                                    : t.schedule.nextCheckAt
+                                      ? `Next ${relativeTimeUntil(t.schedule.nextCheckAt)}`
+                                      : t.windowApp || t.shortId}
+                              </span>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+              </>
+            )}
+          </>
+        )}
+
+        {/* Unified Schedule Tab */}
+        {segment === 'schedule' && (
+          <section className="space-y-4">
+            <div className="space-y-2">
+              <div className="px-1 text-[13px] font-semibold text-slate-500 dark:text-[#9ba3b4]">
+                Upcoming Checks &amp; Reminders
+              </div>
+
+              {upcomingChecks.length === 0 ? (
+                <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] p-6 text-center space-y-2">
+                  <div className="text-[15px] font-semibold text-slate-900 dark:text-white">
+                    Nothing scheduled
+                  </div>
+                  <p className="text-[13px] text-slate-500 dark:text-[#9ba3b4]">
+                    Add a reminder or delegate a task to schedule automatic check-ins.
+                  </p>
+                </div>
+              ) : (
+                <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] divide-y divide-slate-200/60 dark:divide-white/[0.06] overflow-hidden">
+                  {upcomingChecks.map((u) => (
+                    <div
+                      key={u.id}
+                      onClick={() => u.task && onSelectTask(u.task)}
+                      className={`px-4 py-3.5 flex items-center justify-between gap-3 ${
+                        u.task ? 'cursor-pointer active:bg-slate-100/80 dark:active:bg-[#1a1f2b]' : ''
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[15px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
+                          {u.label}
+                        </div>
+                        <div className="text-[12.5px] text-slate-500 dark:text-[#9ba3b4] truncate mt-0.5">
+                          {u.subtitle}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[12.5px] font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums flex items-center gap-1">
+                          <Clock className="w-3.5 h-3.5" />
+                          <span>{relativeTimeUntil(u.nextAt)}</span>
+                        </span>
+                        {u.schedule && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setActiveScheduleSheet(u.schedule!);
+                            }}
+                            aria-label={`Actions for ${u.label}`}
+                            className="w-11 h-11 -mr-2 rounded-xl text-slate-400 active:bg-slate-200/70 dark:text-[#687182] dark:active:bg-white/[0.06] flex items-center justify-center"
+                          >
+                            <MoreHorizontal className="w-5 h-5" />
+                          </button>
+                        )}
+                        {u.task && <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365]" />}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
-          ) : (
-            <div className="space-y-3">
-              {visibleTasks.map((t) => {
-                const badge = taskBadge(t);
-                const doneMs = t.milestones.filter((m) => m.done).length;
-                return (
-                  <div
-                    key={t.id}
-                    onClick={() => onSelectTask(t)}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelectTask(t);
-                      }
-                    }}
-                    className="rounded-2xl bg-white border border-slate-200/90 shadow-xs active:bg-slate-50/80 dark:bg-[#0f131a] dark:border-white/[0.08] dark:shadow-none dark:active:bg-[#141a24] p-4 space-y-3 transition"
-                  >
-                    {/* Top Row: ID, Title, Status */}
-                    <div className="flex items-start justify-between gap-2">
+
+            {pausedSchedules.length > 0 && (
+              <div className="space-y-2">
+                <div className="px-1 text-[13px] font-semibold text-slate-500 dark:text-[#9ba3b4]">
+                  Paused Reminders
+                </div>
+                <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] divide-y divide-slate-200/60 dark:divide-white/[0.06] overflow-hidden">
+                  {pausedSchedules.map((s) => (
+                    <div key={s.id} className="px-4 py-3 flex items-center justify-between gap-2">
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 text-[11px] font-bold tabular-nums">
-                            #{t.shortId}
-                          </span>
-                          <span className={`px-2 py-0.5 rounded-full border text-[11px] font-semibold inline-flex items-center gap-1 ${badge.cls}`}>
-                            <span className={`w-1.5 h-1.5 rounded-full ${badge.dot}`} />
-                            {badge.label}
-                          </span>
-                          {t.priority === 'high' && (
-                            <span className="px-1.5 py-0.5 rounded-md bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-300 text-[11px] font-semibold">
-                              High
-                            </span>
-                          )}
+                        <div className="text-[14.5px] font-medium text-slate-700 dark:text-slate-300 truncate">
+                          {s.label}
                         </div>
-                        <div className="text-[15px] font-bold text-slate-950 dark:text-white mt-1.5 leading-snug">
-                          {t.title}
+                        <div className="text-[12px] text-slate-400 dark:text-[#687182]">
+                          Paused · {s.cron || 'One-time'}
                         </div>
                       </div>
-                      <ChevronRight className="w-5 h-5 text-slate-400 shrink-0 mt-1" />
-                    </div>
-
-                    {/* Progress Bar */}
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[12px] text-slate-600 dark:text-slate-400">
-                        <span className="tabular-nums font-semibold text-slate-800 dark:text-slate-200">
-                          {t.progress}% complete
-                          {t.milestones.length > 0 ? ` · ${doneMs}/${t.milestones.length} milestones` : ''}
-                        </span>
-                        {t.schedule.nextCheckAt && t.status !== 'completed' && (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-medium tabular-nums">
-                            <Clock className="w-3.5 h-3.5" />
-                            {relativeTimeUntil(t.schedule.nextCheckAt)}
-                          </span>
-                        )}
-                      </div>
-                      <div className="h-2 w-full rounded-full bg-slate-100 dark:bg-white/[0.07] overflow-hidden">
-                        <div
-                          className={`h-full rounded-full transition-all ${
-                            t.status === 'completed'
-                              ? 'bg-sky-500'
-                              : t.status === 'blocked'
-                                ? 'bg-rose-500'
-                                : t.status === 'waiting_user'
-                                  ? 'bg-amber-500'
-                                  : 'bg-emerald-500'
-                          }`}
-                          style={{ width: `${Math.max(4, t.progress)}%` }}
-                        />
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleSchedule(s)}
+                          aria-label="Resume reminder"
+                          className="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-700 dark:bg-emerald-500/12 dark:text-emerald-400 flex items-center justify-center"
+                        >
+                          <Play className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSched(s)}
+                          aria-label="Delete reminder"
+                          className="w-11 h-11 rounded-xl bg-rose-50 text-rose-600 dark:bg-rose-500/12 dark:text-rose-400 flex items-center justify-center"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       </div>
                     </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
 
-                    {/* Associated Coding Window & Same-Window Queue Pill */}
-                    {t.windowApp && (
-                      <div className="flex items-center gap-1.5 flex-wrap text-[12px]">
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 dark:bg-white/[0.06] dark:text-slate-300 font-medium max-w-full truncate">
-                          <Bot className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                          <span className="truncate">
-                            {t.windowApp}
-                            {t.windowTitle ? ` · ${t.windowTitle}` : ''}
-                          </span>
-                        </span>
-                        {t.queuePosition && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-indigo-50 text-indigo-800 border border-indigo-200 dark:bg-indigo-500/15 dark:text-indigo-300 dark:border-indigo-500/30 font-semibold">
-                            <Layers className="w-3 h-3" />
-                            Queue #{t.queuePosition}
-                          </span>
-                        )}
+        {/* Done Tab */}
+        {segment === 'done' && (
+          <section className="space-y-2">
+            {doneTasks.length === 0 ? (
+              <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] p-6 text-center text-[14px] text-slate-500 dark:text-[#9ba3b4]">
+                No completed tasks yet.
+              </div>
+            ) : (
+              <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] divide-y divide-slate-200/60 dark:divide-white/[0.06] overflow-hidden">
+                {doneTasks.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onSelectTask(t)}
+                    className="w-full min-h-[60px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-100/80 dark:active:bg-[#1a1f2b] transition"
+                  >
+                    <CheckCircle2
+                      className={`w-5 h-5 shrink-0 ${
+                        t.status === 'failed'
+                          ? 'text-rose-500'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[15px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
+                        {t.title}
                       </div>
-                    )}
-
-                    {/* Blocker or Latest Summary */}
-                    {t.currentBlocker ? (
-                      <div className="rounded-xl bg-rose-50 border border-rose-200 dark:bg-rose-500/12 dark:border-rose-500/30 px-3 py-2 flex items-start gap-2 text-[12px] text-rose-800 dark:text-rose-200">
-                        <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                        <span className="leading-snug line-clamp-2">{t.currentBlocker}</span>
+                      <div className="text-[12.5px] text-slate-500 dark:text-[#9ba3b4] truncate">
+                        {t.status === 'failed' ? 'Failed' : 'Completed'} · {t.schedule.checkCount}{' '}
+                        {t.schedule.checkCount === 1 ? 'check' : 'checks'}
                       </div>
-                    ) : t.lastSummary ? (
-                      <p className="text-[13px] text-slate-600 dark:text-slate-400 leading-snug line-clamp-2">
-                        {t.lastSummary}
-                      </p>
-                    ) : null}
+                    </div>
+                    <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365] shrink-0" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+      </div>
 
-                    {/* Inline Selectable Question if Waiting on User */}
-                    {t.pendingQuestion && !t.pendingQuestion.answered && (
-                      <div onClick={(e) => e.stopPropagation()}>
-                        <InteractiveQuestionCard
-                          prompt={t.pendingQuestion}
-                          disabled={busyId === t.id}
-                          onSubmitAnswer={(p) => void handleAnswerInline(t, p)}
-                        />
-                      </div>
-                    )}
-
-                    {/* Quick Action Bar */}
-                    {t.status !== 'completed' && (
-                      <div
-                        className="pt-1 flex items-center gap-2"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <button
-                          type="button"
-                          disabled={busyId === t.id || t.isChecking}
-                          onClick={(e) => void handleQuickRunNow(e, t)}
-                          className="flex-1 h-11 rounded-xl bg-slate-100 active:bg-slate-200 text-slate-800 dark:bg-white/[0.06] dark:active:bg-white/[0.12] dark:text-slate-200 text-[13px] font-semibold flex items-center justify-center gap-1.5 disabled:opacity-45"
-                        >
-                          {t.isChecking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
-                          <span>Check</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyId === t.id}
-                          onClick={(e) => void handleQuickTogglePause(e, t)}
-                          className="h-11 px-3.5 rounded-xl bg-slate-100 active:bg-slate-200 text-slate-800 dark:bg-white/[0.06] dark:active:bg-white/[0.12] dark:text-slate-200 text-[13px] font-semibold flex items-center justify-center gap-1.5"
-                        >
-                          {t.status === 'paused' ? <Play className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" /> : <Pause className="w-3.5 h-3.5" />}
-                          <span>{t.status === 'paused' ? 'Resume' : 'Pause'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDiscussTask(t)}
-                          aria-label={`Discuss #${t.shortId} in Chat`}
-                          className="w-11 h-11 rounded-xl bg-emerald-50 border border-emerald-200 active:bg-emerald-100 text-emerald-700 dark:bg-emerald-500/12 dark:border-emerald-500/25 dark:text-emerald-300 flex items-center justify-center shrink-0"
-                        >
-                          <MessageSquare className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
-
-                    {t.status === 'completed' && (
-                      <div className="flex items-center gap-1.5 text-[12px] text-sky-700 dark:text-sky-300 font-medium">
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>Completed</span>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </>
-      )}
-
-      {/* Delegate New Objective BottomSheet */}
+      {/* Delegate New Objective Sheet */}
       <BottomSheet
         open={showCreateSheet}
         onClose={() => setShowCreateSheet(false)}
-        title="Delegate Objective"
-        subtitle="Steward will monitor, instruct coding agents, and iterate until complete"
+        title="New Objective"
+        subtitle="Steward will monitor, guide your coding window, and check in until complete"
       >
         <form onSubmit={(e) => void handleCreateTask(e)} className="space-y-4">
           <div className="space-y-1.5">
-            <label className="text-[12px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Task Title
-            </label>
+            <label className="text-[13px] font-medium text-slate-700 dark:text-slate-300">Title</label>
             <input
               type="text"
               required
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g. Complete game design & core loop"
-              className="w-full h-12 rounded-xl bg-slate-100 border border-slate-300 px-3.5 text-[16px] text-slate-950 placeholder:text-slate-500 dark:bg-[#161b24] dark:border-white/[0.12] dark:text-white"
+              placeholder="e.g. Refactor passkey login flow"
+              className="w-full h-12 rounded-xl bg-[#f5f6f8] border border-slate-200/90 px-3.5 text-[16px] text-slate-950 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600 dark:bg-[#090b0f] dark:border-white/[0.1] dark:text-white"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-[12px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Objective & Instructions
+            <label className="text-[13px] font-medium text-slate-700 dark:text-slate-300">
+              Objective &amp; Instructions
             </label>
             <textarea
               rows={3}
               value={objective}
               onChange={(e) => setObjective(e.target.value)}
-              placeholder="What does done look like? How should Steward guide the coding agent?"
-              className="w-full rounded-xl bg-slate-100 border border-slate-300 px-3.5 py-2.5 text-[16px] text-slate-950 placeholder:text-slate-500 dark:bg-[#161b24] dark:border-white/[0.12] dark:text-white"
+              placeholder="What does done look like? How should Steward guide the window?"
+              className="w-full rounded-xl bg-[#f5f6f8] border border-slate-200/90 px-3.5 py-2.5 text-[16px] text-slate-950 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600 dark:bg-[#090b0f] dark:border-white/[0.1] dark:text-white"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-[12px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Target Coding Agent Window
+            <label className="text-[13px] font-medium text-slate-700 dark:text-slate-300">
+              Target Window
             </label>
-            <div className="space-y-1.5 max-h-36 scroll-y-touch">
+            <div className="rounded-2xl bg-[#f5f6f8] dark:bg-[#181c26] divide-y divide-slate-200/70 dark:divide-white/[0.06] max-h-40 scroll-y-touch overflow-hidden">
               <button
                 type="button"
                 onClick={() => setWindowId('')}
-                className={`w-full min-h-[44px] px-3 py-2 rounded-xl border text-left text-[13px] flex items-center justify-between ${
-                  windowId === ''
-                    ? 'bg-emerald-50 border-emerald-500 text-emerald-900 dark:bg-emerald-500/18 dark:border-emerald-400 dark:text-white'
-                    : 'bg-slate-50 border-slate-200 text-slate-700 dark:bg-white/[0.04] dark:border-white/[0.08] dark:text-slate-300'
-                }`}
+                className="w-full min-h-[44px] px-3.5 py-2 text-left text-[13.5px] flex items-center justify-between text-slate-900 dark:text-slate-100"
               >
                 <span>Auto-select best window</span>
                 {windowId === '' && <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />}
@@ -763,14 +767,10 @@ export const TasksView: React.FC<Props> = ({
                   key={w.id}
                   type="button"
                   onClick={() => setWindowId(w.id)}
-                  className={`w-full min-h-[44px] px-3 py-2 rounded-xl border text-left text-[13px] flex items-center justify-between gap-2 ${
-                    windowId === w.id
-                      ? 'bg-emerald-50 border-emerald-500 text-emerald-900 dark:bg-emerald-500/18 dark:border-emerald-400 dark:text-white'
-                      : 'bg-slate-50 border-slate-200 text-slate-700 dark:bg-white/[0.04] dark:border-white/[0.08] dark:text-slate-300'
-                  }`}
+                  className="w-full min-h-[44px] px-3.5 py-2 text-left text-[13.5px] flex items-center justify-between gap-2 text-slate-900 dark:text-slate-100"
                 >
                   <span className="truncate">
-                    <strong>{w.app}</strong> · {w.title}
+                    <strong>{w.app}</strong> · {w.projectName || w.title}
                   </span>
                   {windowId === w.id && <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />}
                 </button>
@@ -779,9 +779,7 @@ export const TasksView: React.FC<Props> = ({
           </div>
 
           <div className="space-y-2">
-            <label className="text-[12px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Check Cadence
-            </label>
+            <label className="text-[13px] font-medium text-slate-700 dark:text-slate-300">Check Cadence</label>
             <div className="flex flex-wrap gap-2">
               {[5, 10, 15, 30, 60].map((mins) => (
                 <button
@@ -793,8 +791,8 @@ export const TasksView: React.FC<Props> = ({
                   }}
                   className={`h-11 px-3.5 rounded-xl border text-[13px] font-semibold ${
                     schedMode === 'interval' && intervalMin === mins
-                      ? 'bg-emerald-50 border-emerald-500 text-emerald-800 dark:bg-emerald-500/20 dark:border-emerald-400 dark:text-emerald-200'
-                      : 'bg-slate-100 border-slate-200 text-slate-700 dark:bg-white/[0.05] dark:border-white/[0.08] dark:text-slate-300'
+                      ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/18 dark:border-emerald-500/45 dark:text-emerald-200'
+                      : 'bg-[#f5f6f8] border-slate-200/80 text-slate-700 dark:bg-[#181c26] dark:border-white/[0.08] dark:text-slate-300'
                   }`}
                 >
                   {mins === 60 ? '1h' : `${mins}m`}
@@ -805,8 +803,8 @@ export const TasksView: React.FC<Props> = ({
                 onClick={() => setSchedMode('cron')}
                 className={`h-11 px-3.5 rounded-xl border text-[13px] font-semibold ${
                   schedMode === 'cron'
-                    ? 'bg-emerald-50 border-emerald-500 text-emerald-800 dark:bg-emerald-500/20 dark:border-emerald-400 dark:text-emerald-200'
-                    : 'bg-slate-100 border-slate-200 text-slate-700 dark:bg-white/[0.05] dark:border-white/[0.08] dark:text-slate-300'
+                    ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/18 dark:border-emerald-500/45 dark:text-emerald-200'
+                    : 'bg-[#f5f6f8] border-slate-200/80 text-slate-700 dark:bg-[#181c26] dark:border-white/[0.08] dark:text-slate-300'
                 }`}
               >
                 Cron
@@ -818,25 +816,23 @@ export const TasksView: React.FC<Props> = ({
                 value={cronExpr}
                 onChange={(e) => setCronExpr(e.target.value)}
                 placeholder="*/15 * * * *"
-                className="w-full h-12 rounded-xl bg-slate-100 border border-slate-300 px-3.5 text-[16px] font-mono text-slate-950 dark:bg-[#161b24] dark:border-white/[0.12] dark:text-white"
+                className="w-full h-11 rounded-xl bg-[#f5f6f8] border border-slate-200/90 px-3.5 text-[16px] font-mono text-slate-950 dark:bg-[#090b0f] dark:border-white/[0.1] dark:text-white"
               />
             )}
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-[12px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Priority
-            </label>
+            <label className="text-[13px] font-medium text-slate-700 dark:text-slate-300">Priority</label>
             <div className="grid grid-cols-3 gap-2">
               {(['high', 'normal', 'low'] as TaskPriority[]).map((p) => (
                 <button
                   key={p}
                   type="button"
                   onClick={() => setPriority(p)}
-                  className={`h-11 rounded-xl border text-[14px] font-semibold capitalize ${
+                  className={`h-11 rounded-xl border text-[13.5px] font-semibold capitalize ${
                     priority === p
-                      ? 'bg-emerald-50 border-emerald-500 text-emerald-800 dark:bg-emerald-500/20 dark:border-emerald-400 dark:text-emerald-200'
-                      : 'bg-slate-100 border-slate-200 text-slate-700 dark:bg-white/[0.05] dark:border-white/[0.08] dark:text-slate-300'
+                      ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/18 dark:border-emerald-500/45 dark:text-emerald-200'
+                      : 'bg-[#f5f6f8] border-slate-200/80 text-slate-700 dark:bg-[#181c26] dark:border-white/[0.08] dark:text-slate-300'
                   }`}
                 >
                   {p}
@@ -846,54 +842,199 @@ export const TasksView: React.FC<Props> = ({
           </div>
 
           <div className="space-y-1.5">
-            <label className="text-[12px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Acceptance Criteria (optional, one per line)
+            <label className="text-[13px] font-medium text-slate-700 dark:text-slate-300">
+              Acceptance Criteria <span className="text-slate-400 font-normal">(Optional, one per line)</span>
             </label>
             <textarea
               rows={2}
               value={criteriaText}
               onChange={(e) => setCriteriaText(e.target.value)}
-              placeholder="All tests passing&#10;Design doc finalized"
-              className="w-full rounded-xl bg-slate-100 border border-slate-300 px-3.5 py-2.5 text-[16px] text-slate-950 placeholder:text-slate-500 dark:bg-[#161b24] dark:border-white/[0.12] dark:text-white"
+              placeholder="All unit tests passing&#10;No TypeScript errors"
+              className="w-full rounded-xl bg-[#f5f6f8] border border-slate-200/90 px-3.5 py-2.5 text-[16px] text-slate-950 placeholder:text-slate-400 dark:bg-[#090b0f] dark:border-white/[0.1] dark:text-white"
             />
           </div>
 
           <button
             type="button"
             onClick={() => setRunNowOnCreate((v) => !v)}
-            className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 dark:bg-white/[0.04] dark:border-white/[0.08] flex items-center justify-between text-[14px] text-slate-800 dark:text-slate-200"
+            className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#f5f6f8] dark:bg-[#181c26] flex items-center justify-between text-[13.5px] font-medium text-slate-800 dark:text-slate-200"
           >
-            <span>Run initial check immediately</span>
+            <span>Start checking immediately</span>
             <span
-              className={`w-5 h-5 rounded-md flex items-center justify-center ${
-                runNowOnCreate
-                  ? 'bg-emerald-600 text-white dark:bg-emerald-500 dark:text-slate-950'
-                  : 'border border-slate-300 dark:border-white/20'
+              className={`w-11 h-6 rounded-full p-0.5 flex transition-colors ${
+                runNowOnCreate ? 'bg-emerald-500 justify-end' : 'bg-slate-300 dark:bg-white/15 justify-start'
               }`}
             >
-              {runNowOnCreate && <Check className="w-3.5 h-3.5 stroke-[2.5]" />}
+              <span className="w-5 h-5 rounded-full bg-white shadow-xs" />
             </span>
           </button>
 
           <button
             type="submit"
             disabled={creating || (!title.trim() && !objective.trim())}
-            className="w-full h-12 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[15px] disabled:opacity-45"
+            className="w-full h-12 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[15px] disabled:opacity-50 transition"
           >
-            {creating ? 'Delegating…' : 'Take Ownership & Start'}
+            {creating ? 'Delegating…' : 'Delegate to Steward'}
           </button>
         </form>
+      </BottomSheet>
+
+      {/* New Reminder Sheet */}
+      <BottomSheet
+        open={showReminderSheet}
+        onClose={() => setShowReminderSheet(false)}
+        title="New Reminder"
+        subtitle="Schedule a one-time or recurring check"
+      >
+        <form onSubmit={(e) => void handleCreateReminder(e)} className="space-y-4">
+          <div className="space-y-1.5">
+            <label className="text-[13px] font-medium text-slate-700 dark:text-slate-300">Label</label>
+            <input
+              type="text"
+              required
+              value={remLabel}
+              onChange={(e) => setRemLabel(e.target.value)}
+              placeholder="e.g. Evening Standup Summary"
+              className="w-full h-12 rounded-xl bg-[#f5f6f8] border border-slate-200/90 px-3.5 text-[16px] text-slate-950 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600 dark:bg-[#090b0f] dark:border-white/[0.1] dark:text-white"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[13px] font-medium text-slate-700 dark:text-slate-300">What should Steward do?</label>
+            <input
+              type="text"
+              required
+              value={remPrompt}
+              onChange={(e) => setRemPrompt(e.target.value)}
+              placeholder="Summarize today's commits and open blockers"
+              className="w-full h-12 rounded-xl bg-[#f5f6f8] border border-slate-200/90 px-3.5 text-[16px] text-slate-950 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600 dark:bg-[#090b0f] dark:border-white/[0.1] dark:text-white"
+            />
+          </div>
+
+          <div className="space-y-2">
+            <label className="text-[13px] font-medium text-slate-700 dark:text-slate-300">When</label>
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  { id: '15m', label: 'In 15m' },
+                  { id: '30m', label: 'In 30m' },
+                  { id: '60m', label: 'In 1 hr' },
+                  { id: 'daily18', label: 'Daily 6 PM' },
+                  { id: 'cron', label: 'Custom Cron' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setRemTiming(opt.id)}
+                  className={`h-11 px-3.5 rounded-xl text-[13px] font-medium border transition ${
+                    remTiming === opt.id
+                      ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/18 dark:border-emerald-500/45 dark:text-emerald-200'
+                      : 'bg-[#f5f6f8] border-slate-200/80 text-slate-700 dark:bg-[#181c26] dark:border-white/[0.08] dark:text-slate-300'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {remTiming === 'cron' && (
+            <input
+              type="text"
+              value={remCron}
+              onChange={(e) => setRemCron(e.target.value)}
+              placeholder="0 18 * * *"
+              className="w-full h-12 rounded-xl bg-[#f5f6f8] border border-slate-200/90 px-3.5 text-[16px] font-mono text-slate-950 dark:bg-[#090b0f] dark:border-white/[0.1] dark:text-white"
+              required
+            />
+          )}
+
+          <button
+            type="submit"
+            disabled={savingRem}
+            className="w-full h-12 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[15px] disabled:opacity-50"
+          >
+            {savingRem ? 'Saving…' : 'Add Reminder'}
+          </button>
+        </form>
+      </BottomSheet>
+
+      {/* Reminder Actions Sheet */}
+      <BottomSheet
+        open={Boolean(activeScheduleSheet)}
+        onClose={() => setActiveScheduleSheet(null)}
+        title={activeScheduleSheet?.label ?? 'Reminder'}
+        subtitle={activeScheduleSheet?.prompt}
+      >
+        {activeScheduleSheet && (
+          <div className="space-y-3">
+            <div className="rounded-[18px] bg-[#f5f6f8] dark:bg-[#181c26] divide-y divide-slate-200/70 dark:divide-white/[0.06] overflow-hidden">
+              <button
+                type="button"
+                disabled={busyId === activeScheduleSheet.id}
+                onClick={() => {
+                  const target = activeScheduleSheet;
+                  setActiveScheduleSheet(null);
+                  void handleRunScheduleNow(target);
+                }}
+                className="w-full min-h-[52px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-200/70 dark:active:bg-[#222836]"
+              >
+                <RefreshCw className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span className="text-[15px] font-medium text-slate-950 dark:text-[#f4f6fa]">Run Now</span>
+              </button>
+              <button
+                type="button"
+                disabled={busyId === activeScheduleSheet.id}
+                onClick={() => {
+                  const target = activeScheduleSheet;
+                  setActiveScheduleSheet(null);
+                  void handleToggleSchedule(target);
+                }}
+                className="w-full min-h-[52px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-200/70 dark:active:bg-[#222836]"
+              >
+                {activeScheduleSheet.enabled ? (
+                  <Pause className="w-5 h-5 text-slate-600 dark:text-slate-300 shrink-0" />
+                ) : (
+                  <Play className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                )}
+                <span className="text-[15px] font-medium text-slate-950 dark:text-[#f4f6fa]">
+                  {activeScheduleSheet.enabled ? 'Pause Reminder' : 'Resume Reminder'}
+                </span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                const target = activeScheduleSheet;
+                setActiveScheduleSheet(null);
+                setConfirmDeleteSched(target);
+              }}
+              className="w-full h-12 rounded-2xl bg-rose-50 active:bg-rose-100 text-rose-700 dark:bg-rose-500/12 dark:active:bg-rose-500/20 dark:text-rose-300 font-semibold text-[15px]"
+            >
+              Delete Reminder…
+            </button>
+          </div>
+        )}
       </BottomSheet>
 
       <ConfirmSheet
         open={Boolean(confirmDeleteSched)}
         onClose={() => setConfirmDeleteSched(null)}
         onConfirm={() => void handleDeleteScheduleConfirmed()}
-        title="Delete Scheduled Check?"
-        description={confirmDeleteSched ? `Remove "${confirmDeleteSched.label}" from your schedule?` : ''}
-        confirmLabel="Delete"
+        title="Delete Reminder?"
+        description={confirmDeleteSched ? `Remove "${confirmDeleteSched.label}" from your schedule.` : ''}
+        confirmLabel="Delete Reminder"
         destructive
-        busy={busyId === confirmDeleteSched?.id}
+        busy={Boolean(busyId)}
+      />
+
+      <TaskPromptActionsSheet
+        task={promptActionTask}
+        onClose={() => setPromptActionTask(null)}
+        onTaskUpdated={onTaskUpdated}
+        onNotify={onNotify}
       />
     </div>
   );

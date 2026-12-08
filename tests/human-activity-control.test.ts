@@ -34,44 +34,59 @@ afterEach(async () => {
   }
 });
 
-describe('Human Activity Detection & Synthetic Input Suppression', () => {
-  it('suppresses humanActive throughout long-running in-flight synthetic actions and during post-action settling', () => {
+describe('Control State & Local Mac Input Isolation', () => {
+  it('never switches control state or blocks acting when local Mac keyboard/mouse input occurs', () => {
     const control = new ControlManager('active', 60, {
+      autoYieldOnHumanInput: true, // even if legacy option is passed true, auto-takeover must stay off
       syntheticGraceMs: 4000,
       handoffGraceMs: 4500,
     });
 
+    const changeEvents: unknown[] = [];
+    control.on('change', (status) => changeEvents.push(status));
+
     const t0 = 100_000;
-    const finish = control.beginSyntheticAction(t0);
 
-    // Even 12 seconds into a slow relay-message typing action (> grace window),
-    // OS idle readings of 0.05s MUST NOT trigger humanActive.
-    control.updateIdleSeconds(0.05, t0 + 2_000);
-    expect(control.getStatus().humanActive).toBe(false);
-    control.updateIdleSeconds(0.02, t0 + 12_000);
-    expect(control.getStatus().humanActive).toBe(false);
+    // Immediate and repeated physical Mac input (0s, 0.05s, 0.2s) well outside any grace window
+    control.updateIdleSeconds(0, t0);
+    control.updateIdleSeconds(0.05, t0 + 10_000);
+    control.updateIdleSeconds(0.2, t0 + 30_000);
+
+    const statusAfterInput = control.getStatus();
+    expect(statusAfterInput.state).toBe('active');
+    expect(statusAfterInput.humanActive).toBe(false);
+    expect(statusAfterInput.effectiveActing).toBe(true);
+    expect(statusAfterInput.autoYieldOnHumanInput).toBe(false);
+    // Idle time is still recorded as informational telemetry
+    expect(statusAfterInput.humanIdleSeconds).toBe(0);
+    // Local input MUST NOT emit a control state change
+    expect(changeEvents).toHaveLength(0);
+    // Acting MUST remain permitted
+    expect(() => control.assertCanAct()).not.toThrow();
+
+    // Informational idle seconds update as Mac goes idle, still without emitting control changes
+    control.updateIdleSeconds(42, t0 + 72_000);
+    expect(control.getStatus().humanIdleSeconds).toBe(42);
+    expect(control.getStatus().state).toBe('active');
     expect(control.getStatus().effectiveActing).toBe(true);
+    expect(changeEvents).toHaveLength(0);
 
-    // Finish the synthetic action at t0 + 12_500 -> grace runs until t0 + 16_500
-    finish(t0 + 12_500);
-
-    // Inside post-action settling window (t0 + 15_500 < t0 + 16_500): ignored
-    control.updateIdleSeconds(0.2, t0 + 15_500);
-    expect(control.getStatus().humanActive).toBe(false);
-
-    // Right after grace ends (t0 + 16_700), a lingering OS event whose inferred timestamp
-    // (16_700 - 800 = 15_900 <= 16_500) fell inside the settling window is STILL ignored!
-    control.updateIdleSeconds(0.8, t0 + 16_700);
-    expect(control.getStatus().humanActive).toBe(false);
-
-    // Real physical keyboard/mouse input strictly AFTER the settling window
-    // (17_500 - 300 = 17_200 > 16_500) DOES yield control.
-    control.updateIdleSeconds(0.3, t0 + 17_500);
-    expect(control.getStatus().humanActive).toBe(true);
+    // Only explicit Pause switches control to paused (read-only)
+    control.pause('host');
+    expect(control.getStatus().state).toBe('paused');
     expect(control.getStatus().effectiveActing).toBe(false);
+    expect(changeEvents).toHaveLength(1);
+    expect(() => control.assertCanAct()).toThrow(/paused/i);
+
+    // Explicit Resume restores active control
+    control.resume('phone', t0 + 80_000);
+    expect(control.getStatus().state).toBe('active');
+    expect(control.getStatus().effectiveActing).toBe(true);
+    expect(changeEvents).toHaveLength(2);
+    expect(() => control.assertCanAct()).not.toThrow();
   });
 
-  it('does not bounce control back to laptop after explicit handoff unless fresh physical input arrives after grace', () => {
+  it('keeps control active after explicit handoff even when fresh Mac input arrives after grace', () => {
     const control = new ControlManager('paused', 60, {
       syntheticGraceMs: 4000,
       handoffGraceMs: 4500,
@@ -81,18 +96,15 @@ describe('Human Activity Detection & Synthetic Input Suppression', () => {
     control.resume('phone', tResume);
     expect(control.getStatus().state).toBe('active');
     expect(control.getStatus().humanActive).toBe(false);
+    expect(control.getStatus().effectiveActing).toBe(true);
 
-    // Residual/pre-handoff input or input inside handoff grace is ignored
+    // Residual input inside grace and genuine physical input long after grace both leave control active
     control.updateIdleSeconds(0.1, tResume + 1_500);
-    expect(control.getStatus().humanActive).toBe(false);
-
-    // At tResume + 5_000, an event from 1.2s earlier (tResume + 3_800 <= tResume + 4_500) is ignored
-    control.updateIdleSeconds(1.2, tResume + 5_000);
-    expect(control.getStatus().humanActive).toBe(false);
-
-    // Genuine fresh physical input after handoff grace (tResume + 6_000 - 200 = tResume + 5_800 > tResume + 4_500)
     control.updateIdleSeconds(0.2, tResume + 6_000);
-    expect(control.getStatus().humanActive).toBe(true);
+    control.updateIdleSeconds(0.0, tResume + 60_000);
+    expect(control.getStatus().state).toBe('active');
+    expect(control.getStatus().humanActive).toBe(false);
+    expect(control.getStatus().effectiveActing).toBe(true);
   });
 
   it('tracks out-of-process steward-os.sh mutating actions via $STEWARD_HOME/.synthetic-activity leases', async () => {
@@ -164,12 +176,13 @@ describe('Human Activity Detection & Synthetic Input Suppression', () => {
     control.updateIdleSeconds(0.1);
     expect(control.getStatus().humanActive).toBe(false);
 
-    // After the post-action grace window expires, genuine physical input is detected again
+    // After the post-action grace window expires, low idle readings STILL never flip control state
     control.updateIdleSeconds(0.2, Date.now() + 5_500);
-    expect(control.getStatus().humanActive).toBe(true);
+    expect(control.getStatus().humanActive).toBe(false);
+    expect(control.getStatus().effectiveActing).toBe(true);
   });
 
-  it('cleans up stale dead-PID external lease files so detection never gets stuck', async () => {
+  it('cleans up stale dead-PID external lease files without flipping control state', async () => {
     const homeDir = await makeTempDir('steward-stale-lease-');
     const activityDir = path.join(homeDir, '.synthetic-activity');
     await fs.mkdir(activityDir, { recursive: true });
@@ -184,7 +197,8 @@ describe('Human Activity Detection & Synthetic Input Suppression', () => {
     });
 
     control.updateIdleSeconds(0.2, Date.now() + 5_000);
-    expect(control.getStatus().humanActive).toBe(true);
+    expect(control.getStatus().humanActive).toBe(false);
+    expect(control.getStatus().effectiveActing).toBe(true);
 
     const remaining = await fs.readdir(activityDir);
     expect(remaining).not.toContain('active.999999.1234');
@@ -309,9 +323,10 @@ describe('Human Activity Detection & Synthetic Input Suppression', () => {
     host.control.updateIdleSeconds(0.1);
     expect(host.control.getStatus().humanActive).toBe(false);
 
-    // After grace expires, real physical input yields normally
+    // After grace expires, local Mac input STILL never takes control away from phone
     host.control.updateIdleSeconds(0.2, Date.now() + 5_500);
-    expect(host.control.getStatus().humanActive).toBe(true);
+    expect(host.control.getStatus().humanActive).toBe(false);
+    expect(host.control.getStatus().effectiveActing).toBe(true);
   });
 
   it('touches .synthetic-activity/last in steward-tool-guard.mjs before allowing mutating OS Bash calls', async () => {
@@ -337,46 +352,42 @@ describe('Human Activity Detection & Synthetic Input Suppression', () => {
     expect(stat.mtimeMs).toBeGreaterThan(Date.now() - 5_000);
   });
 
-  it('ignores tainted idle samples when a synthetic action overlaps an in-flight async idle-time poll', async () => {
-    const control = new ControlManager('active', 60, { syntheticGraceMs: 4000 });
-    let resolveSample!: (val: number) => void;
-    let pollCount = 0;
+  it('keeps idle monitor purely informational and never flips control even with repeated 0s Mac input', async () => {
+    const control = new ControlManager('active', 60, { syntheticGraceMs: 0, handoffGraceMs: 0 });
+    const changes: unknown[] = [];
+    control.on('change', (s) => changes.push(s));
 
+    let pollCount = 0;
     control.startIdleMonitor(
       {
-        getIdleSeconds: () =>
-          new Promise<number>((resolve) => {
-            pollCount += 1;
-            if (pollCount === 1) {
-              resolveSample = resolve;
-            } else {
-              resolve(999);
-            }
-          }),
+        getIdleSeconds: async () => {
+          pollCount += 1;
+          return pollCount % 2 === 1 ? 0.05 : 15;
+        },
       },
-      40,
+      25,
     );
 
     try {
-      // Wait for first poll to start
-      await new Promise((r) => setTimeout(r, 60));
-      expect(pollCount).toBe(1);
-
-      // Synthetic action runs while poll #1 is still waiting for idle-time to return
-      const release = control.beginSyntheticAction();
-      release();
-
-      // Poll #1 now resolves with 0.05s (from the synthetic action!) -> must be ignored as tainted
-      resolveSample(0.05);
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, 110));
+      expect(pollCount).toBeGreaterThanOrEqual(2);
+      expect(control.getStatus().state).toBe('active');
       expect(control.getStatus().humanActive).toBe(false);
+      expect(control.getStatus().effectiveActing).toBe(true);
+      expect(changes).toHaveLength(0);
     } finally {
       control.stopIdleMonitor();
     }
   });
 
-  it('supports disabling automatic detection via autoYieldOnHumanInput config API so control only changes manually', async () => {
-    const homeDir = await makeTempDir('steward-autoyield-off-');
+  it('only changes control state via explicit Pause/Resume (phone or Mac menu bar), ignoring legacy autoYieldOnHumanInput config', async () => {
+    const homeDir = await makeTempDir('steward-manual-control-only-');
+    // Pre-seed a legacy config.json with autoYieldOnHumanInput: true to prove upgrades cannot re-enable auto-takeover
+    await fs.writeFile(
+      path.join(homeDir, 'config.json'),
+      JSON.stringify({ startupState: 'paused', autoYieldOnHumanInput: true }, null, 2),
+      'utf8',
+    );
     const host = await createStewardHost({ homeDir, port: 0, host: '127.0.0.1', disableBackgroundLoops: true });
     runtimes.push(host);
 
@@ -385,59 +396,68 @@ describe('Human Activity Detection & Synthetic Input Suppression', () => {
       .send({ code: host.auth.getPairingCode(), passcode: '4321' });
     const token = pairRes.body.token as string;
 
-    // Start active with default autoYieldOnHumanInput = true
+    // Start active; autoYieldOnHumanInput is normalized to false even with legacy config.json
     host.control.resume('phone', Date.now() - 20_000);
-    expect(host.control.getStatus().autoYieldOnHumanInput).toBe(true);
-
-    // Physical input flips humanActive = true when enabled
-    host.control.updateIdleSeconds(0.2);
-    expect(host.control.getStatus().humanActive).toBe(true);
-
-    // Turn auto-detection OFF via PATCH /api/config
-    const patchOff = await request(host.app)
-      .patch('/api/config')
-      .set('Authorization', `Bearer ${token}`)
-      .send({ autoYieldOnHumanInput: false });
-    expect(patchOff.status).toBe(200);
-    expect(patchOff.body.autoYieldOnHumanInput).toBe(false);
-
-    // Turning auto-detection off immediately clears humanActive so phone regains control
     expect(host.control.getStatus().autoYieldOnHumanInput).toBe(false);
+    expect(host.control.getStatus().state).toBe('active');
+    expect(host.control.getStatus().effectiveActing).toBe(true);
+
+    // Physical Mac input NEVER flips humanActive or disables effectiveActing
+    host.control.updateIdleSeconds(0.1, Date.now() + 10_000);
     expect(host.control.getStatus().humanActive).toBe(false);
     expect(host.control.getStatus().effectiveActing).toBe(true);
 
-    // Subsequent low idle readings NEVER auto-revert control to laptop
+    // Even if an older client attempts to PATCH autoYieldOnHumanInput: true, auto-takeover stays disabled
+    const patchPhone = await request(host.app)
+      .patch('/api/config')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ autoYieldOnHumanInput: true });
+    expect(patchPhone.status).toBe(200);
+    expect(patchPhone.body.autoYieldOnHumanInput).toBe(false);
+
+    const patchHost = await request(host.app)
+      .patch('/internal/config')
+      .set('x-steward-internal-token', host.internalToken)
+      .send({ autoYieldOnHumanInput: true });
+    expect(patchHost.status).toBe(200);
+    expect(patchHost.body.autoYieldOnHumanInput).toBe(false);
+
     host.control.updateIdleSeconds(0.05, Date.now() + 30_000);
     expect(host.control.getStatus().humanActive).toBe(false);
     expect(host.control.getStatus().effectiveActing).toBe(true);
 
-    // Manual pause still works normally
-    const pauseRes = await request(host.app)
+    // Explicit Pause from phone switches to paused (read-only)
+    const pausePhone = await request(host.app)
       .post('/api/control/pause')
       .set('Authorization', `Bearer ${token}`);
-    expect(pauseRes.status).toBe(200);
-    expect(pauseRes.body.state).toBe('paused');
-    expect(pauseRes.body.effectiveActing).toBe(false);
+    expect(pausePhone.status).toBe(200);
+    expect(pausePhone.body.state).toBe('paused');
+    expect(pausePhone.body.effectiveActing).toBe(false);
 
-    // Persisted in config.json
+    // Explicit Resume from phone restores active control
+    const resumePhone = await request(host.app)
+      .post('/api/control/resume')
+      .set('Authorization', `Bearer ${token}`);
+    expect(resumePhone.status).toBe(200);
+    expect(resumePhone.body.state).toBe('active');
+    expect(resumePhone.body.effectiveActing).toBe(true);
+
+    // Explicit Pause from Mac menu bar / internal endpoint switches to paused (read-only)
+    const pauseHost = await request(host.app)
+      .post('/internal/control/pause')
+      .set('x-steward-internal-token', host.internalToken);
+    expect(pauseHost.status).toBe(200);
+    expect(pauseHost.body.state).toBe('paused');
+    expect(pauseHost.body.effectiveActing).toBe(false);
+
+    // Persisted config.json keeps autoYieldOnHumanInput = false
     const savedConfig = JSON.parse(await fs.readFile(host.paths.configPath, 'utf8')) as {
       autoYieldOnHumanInput?: boolean;
     };
     expect(savedConfig.autoYieldOnHumanInput).toBe(false);
-
-    // Re-enabling via internal config endpoint restores automatic detection
-    const patchOn = await request(host.app)
-      .patch('/internal/config')
-      .set('x-steward-internal-token', host.internalToken)
-      .send({ autoYieldOnHumanInput: true });
-    expect(patchOn.status).toBe(200);
-    expect(patchOn.body.autoYieldOnHumanInput).toBe(true);
-    host.control.resume('phone', Date.now() - 20_000);
-    host.control.updateIdleSeconds(0.2);
-    expect(host.control.getStatus().humanActive).toBe(true);
   });
 
-  it('prevents stale HTTP snapshots from overwriting newer active control state in the mobile PWA', () => {
+  it('prevents stale HTTP snapshots from overwriting newer active control state in the mobile PWA and ignores humanActive for read-only gating', () => {
     const activeFresh = {
       state: 'active' as const,
       humanActive: false,
@@ -446,16 +466,7 @@ describe('Human Activity Detection & Synthetic Input Suppression', () => {
       updatedAt: '2026-12-05T02:35:10.000Z',
       updatedBy: 'phone',
       startupState: 'paused' as const,
-      autoYieldOnHumanInput: true,
-    };
-
-    const staleHumanYield = {
-      ...activeFresh,
-      humanActive: true,
-      humanIdleSeconds: 0,
-      effectiveActing: false,
-      updatedAt: '2026-12-05T02:35:04.000Z',
-      updatedBy: 'idle',
+      autoYieldOnHumanInput: false,
     };
 
     const stalePaused = {
@@ -466,31 +477,36 @@ describe('Human Activity Detection & Synthetic Input Suppression', () => {
       updatedBy: 'host',
     };
 
-    // Stale snapshots arriving out-of-order MUST NOT revert the phone back to read-only / Take Back
-    const afterStaleYield = mergeControlStatus(activeFresh, staleHumanYield);
-    expect(afterStaleYield).toBe(activeFresh);
-    expect(isControlReadOnly(afterStaleYield)).toBe(false);
-
+    // Stale snapshots arriving out-of-order MUST NOT revert the phone back to read-only
     const afterStalePaused = mergeControlStatus(activeFresh, stalePaused);
     expect(afterStalePaused).toBe(activeFresh);
+    expect(isControlReadOnly(afterStalePaused)).toBe(false);
 
-    // Newer host transitions ARE applied immediately
-    const newerYield = {
-      ...staleHumanYield,
+    // Even if a legacy payload sets humanActive: true while state === 'active', PWA does NOT treat it as read-only
+    const activeWithHumanFlag = {
+      ...activeFresh,
+      humanActive: true,
+      updatedAt: '2026-12-05T02:35:30.000Z',
+    };
+    expect(isControlReadOnly(activeWithHumanFlag)).toBe(false);
+
+    // Newer explicit pause IS applied immediately
+    const newerPaused = {
+      ...stalePaused,
       updatedAt: '2026-12-05T02:36:00.000Z',
     };
-    const afterNewerYield = mergeControlStatus(activeFresh, newerYield);
-    expect(afterNewerYield.humanActive).toBe(true);
-    expect(isControlReadOnly(afterNewerYield)).toBe(true);
+    const afterNewerPaused = mergeControlStatus(activeFresh, newerPaused);
+    expect(afterNewerPaused.state).toBe('paused');
+    expect(isControlReadOnly(afterNewerPaused)).toBe(true);
 
-    const newerCleared = {
+    const newerResumed = {
       ...activeFresh,
       updatedAt: '2026-12-05T02:37:00.000Z',
-      updatedBy: 'idle',
+      updatedBy: 'phone',
     };
-    const afterCleared = mergeControlStatus(afterNewerYield, newerCleared);
-    expect(afterCleared.humanActive).toBe(false);
-    expect(isControlReadOnly(afterCleared)).toBe(false);
+    const afterResumed = mergeControlStatus(afterNewerPaused, newerResumed);
+    expect(afterResumed.state).toBe('active');
+    expect(isControlReadOnly(afterResumed)).toBe(false);
   });
 
   it('serves /api/control, /api/snapshot, and /internal/control with Cache-Control: no-store', async () => {
@@ -540,12 +556,13 @@ describe('Human Activity Detection & Synthetic Input Suppression', () => {
     });
 
     // At now + 3500ms, mtime+4000 would have already expired (now+2000),
-    // but exact ms content+4000 (now+4000) keeps suppression active!
-    control.updateIdleSeconds(0.1, now + 3500);
-    expect(control.getStatus().humanActive).toBe(false);
+    // but exact ms content+4000 (now+4000) keeps synthetic suppression active!
+    expect(control.isSyntheticSuppressed(now + 3500)).toBe(true);
 
-    // After exact ms + 4000ms, real physical input triggers humanActive
+    // After exact ms + 4000ms, synthetic suppression expires, while control state remains active
+    expect(control.isSyntheticSuppressed(now + 5000)).toBe(false);
     control.updateIdleSeconds(0.2, now + 5000);
-    expect(control.getStatus().humanActive).toBe(true);
+    expect(control.getStatus().humanActive).toBe(false);
+    expect(control.getStatus().effectiveActing).toBe(true);
   });
 });

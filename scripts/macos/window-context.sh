@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Usage: window-context.sh <pid> [project-path]
+# Usage: window-context.sh <pid> [project-path] [window-id]
 # Inspects a window's process tree working directories, git branch/status, and root-level files.
+# When project-path is explicitly provided (e.g. for a specific window in a multi-window IDE),
+# scopes `projects` to that window's project while keeping other PID CWDs separate under `otherPidCwds`.
 set -euo pipefail
 PID="${1:?pid required}"
 PROJECT_PATH="${2:-}"
+WINDOW_ID="${3:-}"
 
-python3 - "$PID" "$PROJECT_PATH" <<'PY'
+python3 - "$PID" "$PROJECT_PATH" "$WINDOW_ID" <<'PY'
 import json, os, subprocess, sys
 
 pid = int(sys.argv[1])
 explicit_path = sys.argv[2].strip() if len(sys.argv) > 2 else ""
+window_id = sys.argv[3].strip() if len(sys.argv) > 3 else ""
 
 def run(cmd, timeout=2.5):
     try:
@@ -49,12 +53,21 @@ if desc:
                 if p not in cwds:
                     cwds.append(p)
 
-if explicit_path and os.path.isdir(explicit_path) and explicit_path not in cwds:
+resolved_explicit = os.path.realpath(explicit_path) if explicit_path and os.path.isdir(explicit_path) else ""
+if explicit_path and os.path.isdir(explicit_path):
+    if explicit_path in cwds:
+        cwds.remove(explicit_path)
     cwds.insert(0, explicit_path)
+
+target_paths = [explicit_path] if (explicit_path and os.path.isdir(explicit_path)) else cwds[:8]
+other_pid_cwds = [
+    p for p in cwds
+    if resolved_explicit and os.path.realpath(p) != resolved_explicit
+] if resolved_explicit else []
 
 projects = []
 skip = {"node_modules", ".git", "dist", "build", ".next", ".turbo", ".DS_Store"}
-for p in cwds[:8]:
+for p in target_paths:
     branch = run(["git", "-C", p, "rev-parse", "--abbrev-ref", "HEAD"]).strip() or None
     dirty = len([l for l in run(["git", "-C", p, "status", "--porcelain"]).splitlines() if l.strip()]) if branch else 0
     try:
@@ -66,5 +79,10 @@ for p in cwds[:8]:
         entries = []
     projects.append({"path": p, "name": os.path.basename(p), "gitBranch": branch, "dirtyFiles": dirty, "rootEntries": entries})
 
-print(json.dumps({"pid": pid, "cwds": cwds[:10], "projects": projects}))
+out = {"pid": pid, "cwds": cwds[:10], "projects": projects}
+if window_id:
+    out["windowId"] = window_id
+if other_pid_cwds:
+    out["otherPidCwds"] = other_pid_cwds[:10]
+print(json.dumps(out))
 PY

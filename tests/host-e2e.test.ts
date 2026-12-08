@@ -217,19 +217,36 @@ describe('Steward Host End-to-End (Auth, Control States, Glance, Relay, V3 Scree
       expect(shotRes.headers['content-type']).toContain('image/webp');
       expect(shotRes.headers['cache-control']).toContain('immutable');
 
-      // Local human input yield (J8 / Control): Steward stops acting when user types/moves mouse at host
+      // Local Mac input MUST NEVER take control away from the phone; only explicit Pause does
       host.control.updateIdleSeconds(0.4, Date.now() + 5000);
-      expect(host.control.getStatus().humanActive).toBe(true);
-      const yieldedRelay = await request(host.app)
+      expect(host.control.getStatus().state).toBe('active');
+      expect(host.control.getStatus().humanActive).toBe(false);
+      expect(host.control.getStatus().effectiveActing).toBe(true);
+      const activeDuringMacInput = await request(host.app)
         .post('/api/windows/mac-101/relay')
         .set('Authorization', `Bearer ${token}`)
-        .send({ message: 'should yield' });
-      expect(yieldedRelay.status).toBe(423);
-      expect(yieldedRelay.body.code).toBe('HUMAN_ACTIVE');
+        .send({ message: 'still works while Mac is touched' });
+      expect(activeDuringMacInput.status).toBe(200);
 
-      // User goes idle -> Steward automatically resumes acting
-      host.control.updateIdleSeconds(65, Date.now() + 70000);
-      expect(host.control.getStatus().humanActive).toBe(false);
+      // Explicit Pause from Mac menu bar DOES pause control and blocks relays
+      const hostPauseRes = await request(host.app)
+        .post('/internal/control/pause')
+        .set('x-steward-internal-token', host.internalToken);
+      expect(hostPauseRes.status).toBe(200);
+      expect(hostPauseRes.body.state).toBe('paused');
+      const pausedRelayAfterHostPause = await request(host.app)
+        .post('/api/windows/mac-101/relay')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ message: 'blocked by explicit pause' });
+      expect(pausedRelayAfterHostPause.status).toBe(423);
+      expect(pausedRelayAfterHostPause.body.code).toBe('PAUSED');
+
+      // Explicit Resume restores active control
+      const resumeAgainRes = await request(host.app)
+        .post('/api/control/resume')
+        .set('Authorization', `Bearer ${token}`);
+      expect(resumeAgainRes.status).toBe(200);
+      expect(resumeAgainRes.body.effectiveActing).toBe(true);
 
       // J6: Reminder & Open App via General Chat + Destructive Gate + J8 Away Summary
       const remRes = await request(host.app)

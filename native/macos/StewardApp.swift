@@ -5,6 +5,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import Foundation
 import Network
+import ServiceManagement
 import SwiftUI
 #if canImport(Sparkle)
 import Sparkle
@@ -93,6 +94,77 @@ struct RemoteAccessConfigDTO: Codable {
     let cloudflareTunnelId: String?
 }
 
+struct KeepAwakeConfigDTO: Codable {
+    let enabled: Bool?
+    let when: String?
+    let allowLidClosed: Bool?
+    let minBatteryPercent: Int?
+    let releaseOnThermalSeriousLidClosed: Bool?
+}
+
+struct KeepAwakeStatusDTO: Codable {
+    let enabled: Bool
+    let when: String?
+    let tunnelActive: Bool?
+    let allowLidClosed: Bool
+    let active: Bool
+    let mode: String
+    let idleAssertionActive: Bool
+    let lidClosedAssertionActive: Bool
+    let clamshellHelperInstalled: Bool
+    let lidClosed: Bool?
+    let thermalState: String
+    let powerSource: String
+    let batteryPercent: Double?
+    let minBatteryPercent: Int
+    let safetyReason: String?
+    let safetyMessage: String?
+    let lastError: String?
+}
+
+struct SttConfigDTO: Codable {
+    let enabled: Bool?
+    let activeModelId: String?
+    let autoDetectExternal: Bool?
+    let removeFillerWords: Bool?
+}
+
+struct SttModelEntryDTO: Codable, Identifiable {
+    let id: String
+    let engine: String
+    let name: String
+    let description: String
+    let languages: String
+    let sizeLabel: String
+    let recommended: Bool
+    let state: String
+    let installed: Bool
+    let active: Bool
+    let source: String?
+    let sourceLabel: String?
+    let localPath: String?
+    let downloadProgress: Double?
+    let downloadMessage: String?
+    let error: String?
+    let canDelete: Bool
+}
+
+struct SttStatusDTO: Codable {
+    let supported: Bool
+    let enabled: Bool
+    let active: Bool
+    let activeModelId: String?
+    let activeModelName: String?
+    let activeModelSource: String?
+    let activeModelSourceLabel: String?
+    let downloadingModelId: String?
+    let downloadProgress: Double?
+    let downloadMessage: String?
+    let lastError: String?
+    let removeFillerWords: Bool?
+    let models: [SttModelEntryDTO]
+}
+
 struct StewardConfigDTO: Codable {
     let port: Int
     let startupState: String
@@ -102,10 +174,14 @@ struct StewardConfigDTO: Codable {
     let claude: ClaudeConfigDTO
     let guardian: GuardianConfigDTO
     let remoteAccess: RemoteAccessConfigDTO?
+    let keepAwake: KeepAwakeConfigDTO?
+    let stt: SttConfigDTO?
 }
 
 struct DashboardResponseDTO: Codable {
     let control: ControlStatusDTO
+    let keepAwake: KeepAwakeStatusDTO?
+    let stt: SttStatusDTO?
     let health: HostHealthDTO
     let windows: [WindowEntryDTO]
     let paired: Bool
@@ -212,6 +288,9 @@ func generateQRCode(from string: String) -> NSImage? {
 final class StewardStore: ObservableObject {
     @Published var selectedTab: SidebarTab = .dashboard
     @Published var control: ControlStatusDTO?
+    @Published var keepAwake: KeepAwakeStatusDTO?
+    @Published var stt: SttStatusDTO?
+    @Published var sttBusy: Bool = false
     @Published var health: HostHealthDTO?
     @Published var windows: [WindowEntryDTO] = []
     @Published var audit: [AuditEntryDTO] = []
@@ -237,6 +316,11 @@ final class StewardStore: ObservableObject {
     @Published var axGranted: Bool = false
     @Published var screenGranted: Bool = false
     @Published var fullDiskGranted: Bool = false
+    @Published var sleepGuardInstalled: Bool = false
+    @Published var sleepGuardBusy: Bool = false
+    @Published var launchAtLoginEnabled: Bool = false
+    @Published var launchAtLoginRequiresApproval: Bool = false
+    @Published var launchAtLoginStatusText: String = "Off"
     @Published var vncReachable: Bool = false
     @Published var claudeVersion: String = "Checking…"
     @Published var claudeHealthy: Bool = true
@@ -245,11 +329,18 @@ final class StewardStore: ObservableObject {
     // Editable Settings form (Anthropic Claude CLI only — default Opus 5.5)
     @Published var cfgModel: String = "opus"
     @Published var cfgStartupState: String = "paused"
-    @Published var cfgAutoYieldOnHumanInput: Bool = true
-    @Published var cfgWatchPct: String = "25"
-    @Published var cfgWarnPct: String = "15"
-    @Published var cfgActPct: String = "8"
-    @Published var cfgProtectPct: String = "4"
+    @Published var cfgKeepAwakeEnabled: Bool = true
+    @Published var cfgKeepAwakeWhen: String = "tunnel"
+    @Published var cfgKeepAwakeAllowLidClosed: Bool = true
+    @Published var cfgKeepAwakeMinBatteryPct: String = "10"
+    @Published var cfgKeepAwakeThermalLidClosed: Bool = true
+    @Published var cfgSttEnabled: Bool = true
+    @Published var cfgSttAutoDetect: Bool = true
+    @Published var cfgSttRemoveFillerWords: Bool = true
+    @Published var cfgWatchPct: String = "15"
+    @Published var cfgWarnPct: String = "8"
+    @Published var cfgActPct: String = "5"
+    @Published var cfgProtectPct: String = "3"
     @Published var cfgVncPassword: String = ""
     @Published var settingsLoaded: Bool = false
 
@@ -271,18 +362,29 @@ final class StewardStore: ObservableObject {
     var hostEntryRelPath: String = "host.mjs"
     var watchdogEntryRelPath: String = "watchdog.mjs"
     var helperBinPath: String = ""
+    var sleepGuardBinPath: String = ""
     var streamBinPath: String = ""
+    var sttBinPath: String = ""
     var stewardHome: String = ""
     var nodeBin: String = "/opt/homebrew/bin/node"
 
     private var hostProcess: Process?
     private var watchdogProcess: Process?
     private var cloudflareProcess: Process?
+    private var hasAttemptedTunnelAutoConnect = false
+    private var cloudflareUserStopped = false
+    private var cloudflareAutoReconnectAttempts = 0
+    private var cloudflareReconnectWorkItem: DispatchWorkItem?
+    private var cloudflareInvalidToken = false
+    private var lastPersistedCloudflareHostname: String = ""
+    private var hasUserEditedCloudflareHostname: Bool = false
+    private var cloudflareHostnameSaveWorkItem: DispatchWorkItem?
     private var isQuitting = false
     private var pollTimer: Timer?
     private var permTimer: Timer?
     private var tsTimer: Timer?
     private var activeObserver: NSObjectProtocol?
+    private var wakeObservers: [NSObjectProtocol] = []
     private var claudeAlertCutoff: Date = Date()
     private static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -321,10 +423,18 @@ final class StewardStore: ObservableObject {
         resolvePaths()
         ensureInternalToken()
         findCloudflaredBinary()
-        loadSavedCloudflareToken()
+        loadSavedCloudflareConfig()
     }
 
     func start() {
+        let launchArgs = ProcessInfo.processInfo.arguments
+        if launchArgs.contains("--enable-launch-at-login") {
+            setLaunchAtLogin(true, silent: false)
+        } else if launchArgs.contains("--disable-launch-at-login") {
+            setLaunchAtLogin(false, silent: false)
+        } else {
+            refreshLaunchAtLoginStatus()
+        }
         refreshPermissionsAndTools()
         startChildProcesses()
         pollDashboard()
@@ -355,14 +465,32 @@ final class StewardStore: ObservableObject {
                 self?.refreshPermissionsAndTools()
             }
         }
+
+        // Re-assert display/idle/clamshell keep-awake immediately after waking from sleep or display wake
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let wakeNames: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
+        ]
+        wakeObservers = wakeNames.map { name in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.postInternal("/internal/keep-awake/reassert", body: ["reason": "system_wake"])
+                }
+            }
+        }
     }
 
     func shutdownAll() {
+        flushPendingCloudflareHostnameToDisk()
         isQuitting = true
         pollTimer?.invalidate()
         permTimer?.invalidate()
         tsTimer?.invalidate()
         if let obs = activeObserver { NotificationCenter.default.removeObserver(obs) }
+        for obs in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
+        wakeObservers.removeAll()
         postInternal("/internal/control/quit")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             self?.stopChildProcesses()
@@ -371,6 +499,9 @@ final class StewardStore: ObservableObject {
     }
 
     func stopChildProcesses() {
+        flushPendingCloudflareHostnameToDisk()
+        cloudflareReconnectWorkItem?.cancel()
+        cloudflareReconnectWorkItem = nil
         for p in [hostProcess, watchdogProcess, cloudflareProcess] {
             if let proc = p, proc.isRunning {
                 proc.terminate()
@@ -469,10 +600,22 @@ final class StewardStore: ObservableObject {
             self.helperBinPath = runtimeRoot + "/native/macos/bin/steward-helper"
         }
         if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path,
+           fm.isExecutableFile(atPath: execDir + "/steward-sleep-guard") {
+            self.sleepGuardBinPath = execDir + "/steward-sleep-guard"
+        } else {
+            self.sleepGuardBinPath = runtimeRoot + "/native/macos/bin/steward-sleep-guard"
+        }
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path,
            fm.isExecutableFile(atPath: execDir + "/steward-stream") {
             self.streamBinPath = execDir + "/steward-stream"
         } else {
             self.streamBinPath = runtimeRoot + "/native/macos/bin/steward-stream"
+        }
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent().path,
+           fm.isExecutableFile(atPath: execDir + "/steward-stt") {
+            self.sttBinPath = execDir + "/steward-stt"
+        } else {
+            self.sttBinPath = runtimeRoot + "/native/macos/bin/steward-stt"
         }
 
         // Auto-locate node dynamically on any Mac (Homebrew ARM/Intel, Volta, fnm, nvm, PATH)
@@ -536,6 +679,7 @@ final class StewardStore: ObservableObject {
         env["STEWARD_REPO_ROOT"] = runtimeRoot
         env["STEWARD_HELPER_BIN"] = helperBinPath
         env["STEWARD_STREAM_BIN"] = streamBinPath
+        env["STEWARD_STT_BIN"] = sttBinPath
         env["STEWARD_INTERNAL_TOKEN"] = internalToken
         env["STEWARD_LOCAL_URL"] = baseUrl
         env["STEWARD_LOCAL_URL"] = baseUrl
@@ -610,7 +754,21 @@ final class StewardStore: ObservableObject {
                   let decoded = try? JSONDecoder().decode(DashboardResponseDTO.self, from: data) else { return }
             Task { @MainActor in
                 guard let self = self else { return }
+                let prevKaMode = self.keepAwake?.mode
                 self.control = decoded.control
+                self.keepAwake = decoded.keepAwake
+                if let sttStatus = decoded.stt {
+                    self.stt = sttStatus
+                }
+                if let ka = decoded.keepAwake {
+                    self.sleepGuardInstalled = ka.clamshellHelperInstalled
+                    if (ka.tunnelActive ?? false) != self.cloudflareRunning {
+                        self.syncTunnelStateToHost()
+                    }
+                    if prevKaMode != "safety_released" && ka.mode == "safety_released", let msg = ka.safetyMessage {
+                        self.showToast(msg)
+                    }
+                }
                 self.health = decoded.health
                 self.windows = decoded.windows
                 self.paired = decoded.paired
@@ -647,24 +805,57 @@ final class StewardStore: ObservableObject {
                 if !self.settingsLoaded {
                     self.cfgModel = decoded.config.claude.model
                     self.cfgStartupState = decoded.config.startupState
-                    self.cfgAutoYieldOnHumanInput = decoded.config.autoYieldOnHumanInput ?? true
+                    if let kaCfg = decoded.config.keepAwake {
+                        self.cfgKeepAwakeEnabled = kaCfg.enabled ?? true
+                        self.cfgKeepAwakeWhen = kaCfg.when ?? "tunnel"
+                        self.cfgKeepAwakeAllowLidClosed = kaCfg.allowLidClosed ?? true
+                        self.cfgKeepAwakeMinBatteryPct = String(kaCfg.minBatteryPercent ?? 10)
+                        self.cfgKeepAwakeThermalLidClosed = kaCfg.releaseOnThermalSeriousLidClosed ?? true
+                    }
+                    if let sttCfg = decoded.config.stt {
+                        self.cfgSttEnabled = sttCfg.enabled ?? true
+                        self.cfgSttAutoDetect = sttCfg.autoDetectExternal ?? true
+                        self.cfgSttRemoveFillerWords = sttCfg.removeFillerWords ?? true
+                    }
                     self.cfgWatchPct = String(Int(decoded.config.guardian.watchFreePercent))
                     self.cfgWarnPct = String(Int(decoded.config.guardian.warnFreePercent))
                     self.cfgActPct = String(Int(decoded.config.guardian.actFreePercent))
                     self.cfgProtectPct = String(Int(decoded.config.guardian.protectFreePercent))
                     self.cfgVncPassword = decoded.config.vncPassword ?? ""
+                    var shouldAutoConnectNamedTunnel = false
                     if let ra = decoded.config.remoteAccess {
-                        if let host = ra.cloudflareHostname, !host.isEmpty {
-                            self.cloudflareHostname = host
+                        let remoteHost = (ra.cloudflareHostname ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        let localHost = self.cloudflareHostname.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if self.hasUserEditedCloudflareHostname || (!localHost.isEmpty && localHost != remoteHost) {
+                            self.postInternal("/internal/config", method: "PATCH", body: [
+                                "remoteAccess": [
+                                    "cloudflareHostname": localHost,
+                                ]
+                            ])
+                        } else if localHost.isEmpty && !remoteHost.isEmpty {
+                            self.cloudflareHostname = remoteHost
+                            self.lastPersistedCloudflareHostname = remoteHost
+                            self.saveCloudflareHostnameFile(remoteHost)
                         }
                         if ra.mode == "cloudflare_named" && !self.cloudflareToken.isEmpty {
                             self.cloudflareSubMode = "named"
                             self.showCustomDomainSetup = true
+                            if ra.allowCloudflareTunnel == true {
+                                shouldAutoConnectNamedTunnel = true
+                            }
                         } else {
                             self.cloudflareSubMode = "quick"
                         }
                     }
                     self.settingsLoaded = true
+                    if shouldAutoConnectNamedTunnel &&
+                       !self.hasAttemptedTunnelAutoConnect &&
+                       !self.cloudflareRunning &&
+                       self.cloudflareBin != nil &&
+                       self.hasNamedTunnelCredentials {
+                        self.hasAttemptedTunnelAutoConnect = true
+                        self.setCloudflareTunnel(enabled: true)
+                    }
                 }
                 self.onBannerSync?()
             }
@@ -704,7 +895,7 @@ final class StewardStore: ObservableObject {
     }
 
     func toggleStewardActive() {
-        let isActing = (control?.state == "active") && !(control?.humanActive ?? false)
+        let isActing = control?.state == "active"
         setStewardActive(!isActing)
     }
 
@@ -717,14 +908,26 @@ final class StewardStore: ObservableObject {
     }
 
     func saveSettings() {
-        let watch = Double(cfgWatchPct) ?? 25
-        let warn = Double(cfgWarnPct) ?? 15
-        let act = Double(cfgActPct) ?? 8
-        let protect = Double(cfgProtectPct) ?? 4
+        let watch = Double(cfgWatchPct) ?? 15
+        let warn = Double(cfgWarnPct) ?? 8
+        let act = Double(cfgActPct) ?? 5
+        let protect = Double(cfgProtectPct) ?? 3
+        let minBatt = max(5, min(50, Int(cfgKeepAwakeMinBatteryPct) ?? 10))
 
         var payload: [String: Any] = [
             "startupState": cfgStartupState,
-            "autoYieldOnHumanInput": cfgAutoYieldOnHumanInput,
+            "keepAwake": [
+                "enabled": cfgKeepAwakeEnabled,
+                "when": cfgKeepAwakeWhen,
+                "allowLidClosed": cfgKeepAwakeAllowLidClosed,
+                "minBatteryPercent": minBatt,
+                "releaseOnThermalSeriousLidClosed": cfgKeepAwakeThermalLidClosed,
+            ],
+            "stt": [
+                "enabled": cfgSttEnabled,
+                "autoDetectExternal": cfgSttAutoDetect,
+                "removeFillerWords": cfgSttRemoveFillerWords,
+            ],
             "claude": [
                 "model": cfgModel,
                 "provider": "anthropic",
@@ -741,6 +944,64 @@ final class StewardStore: ObservableObject {
         }
         postInternal("/internal/config", method: "PATCH", body: payload) {
             self.showToast("Settings saved")
+        }
+    }
+
+    func scanSttModels() {
+        sttBusy = true
+        postInternal("/internal/stt/scan") {
+            self.sttBusy = false
+            if let active = self.stt?.activeModelName, self.stt?.active == true {
+                self.showToast("Voice-to-Text active (\(active))")
+            } else {
+                self.showToast("Scanned local speech models")
+            }
+        }
+    }
+
+    func downloadSttModel(_ modelId: String) {
+        postInternal("/internal/stt/download", body: ["modelId": modelId]) {
+            self.showToast("Downloading speech model…")
+        }
+    }
+
+    func cancelSttDownload() {
+        postInternal("/internal/stt/cancel") {
+            self.showToast("Download cancelled")
+        }
+    }
+
+    func activateSttModel(_ modelId: String) {
+        postInternal("/internal/stt/activate", body: ["modelId": modelId]) {
+            self.cfgSttEnabled = true
+            self.showToast("Voice-to-Text model activated")
+        }
+    }
+
+    func deleteSttModel(_ modelId: String) {
+        postInternal("/internal/stt/models/\(modelId)", method: "DELETE") {
+            self.showToast("Deleted speech model")
+        }
+    }
+
+    func setSttEnabled(_ enabled: Bool) {
+        cfgSttEnabled = enabled
+        postInternal("/internal/config", method: "PATCH", body: ["stt": ["enabled": enabled]]) {
+            self.showToast(enabled ? "Voice-to-Text enabled" : "Voice-to-Text hidden on mobile")
+        }
+    }
+
+    func setSttAutoDetect(_ autoDetect: Bool) {
+        cfgSttAutoDetect = autoDetect
+        postInternal("/internal/config", method: "PATCH", body: ["stt": ["autoDetectExternal": autoDetect]]) {
+            self.showToast(autoDetect ? "Scanning Hex & other apps for models" : "External app model reuse turned off")
+        }
+    }
+
+    func setSttRemoveFillerWords(_ remove: Bool) {
+        cfgSttRemoveFillerWords = remove
+        postInternal("/internal/config", method: "PATCH", body: ["stt": ["removeFillerWords": remove]]) {
+            self.showToast(remove ? "Removing spoken pauses (um, uh, ah…)" : "Keeping raw spoken pauses")
         }
     }
 
@@ -779,16 +1040,115 @@ final class StewardStore: ObservableObject {
         self.cloudflareBin = nil
     }
 
-    private func loadSavedCloudflareToken() {
-        let path = stewardHome + "/.cloudflare-token"
-        if let raw = try? String(contentsOfFile: path, encoding: .utf8) {
+    private func loadSavedCloudflareConfig() {
+        let fm = FileManager.default
+        let tokenPath = stewardHome + "/.cloudflare-token"
+        if let raw = try? String(contentsOfFile: tokenPath, encoding: .utf8) {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 self.cloudflareToken = trimmed
-                self.cloudflareSubMode = "named"
-                self.showCustomDomainSetup = true
             }
         }
+
+        let cfgPath = stewardHome + "/config.json"
+        let hostnamePath = stewardHome + "/.cloudflare-hostname"
+        var cfgHost: String?
+        var savedMode: String?
+        if let data = fm.contents(atPath: cfgPath),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let ra = json["remoteAccess"] as? [String: Any] {
+            if let host = ra["cloudflareHostname"] as? String {
+                cfgHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let mode = ra["mode"] as? String {
+                savedMode = mode
+            }
+        }
+
+        var fileHost: String?
+        if fm.fileExists(atPath: hostnamePath),
+           let rawHost = try? String(contentsOfFile: hostnamePath, encoding: .utf8) {
+            fileHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let resolvedHost: String
+        if let fHost = fileHost {
+            if let cHost = cfgHost, !cHost.isEmpty {
+                let fileMod = (try? fm.attributesOfItem(atPath: hostnamePath)[.modificationDate] as? Date) ?? .distantPast
+                let cfgMod = (try? fm.attributesOfItem(atPath: cfgPath)[.modificationDate] as? Date) ?? .distantPast
+                resolvedHost = fileMod >= cfgMod ? fHost : cHost
+            } else {
+                resolvedHost = fHost
+            }
+        } else {
+            resolvedHost = cfgHost ?? ""
+        }
+
+        self.cloudflareHostname = resolvedHost
+        self.lastPersistedCloudflareHostname = resolvedHost
+
+        if savedMode == "cloudflare_named" && !self.cloudflareToken.isEmpty {
+            self.cloudflareSubMode = "named"
+            self.showCustomDomainSetup = true
+        } else if savedMode == nil && !self.cloudflareToken.isEmpty {
+            self.cloudflareSubMode = "named"
+            self.showCustomDomainSetup = true
+        } else if savedMode == "cloudflare_quick" {
+            self.cloudflareSubMode = "quick"
+            if !self.cloudflareToken.isEmpty || !resolvedHost.isEmpty {
+                self.showCustomDomainSetup = true
+            }
+        } else if !resolvedHost.isEmpty {
+            self.showCustomDomainSetup = true
+        }
+    }
+
+    private func saveCloudflareHostnameFile(_ hostname: String) {
+        let path = stewardHome + "/.cloudflare-hostname"
+        FileManager.default.createFile(
+            atPath: path,
+            contents: Data((hostname + "\n").utf8),
+            attributes: [.posixPermissions: 0o600]
+        )
+    }
+
+    func handleCloudflareHostnameEdited(_ value: String) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != lastPersistedCloudflareHostname else { return }
+        hasUserEditedCloudflareHostname = true
+        cloudflareHostnameSaveWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.persistCloudflareHostname()
+            }
+        }
+        cloudflareHostnameSaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+    }
+
+    func persistCloudflareHostname() {
+        cloudflareHostnameSaveWorkItem?.cancel()
+        cloudflareHostnameSaveWorkItem = nil
+        let trimmed = cloudflareHostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != lastPersistedCloudflareHostname else { return }
+        lastPersistedCloudflareHostname = trimmed
+        saveCloudflareHostnameFile(trimmed)
+        if hostRunning {
+            postInternal("/internal/config", method: "PATCH", body: [
+                "remoteAccess": [
+                    "cloudflareHostname": trimmed,
+                ]
+            ])
+        }
+    }
+
+    private func flushPendingCloudflareHostnameToDisk() {
+        let trimmed = cloudflareHostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cloudflareHostnameSaveWorkItem != nil || trimmed != lastPersistedCloudflareHostname else { return }
+        cloudflareHostnameSaveWorkItem?.cancel()
+        cloudflareHostnameSaveWorkItem = nil
+        lastPersistedCloudflareHostname = trimmed
+        saveCloudflareHostnameFile(trimmed)
     }
 
     private func saveCloudflareToken(_ token: String) {
@@ -821,6 +1181,10 @@ final class StewardStore: ObservableObject {
         }
 
         // Stop any existing cloudflared process cleanly first
+        cloudflareReconnectWorkItem?.cancel()
+        cloudflareReconnectWorkItem = nil
+        cloudflareUserStopped = false
+        cloudflareInvalidToken = false
         if let proc = cloudflareProcess, proc.isRunning {
             proc.terminate()
         }
@@ -849,11 +1213,16 @@ final class StewardStore: ObservableObject {
         }
 
         // Allow local loopback cloudflared proxy traffic on Steward host daemon
+        let trimmedHostname = cloudflareHostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        cloudflareHostnameSaveWorkItem?.cancel()
+        cloudflareHostnameSaveWorkItem = nil
+        lastPersistedCloudflareHostname = trimmedHostname
+        saveCloudflareHostnameFile(trimmedHostname)
         postInternal("/internal/config", method: "PATCH", body: [
             "remoteAccess": [
                 "mode": remoteMode,
                 "allowCloudflareTunnel": true,
-                "cloudflareHostname": cloudflareHostname.trimmingCharacters(in: .whitespacesAndNewlines),
+                "cloudflareHostname": trimmedHostname,
             ]
         ])
 
@@ -879,15 +1248,20 @@ final class StewardStore: ObservableObject {
                 }
                 if chunk.contains("Registered tunnel connection") {
                     if self.cloudflareSubMode == "named" {
+                        let wasConnected = self.cloudflareConnected
                         self.cloudflareConnected = true
                         self.cloudflareBusy = false
                         self.cloudflareMessage = nil
-                        self.showToast("Cloudflare Named Tunnel connected!")
+                        self.cloudflareAutoReconnectAttempts = 0
+                        if !wasConnected {
+                            self.showToast("Cloudflare Named Tunnel connected!")
+                        }
                     }
                 }
                 if chunk.localizedCaseInsensitiveContains("invalid tunnel token") ||
                    chunk.localizedCaseInsensitiveContains("unauthorized") ||
                    chunk.localizedCaseInsensitiveContains("failed to parse token") {
+                    self.cloudflareInvalidToken = true
                     self.cloudflareBusy = false
                     self.cloudflareMessage = "Invalid Tunnel Token — copy the token (starts with eyJ…) from Cloudflare Zero Trust → Tunnels."
                 }
@@ -912,7 +1286,31 @@ final class StewardStore: ObservableObject {
                     self.cloudflareRunning = false
                     self.cloudflareConnected = false
                     self.cloudflareBusy = false
-                    if p.terminationStatus != 0 && self.cloudflareMessage == nil && !self.isQuitting {
+                    self.syncTunnelStateToHost()
+                    if self.cloudflareSubMode == "named" &&
+                       !self.cloudflareUserStopped &&
+                       !self.isQuitting &&
+                       !self.cloudflareInvalidToken &&
+                       self.hasNamedTunnelCredentials &&
+                       self.cloudflareAutoReconnectAttempts < 6 {
+                        self.cloudflareAutoReconnectAttempts += 1
+                        let delay = min(30.0, 5.0 * Double(self.cloudflareAutoReconnectAttempts))
+                        self.cloudflareMessage = "Cloudflare Tunnel disconnected — retrying in \(Int(delay))s…"
+                        let work = DispatchWorkItem { [weak self] in
+                            Task { @MainActor [weak self] in
+                                guard let self = self,
+                                      !self.isQuitting,
+                                      !self.cloudflareUserStopped,
+                                      !self.cloudflareRunning,
+                                      self.cloudflareSubMode == "named",
+                                      self.hasNamedTunnelCredentials else { return }
+                                self.setCloudflareTunnel(enabled: true)
+                            }
+                        }
+                        self.cloudflareReconnectWorkItem?.cancel()
+                        self.cloudflareReconnectWorkItem = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+                    } else if p.terminationStatus != 0 && self.cloudflareMessage == nil && !self.isQuitting {
                         self.cloudflareMessage = "cloudflared exited (code \(p.terminationStatus)). Check your Tunnel Token or network."
                     }
                 }
@@ -923,10 +1321,15 @@ final class StewardStore: ObservableObject {
             try proc.run()
             cloudflareProcess = proc
             cloudflareRunning = true
+            syncTunnelStateToHost()
         } catch {
             cloudflareBusy = false
             cloudflareMessage = "Failed to start cloudflared: \(error.localizedDescription)"
         }
+    }
+
+    private func syncTunnelStateToHost() {
+        postInternal("/internal/keep-awake/tunnel", body: ["active": cloudflareRunning])
     }
 
     /// Polls the brand-new trycloudflare.com URL until Cloudflare DNS propagates and returns HTTP 200.
@@ -971,6 +1374,10 @@ final class StewardStore: ObservableObject {
     }
 
     func stopCloudflareTunnel() {
+        cloudflareUserStopped = true
+        cloudflareAutoReconnectAttempts = 0
+        cloudflareReconnectWorkItem?.cancel()
+        cloudflareReconnectWorkItem = nil
         if let proc = cloudflareProcess, proc.isRunning {
             proc.terminate()
         }
@@ -980,12 +1387,78 @@ final class StewardStore: ObservableObject {
         cloudflareBusy = false
         cloudflareQuickUrl = nil
         cloudflareMessage = nil
+        syncTunnelStateToHost()
         postInternal("/internal/config", method: "PATCH", body: [
             "remoteAccess": [
                 "allowCloudflareTunnel": false,
             ]
         ])
         showToast("Cloudflare Tunnel stopped")
+    }
+
+    // MARK: - Launch at Login (macOS SMAppService)
+
+    func refreshLaunchAtLoginStatus() {
+        let status = SMAppService.mainApp.status
+        switch status {
+        case .enabled:
+            launchAtLoginEnabled = true
+            launchAtLoginRequiresApproval = false
+            launchAtLoginStatusText = "Enabled"
+        case .requiresApproval:
+            launchAtLoginEnabled = true
+            launchAtLoginRequiresApproval = true
+            launchAtLoginStatusText = "Requires approval"
+        case .notRegistered:
+            launchAtLoginEnabled = false
+            launchAtLoginRequiresApproval = false
+            launchAtLoginStatusText = "Off"
+        case .notFound:
+            launchAtLoginEnabled = false
+            launchAtLoginRequiresApproval = false
+            launchAtLoginStatusText = "Unavailable"
+        @unknown default:
+            launchAtLoginEnabled = false
+            launchAtLoginRequiresApproval = false
+            launchAtLoginStatusText = "Unknown"
+        }
+        UserDefaults.standard.set(launchAtLoginStatusText, forKey: "steward.lastLaunchAtLoginStatus")
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool, silent: Bool = false) {
+        do {
+            if enabled {
+                if SMAppService.mainApp.status != .enabled {
+                    try SMAppService.mainApp.register()
+                }
+            } else {
+                let current = SMAppService.mainApp.status
+                if current == .enabled || current == .requiresApproval {
+                    try SMAppService.mainApp.unregister()
+                }
+            }
+            refreshLaunchAtLoginStatus()
+            onBannerSync?()
+            if !silent {
+                if enabled && launchAtLoginRequiresApproval {
+                    showToast("Approve Steward in System Settings → Login Items")
+                } else if enabled {
+                    showToast("Steward will launch automatically at login")
+                } else {
+                    showToast("Removed Steward from Login Items")
+                }
+            }
+        } catch {
+            refreshLaunchAtLoginStatus()
+            onBannerSync?()
+            if !silent {
+                showToast("Login item update failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 
     // MARK: - Permissions, VNC & Claude CLI Health
@@ -1052,8 +1525,88 @@ final class StewardStore: ObservableObject {
         openUrl("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
     }
 
+    private nonisolated static func shellQuote(_ value: String) -> String {
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private nonisolated static func appleScriptEscape(_ value: String) -> String {
+        return value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    func installSleepGuard() {
+        guard !sleepGuardBusy else { return }
+        let scriptPath = runtimeRoot + "/scripts/macos/install-sleep-guard.sh"
+        let binPath = sleepGuardBinPath
+        let username = NSUserName()
+
+        guard FileManager.default.fileExists(atPath: scriptPath) else {
+            showToast("Installer script missing at \(scriptPath)")
+            return
+        }
+        guard FileManager.default.isExecutableFile(atPath: binPath) else {
+            showToast("steward-sleep-guard binary missing — rebuild Steward first")
+            return
+        }
+
+        sleepGuardBusy = true
+        let shellCmd = "/bin/bash \(Self.shellQuote(scriptPath)) \(Self.shellQuote(binPath)) \(Self.shellQuote(username))"
+        let appleScript = "do shell script \"\(Self.appleScriptEscape(shellCmd))\" with administrator privileges"
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (code, _, err) = Self.runCli("/usr/bin/osascript", ["-e", appleScript])
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.sleepGuardBusy = false
+                if code == 0 {
+                    self.postInternal("/internal/keep-awake/recheck") {
+                        self.sleepGuardInstalled = true
+                        self.showToast("Lid-closed keep-awake enabled!")
+                    }
+                } else if err.localizedCaseInsensitiveContains("cancel") || err.contains("-128") {
+                    self.showToast("Admin authorization cancelled")
+                } else {
+                    let clean = err.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.showToast(clean.isEmpty ? "Failed to enable lid-closed awake" : "Setup failed: \(clean)")
+                }
+            }
+        }
+    }
+
+    func uninstallSleepGuard() {
+        guard !sleepGuardBusy else { return }
+        let scriptPath = runtimeRoot + "/scripts/macos/uninstall-sleep-guard.sh"
+        guard FileManager.default.fileExists(atPath: scriptPath) else {
+            showToast("Uninstaller script missing")
+            return
+        }
+        sleepGuardBusy = true
+        let shellCmd = "/bin/bash \(Self.shellQuote(scriptPath))"
+        let appleScript = "do shell script \"\(Self.appleScriptEscape(shellCmd))\" with administrator privileges"
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let (code, _, err) = Self.runCli("/usr/bin/osascript", ["-e", appleScript])
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.sleepGuardBusy = false
+                if code == 0 {
+                    self.postInternal("/internal/keep-awake/recheck") {
+                        self.sleepGuardInstalled = false
+                        self.showToast("Lid-closed keep-awake removed")
+                    }
+                } else if err.localizedCaseInsensitiveContains("cancel") || err.contains("-128") {
+                    self.showToast("Uninstall cancelled")
+                } else {
+                    self.showToast("Failed to remove lid-closed helper")
+                }
+            }
+        }
+    }
+
     func refreshPermissionsAndTools() {
         checkPermissionsLive()
+        refreshLaunchAtLoginStatus()
 
         let conn = NWConnection(host: "127.0.0.1", port: 5900, using: .tcp)
         conn.stateUpdateHandler = { [weak self] state in
@@ -1191,6 +1744,7 @@ struct ShadcnTextField: View {
     let placeholder: String
     @Binding var text: String
     var isSecure: Bool = false
+    var onCommit: (() -> Void)? = nil
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -1205,12 +1759,29 @@ struct ShadcnTextField: View {
                     SecureField(placeholder, text: $text)
                         .textFieldStyle(.plain)
                         .focusEffectDisabled()
+                        .autocorrectionDisabled(true)
                         .focused($focused)
+                        .onSubmit {
+                            focused = false
+                            (NSApp.keyWindow as? StewardMainWindow)?.clearTextInputFocus()
+                            onCommit?()
+                        }
                 } else {
                     TextField(placeholder, text: $text)
                         .textFieldStyle(.plain)
                         .focusEffectDisabled()
+                        .autocorrectionDisabled(true)
                         .focused($focused)
+                        .onSubmit {
+                            focused = false
+                            (NSApp.keyWindow as? StewardMainWindow)?.clearTextInputFocus()
+                            onCommit?()
+                        }
+                }
+            }
+            .onChange(of: focused) { _, isFocused in
+                if !isFocused {
+                    onCommit?()
                 }
             }
             .font(.system(size: 13))
@@ -1330,6 +1901,31 @@ struct TopNudgesView: View {
 
     var body: some View {
         VStack(spacing: 10) {
+            if let ka = store.keepAwake, ka.mode == "safety_released", let msg = ka.safetyMessage {
+                HStack(spacing: 12) {
+                    Image(systemName: "thermometer.sun.fill")
+                        .foregroundColor(.orange)
+                        .font(.system(size: 15))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Keep-Awake Released for Safety")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.white)
+                        Text(msg)
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.72))
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(Color.orange.opacity(0.14))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+                )
+            }
+
             if !store.claudeHealthy, let reason = store.claudeIssueReason {
                 HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1426,10 +2022,7 @@ struct DashboardView: View {
     @ObservedObject var store: StewardStore
 
     private var isActing: Bool {
-        store.allPermissionsGranted && store.control?.state == "active" && !(store.control?.humanActive ?? false)
-    }
-    private var isYielded: Bool {
-        store.allPermissionsGranted && store.control?.state == "active" && (store.control?.humanActive ?? false)
+        store.allPermissionsGranted && store.control?.state == "active"
     }
 
     var body: some View {
@@ -1453,20 +2046,17 @@ struct DashboardView: View {
                             Circle()
                                 .fill(
                                     !store.allPermissionsGranted ? Color.orange.opacity(0.16) :
-                                    isActing ? Theme.accent.opacity(0.18) :
-                                    isYielded ? Color.blue.opacity(0.18) : Color.white.opacity(0.08)
+                                    isActing ? Theme.accent.opacity(0.18) : Color.white.opacity(0.08)
                                 )
                                 .frame(width: 52, height: 52)
                             Image(systemName:
                                 !store.allPermissionsGranted ? "record.circle" :
-                                isActing ? "bolt.shield.fill" :
-                                isYielded ? "hand.raised.fill" : "pause.circle.fill"
+                                isActing ? "bolt.shield.fill" : "pause.circle.fill"
                             )
                             .font(.system(size: 22))
                             .foregroundColor(
                                 !store.allPermissionsGranted ? .orange :
-                                isActing ? Theme.accent :
-                                isYielded ? .blue : .white.opacity(0.7)
+                                isActing ? Theme.accent : .white.opacity(0.7)
                             )
                         }
 
@@ -1474,7 +2064,6 @@ struct DashboardView: View {
                             Text(
                                 !store.allPermissionsGranted ? "Setup Required — Permissions Missing" :
                                 isActing ? "Steward Has Control" :
-                                isYielded ? "Steward Yielded (You Are Active)" :
                                 "Steward Paused (Read-Only)"
                             )
                             .font(.system(size: 16, weight: .semibold))
@@ -1483,11 +2072,44 @@ struct DashboardView: View {
                             Text(
                                 !store.allPermissionsGranted ? "Grant Accessibility & Screen Recording permissions to turn Steward on." :
                                 isActing ? "Ready to run agents, read outputs, and relay actions from your phone." :
-                                isYielded ? "Hands off while you're using the keyboard or mouse." :
                                 "Phone can inspect windows, outputs & live view — clicking and typing are blocked."
                             )
                             .font(.system(size: 12.5))
                             .foregroundColor(.white.opacity(0.58))
+
+                            if let ka = store.keepAwake {
+                                HStack(spacing: 8) {
+                                    let kaBadge: (String, Color) = {
+                                        switch ka.mode {
+                                        case "full":
+                                            return ("Awake · Lid Closed OK", Theme.accent)
+                                        case "idle_only":
+                                            return ("Awake · Lid Open Only", .teal)
+                                        case "safety_released":
+                                            return ("Sleep Lock Released (Safety)", .orange)
+                                        default:
+                                            if !ka.enabled {
+                                                return ("Keep-Awake Off", .gray)
+                                            }
+                                            if (ka.when ?? "tunnel") == "tunnel" && !(ka.tunnelActive ?? false) {
+                                                return ("Standby · Tunnel Off", .gray)
+                                            }
+                                            return ("Keep-Awake Standby", .gray)
+                                        }
+                                    }()
+                                    StatusPill(text: kaBadge.0, color: kaBadge.1)
+                                    if ka.mode == "idle_only" && ka.allowLidClosed && !ka.clamshellHelperInstalled {
+                                        Button("Enable lid-closed…") {
+                                            store.selectedTab = .permissions
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundColor(Theme.accent)
+                                        .pointingHandCursor()
+                                    }
+                                }
+                                .padding(.top, 2)
+                            }
                         }
 
                         Spacer()
@@ -1624,8 +2246,12 @@ struct DashboardView: View {
                                             ShadcnTextField(
                                                 label: "Public URL",
                                                 placeholder: "https://steward.yourdomain.com",
-                                                text: $store.cloudflareHostname
+                                                text: $store.cloudflareHostname,
+                                                onCommit: { store.persistCloudflareHostname() }
                                             )
+                                            .onChange(of: store.cloudflareHostname) { _, newValue in
+                                                store.handleCloudflareHostnameEdited(newValue)
+                                            }
                                             ShadcnTextField(
                                                 label: "Tunnel Token",
                                                 placeholder: "eyJ… (or full cloudflared command)",
@@ -1846,6 +2472,74 @@ struct PermissionsTabView: View {
                     btnTitle: store.fullDiskGranted ? "Granted" : "Grant Full Disk Access"
                 ) { store.requestFullDiskAccessPermission() }
 
+                StewardCard {
+                    HStack(spacing: 14) {
+                        Image(systemName: store.launchAtLoginEnabled ? (store.launchAtLoginRequiresApproval ? "exclamationmark.triangle.fill" : "checkmark.circle.fill") : "power.circle.fill")
+                            .font(.system(size: 20))
+                            .foregroundColor(store.launchAtLoginRequiresApproval ? .orange : (store.launchAtLoginEnabled ? Theme.accent : .orange))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Launch at Login (Recommended)")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.white)
+                            Text(
+                                store.launchAtLoginRequiresApproval
+                                    ? "Registered in macOS Login Items — approve Steward in System Settings → General → Login Items & Extensions."
+                                    : store.launchAtLoginEnabled
+                                        ? "Enabled · Steward starts automatically after reboot and reconnects your saved Cloudflare Named Tunnel."
+                                        : "Automatically start Steward whenever your Mac restarts so it is reachable without manual launch."
+                            )
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.58))
+                        }
+                        Spacer()
+                        if store.launchAtLoginRequiresApproval {
+                            ShadcnPillButton(title: "Open Login Items", prominent: true) {
+                                store.openLoginItemsSettings()
+                            }
+                        } else if store.launchAtLoginEnabled {
+                            ShadcnPillButton(title: "Disable") {
+                                store.setLaunchAtLogin(false)
+                            }
+                        } else {
+                            ShadcnPillButton(title: "Enable at Login", prominent: true) {
+                                store.setLaunchAtLogin(true)
+                            }
+                        }
+                    }
+                }
+
+                StewardCard {
+                    HStack(spacing: 14) {
+                        Image(systemName: store.sleepGuardInstalled ? "checkmark.circle.fill" : "moon.zzz.fill")
+                            .font(.system(size: 20))
+                            .foregroundColor(store.sleepGuardInstalled ? Theme.accent : .orange)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Lid-Closed Keep-Awake (Recommended)")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.white)
+                            Text(
+                                store.sleepGuardInstalled
+                                    ? "Enabled · Mac stays awake with the lid closed (even on battery) while Steward has control, and auto-releases on handoff or crash."
+                                    : "One-time admin setup installs a crash-safe root guard (/usr/local/libexec/steward-sleep-guard) so Steward keeps your Mac awake with the lid closed on battery. Idle keep-awake works without this."
+                            )
+                            .font(.system(size: 12))
+                            .foregroundColor(.white.opacity(0.58))
+                        }
+                        Spacer()
+                        if store.sleepGuardBusy {
+                            ProgressView().controlSize(.small)
+                        } else if store.sleepGuardInstalled {
+                            ShadcnPillButton(title: "Remove", destructive: true) {
+                                store.uninstallSleepGuard()
+                            }
+                        } else {
+                            ShadcnPillButton(title: "Enable Lid-Closed Awake", prominent: true) {
+                                store.installSleepGuard()
+                            }
+                        }
+                    }
+                }
+
                 permRow(
                     title: "macOS Screen Sharing (VNC Port 5900)",
                     subtitle: "Powers low-latency noVNC live view on your phone.",
@@ -2051,12 +2745,264 @@ struct SettingsTabView: View {
                     }
                 }
 
+                // Voice-to-Text (Local Speech Recognition)
+                StewardCard {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Voice-to-Text (Mobile Dictation)")
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Text(
+                                    store.stt?.active == true
+                                        ? "Active on your phone using \(store.stt?.activeModelName ?? "local model")\(store.stt?.activeModelSourceLabel.map { " · \($0)" } ?? "")."
+                                        : "Hidden in the mobile app until a speech-to-text model is active. Automatically reuses Parakeet/Whisper models from Hex & other Mac apps."
+                                )
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.55))
+                                .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if let stt = store.stt {
+                                StatusPill(
+                                    text: stt.downloadingModelId != nil ? "Downloading" : (stt.active ? "Active" : "Not Active"),
+                                    color: stt.downloadingModelId != nil ? .orange : (stt.active ? Theme.accent : .gray)
+                                )
+                            }
+                        }
+
+                        if let stt = store.stt, !stt.supported {
+                            Text("The local speech engine binary (steward-stt) was not found in this build.")
+                                .font(.system(size: 12))
+                                .foregroundColor(.orange)
+                        } else {
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Enable Voice-to-Text in mobile app")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundColor(.white)
+                                    Text("Shows the mic button in mobile chat when a model below is active.")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(.white.opacity(0.55))
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { store.cfgSttEnabled },
+                                    set: { store.setSttEnabled($0) }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .tint(Theme.accent)
+                            }
+
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Auto-reuse models from Hex & other Mac apps")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundColor(.white)
+                                    Text("Automatically detects Parakeet & Whisper models already downloaded in Hex, FluidAudio, TypeWhisper, or MacParakeet.")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(.white.opacity(0.55))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                Spacer()
+                                ShadcnPillButton(title: store.sttBusy ? "Scanning…" : "Scan", icon: "arrow.clockwise") {
+                                    store.scanSttModels()
+                                }
+                                Toggle("", isOn: Binding(
+                                    get: { store.cfgSttAutoDetect },
+                                    set: { store.setSttAutoDetect($0) }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .tint(Theme.accent)
+                            }
+
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Remove spoken pauses & filler words")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundColor(.white)
+                                    Text("Automatically strips “um”, “uh”, “ah”, “er”, and “hmm” from live and final transcripts.")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(.white.opacity(0.55))
+                                }
+                                Spacer()
+                                Toggle("", isOn: Binding(
+                                    get: { store.cfgSttRemoveFillerWords },
+                                    set: { store.setSttRemoveFillerWords($0) }
+                                ))
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .tint(Theme.accent)
+                            }
+
+                            if let err = store.stt?.lastError, !err.isEmpty {
+                                Text(err)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.orange)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+
+                            if let models = store.stt?.models, !models.isEmpty {
+                                VStack(spacing: 8) {
+                                    ForEach(models) { model in
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack(alignment: .center, spacing: 10) {
+                                                VStack(alignment: .leading, spacing: 3) {
+                                                    HStack(spacing: 6) {
+                                                        Text(model.name)
+                                                            .font(.system(size: 13, weight: .semibold))
+                                                            .foregroundColor(.white)
+                                                        if model.recommended {
+                                                            Text("Recommended")
+                                                                .font(.system(size: 10, weight: .semibold))
+                                                                .padding(.horizontal, 6)
+                                                                .padding(.vertical, 2)
+                                                                .background(Theme.accent.opacity(0.16))
+                                                                .foregroundColor(Theme.accent)
+                                                                .clipShape(Capsule())
+                                                        }
+                                                        if let srcLabel = model.sourceLabel, model.installed {
+                                                            Text(srcLabel)
+                                                                .font(.system(size: 10, weight: .medium))
+                                                                .padding(.horizontal, 6)
+                                                                .padding(.vertical, 2)
+                                                                .background(Color.white.opacity(0.08))
+                                                                .foregroundColor(.white.opacity(0.75))
+                                                                .clipShape(Capsule())
+                                                        }
+                                                    }
+                                                    Text("\(model.sizeLabel) · \(model.languages) — \(model.description)")
+                                                        .font(.system(size: 11.5))
+                                                        .foregroundColor(.white.opacity(0.55))
+                                                        .fixedSize(horizontal: false, vertical: true)
+                                                }
+                                                Spacer()
+                                                if model.state == "downloading" {
+                                                    ShadcnPillButton(title: "Cancel", icon: "xmark") {
+                                                        store.cancelSttDownload()
+                                                    }
+                                                } else if model.active {
+                                                    HStack(spacing: 6) {
+                                                        StatusPill(text: "Active", color: Theme.accent)
+                                                        if model.canDelete {
+                                                            Button {
+                                                                store.deleteSttModel(model.id)
+                                                            } label: {
+                                                                Image(systemName: "trash")
+                                                                    .font(.system(size: 12))
+                                                                    .foregroundColor(.white.opacity(0.55))
+                                                                    .frame(width: 28, height: 28)
+                                                                    .background(Color.white.opacity(0.06))
+                                                                    .clipShape(Circle())
+                                                            }
+                                                            .buttonStyle(.plain)
+                                                            .pointingHandCursor()
+                                                        }
+                                                    }
+                                                } else if model.installed {
+                                                    HStack(spacing: 6) {
+                                                        ShadcnPillButton(title: "Use Model", icon: "checkmark.circle", prominent: true) {
+                                                            store.activateSttModel(model.id)
+                                                        }
+                                                        if model.canDelete {
+                                                            Button {
+                                                                store.deleteSttModel(model.id)
+                                                            } label: {
+                                                                Image(systemName: "trash")
+                                                                    .font(.system(size: 12))
+                                                                    .foregroundColor(.white.opacity(0.55))
+                                                                    .frame(width: 28, height: 28)
+                                                                    .background(Color.white.opacity(0.06))
+                                                                    .clipShape(Circle())
+                                                            }
+                                                            .buttonStyle(.plain)
+                                                            .pointingHandCursor()
+                                                        }
+                                                    }
+                                                } else {
+                                                    ShadcnPillButton(title: "Download", icon: "arrow.down.circle") {
+                                                        store.downloadSttModel(model.id)
+                                                    }
+                                                    .disabled(store.stt?.downloadingModelId != nil)
+                                                    .opacity(store.stt?.downloadingModelId != nil ? 0.45 : 1)
+                                                }
+                                            }
+
+                                            if model.state == "downloading" {
+                                                VStack(alignment: .leading, spacing: 4) {
+                                                    ProgressView(value: model.downloadProgress ?? 0.05)
+                                                        .progressViewStyle(.linear)
+                                                        .tint(Theme.accent)
+                                                    Text(model.downloadMessage ?? "Downloading…")
+                                                        .font(.system(size: 11))
+                                                        .foregroundColor(.white.opacity(0.6))
+                                                }
+                                            } else if let mErr = model.error, !mErr.isEmpty {
+                                                Text(mErr)
+                                                    .font(.system(size: 11))
+                                                    .foregroundColor(.orange)
+                                            }
+                                        }
+                                        .padding(11)
+                                        .background(Theme.inputBg)
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .stroke(
+                                                    model.active ? Theme.accent.opacity(0.45) : Color.white.opacity(0.08),
+                                                    lineWidth: 1
+                                                )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Control & Live View
                 StewardCard {
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Control & Live View")
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundColor(.white)
+
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 8) {
+                                    Text("Launch Steward at login")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundColor(.white)
+                                    StatusPill(
+                                        text: store.launchAtLoginStatusText,
+                                        color: store.launchAtLoginRequiresApproval ? .orange : (store.launchAtLoginEnabled ? Theme.accent : .gray)
+                                    )
+                                }
+                                Text(
+                                    store.launchAtLoginRequiresApproval
+                                        ? "Waiting for approval in System Settings → General → Login Items & Extensions."
+                                        : "Automatically starts Steward (and reconnects your saved Cloudflare Named Tunnel) whenever this Mac restarts."
+                                )
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.white.opacity(0.55))
+                                .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer()
+                            if store.launchAtLoginRequiresApproval {
+                                ShadcnPillButton(title: "Approve…", prominent: true) {
+                                    store.openLoginItemsSettings()
+                                }
+                            }
+                            Toggle("", isOn: Binding(
+                                get: { store.launchAtLoginEnabled },
+                                set: { store.setLaunchAtLogin($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .tint(Theme.accent)
+                        }
 
                         VStack(alignment: .leading, spacing: 6) {
                             Text("State after reboot")
@@ -2068,29 +3014,121 @@ struct SettingsTabView: View {
                             }
                         }
 
-                        HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("Auto-yield on Mac keyboard/mouse")
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundColor(.white)
-                                Text("Automatically hand control back when physical keyboard or mouse input is detected on this Mac. Turn off for manual Take Back / hand off only.")
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(.white.opacity(0.55))
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer()
-                            Toggle("", isOn: $store.cfgAutoYieldOnHumanInput)
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .tint(Theme.accent)
-                        }
-
                         ShadcnTextField(
                             label: "VNC Screen Sharing Password (optional)",
                             placeholder: "Leave blank if local Screen Sharing has no password",
                             text: $store.cfgVncPassword,
                             isSecure: true
                         )
+                    }
+                }
+
+                // Keep Mac Awake
+                StewardCard {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Keep Mac Awake")
+                                    .font(.system(size: 14.5, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Text("Prevents display sleep, screensaver lock (lid open), and lid-closed sleep so Steward stays reachable — and releases cleanly when stopped.")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.white.opacity(0.55))
+                            }
+                            Spacer()
+                            if let ka = store.keepAwake {
+                                StatusPill(
+                                    text: ka.mode == "full" ? "Lid Closed OK" :
+                                          ka.mode == "idle_only" ? "Lid Open Only" :
+                                          ka.mode == "safety_released" ? "Safety Released" :
+                                          ka.enabled ? "Standby" : "Off",
+                                    color: ka.mode == "full" ? Theme.accent :
+                                           ka.mode == "idle_only" ? .teal :
+                                           ka.mode == "safety_released" ? .orange : .gray
+                                )
+                            }
+                        }
+
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Enable Keep Mac Awake")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(.white)
+                                Text("Prevents display sleep, screensaver auto-lock (while lid is open), and idle system sleep.")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(.white.opacity(0.55))
+                            }
+                            Spacer()
+                            Toggle("", isOn: $store.cfgKeepAwakeEnabled)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .tint(Theme.accent)
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Keep awake when")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(.white.opacity(0.65))
+                            HStack(spacing: 10) {
+                                keepAwakeWhenChoice("Tunnel Active", value: "tunnel")
+                                keepAwakeWhenChoice("App Open", value: "always")
+                                keepAwakeWhenChoice("Has Control", value: "control")
+                            }
+                            .opacity(store.cfgKeepAwakeEnabled ? 1 : 0.45)
+                            .disabled(!store.cfgKeepAwakeEnabled)
+                        }
+
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Stay awake with laptop lid closed")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(.white)
+                                Text(
+                                    store.sleepGuardInstalled
+                                        ? "Uses Steward's crash-safe sleep guard so the Mac stays running in clamshell mode even on battery."
+                                        : "Requires one-time admin authorization in Permissions to install the crash-safe sleep guard."
+                                )
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.white.opacity(0.55))
+                            }
+                            Spacer()
+                            if !store.sleepGuardInstalled {
+                                ShadcnPillButton(title: "Enable…", prominent: true) {
+                                    store.installSleepGuard()
+                                }
+                            }
+                            Toggle("", isOn: $store.cfgKeepAwakeAllowLidClosed)
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .tint(Theme.accent)
+                                .disabled(!store.cfgKeepAwakeEnabled)
+                        }
+
+                        HStack(alignment: .center, spacing: 14) {
+                            ShadcnTextField(
+                                label: "Battery safety cutoff (% on battery)",
+                                placeholder: "10",
+                                text: $store.cfgKeepAwakeMinBatteryPct
+                            )
+                            .frame(width: 220)
+
+                            Spacer()
+
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Release if overheating with lid closed")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundColor(.white)
+                                    Text("Releases sleep lock & notifies you if thermal pressure reaches serious/critical.")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(.white.opacity(0.5))
+                                }
+                                Toggle("", isOn: $store.cfgKeepAwakeThermalLidClosed)
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .tint(Theme.accent)
+                            }
+                        }
                     }
                 }
 
@@ -2101,10 +3139,10 @@ struct SettingsTabView: View {
                             .font(.system(size: 14.5, weight: .semibold))
                             .foregroundColor(.white)
                         HStack(spacing: 14) {
-                            ShadcnTextField(label: "Watch %", placeholder: "25", text: $store.cfgWatchPct)
-                            ShadcnTextField(label: "Warn %", placeholder: "15", text: $store.cfgWarnPct)
-                            ShadcnTextField(label: "Act %", placeholder: "8", text: $store.cfgActPct)
-                            ShadcnTextField(label: "Protect %", placeholder: "4", text: $store.cfgProtectPct)
+                            ShadcnTextField(label: "Watch %", placeholder: "15", text: $store.cfgWatchPct)
+                            ShadcnTextField(label: "Warn %", placeholder: "8", text: $store.cfgWarnPct)
+                            ShadcnTextField(label: "Act %", placeholder: "5", text: $store.cfgActPct)
+                            ShadcnTextField(label: "Protect %", placeholder: "3", text: $store.cfgProtectPct)
                         }
                     }
                 }
@@ -2126,6 +3164,28 @@ struct SettingsTabView: View {
             }
             .padding(28)
         }
+    }
+
+    private func keepAwakeWhenChoice(_ title: String, value: String) -> some View {
+        let selected = store.cfgKeepAwakeWhen == value
+        return Button {
+            store.cfgKeepAwakeWhen = value
+        } label: {
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(selected ? Theme.accent.opacity(0.18) : Theme.inputBg)
+                .foregroundColor(selected ? Theme.accent : .white.opacity(0.65))
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(selected ? Theme.accent.opacity(0.5) : Color.white.opacity(0.11), lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .pointingHandCursor()
     }
 
     private func stateChoice(_ title: String, value: String) -> some View {
@@ -2192,13 +3252,11 @@ struct MainContentView: View {
                         }
                         Text(
                             !store.allPermissionsGranted ? "Permissions needed" :
-                            (store.control?.state == "active" && (store.control?.humanActive ?? false)) ? "Yielded · Mac active" :
                             store.control?.state == "active" ? "Active" : "Paused"
                         )
                         .font(.system(size: 11))
                         .foregroundColor(
                             !store.allPermissionsGranted ? .orange :
-                            (store.control?.state == "active" && (store.control?.humanActive ?? false)) ? .blue :
                             store.control?.state == "active" ? Theme.accent : .white.opacity(0.45)
                         )
                     }
@@ -2281,6 +3339,9 @@ struct MainContentView: View {
         .ignoresSafeArea(.all, edges: .top)
         .preferredColorScheme(.dark)
         .frame(minWidth: 920, minHeight: 620)
+        .onChange(of: store.selectedTab) { _, _ in
+            (NSApp.keyWindow as? StewardMainWindow)?.clearTextInputFocus()
+        }
     }
 }
 
@@ -2378,18 +3439,116 @@ struct StewardToastView: View {
     }
 }
 
+// MARK: - AppKit Main Window (No Auto-Focus / No AutoFill on Text Inputs)
+
+@MainActor
+final class StewardMainWindow: NSWindow {
+    private var allowTextInputFocusDepth = 0
+
+    private static func isEditableTextResponder(_ responder: NSResponder?) -> Bool {
+        if let tf = responder as? NSTextField {
+            return tf.isEditable
+        }
+        if let tv = responder as? NSTextView {
+            return tv.isEditable
+        }
+        return false
+    }
+
+    private static func isInsideEditableTextView(_ view: NSView?) -> Bool {
+        var current = view
+        while let v = current {
+            if let tf = v as? NSTextField, tf.isEditable {
+                return true
+            }
+            if let tv = v as? NSTextView, tv.isEditable {
+                return true
+            }
+            current = v.superview
+        }
+        return false
+    }
+
+    func clearTextInputFocus() {
+        if Self.isEditableTextResponder(firstResponder) {
+            super.makeFirstResponder(nil)
+        }
+    }
+
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        if Self.isEditableTextResponder(responder) && allowTextInputFocusDepth == 0 {
+            if responder === firstResponder {
+                return super.makeFirstResponder(responder)
+            }
+            if let tv = responder as? NSTextView,
+               let delegate = tv.delegate as? NSResponder,
+               delegate === firstResponder {
+                return super.makeFirstResponder(responder)
+            }
+            return false
+        }
+        return super.makeFirstResponder(responder)
+    }
+
+    override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
+        let editor = super.fieldEditor(createFlag, for: object)
+        if let tv = editor as? NSTextView {
+            tv.isAutomaticTextCompletionEnabled = false
+            tv.isAutomaticSpellingCorrectionEnabled = false
+            tv.isAutomaticQuoteSubstitutionEnabled = false
+            tv.isAutomaticDashSubstitutionEnabled = false
+            tv.isAutomaticTextReplacementEnabled = false
+            tv.inlinePredictionType = .no
+        }
+        return editor
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown:
+            let hitPoint = contentView?.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+            let hitView = contentView?.hitTest(hitPoint)
+            if Self.isInsideEditableTextView(hitView) {
+                allowTextInputFocusDepth += 1
+                defer { allowTextInputFocusDepth -= 1 }
+                super.sendEvent(event)
+                return
+            } else if Self.isEditableTextResponder(firstResponder) {
+                super.makeFirstResponder(nil)
+            }
+        case .keyDown:
+            if event.keyCode == 48 { // Tab / Shift-Tab
+                allowTextInputFocusDepth += 1
+                defer { allowTextInputFocusDepth -= 1 }
+                super.sendEvent(event)
+                return
+            }
+            if event.keyCode == 53 && Self.isEditableTextResponder(firstResponder) { // Escape
+                super.makeFirstResponder(nil)
+                return
+            }
+        default:
+            break
+        }
+        super.sendEvent(event)
+    }
+}
+
 // MARK: - AppKit Delegate (Window + Curvy Menu Bar Icon with Live Status Dot)
 
 @MainActor
 final class StewardAppDelegate: NSObject, NSApplicationDelegate {
     private let store = StewardStore()
-    private var mainWindow: NSWindow!
+    private var mainWindow: StewardMainWindow!
     private var statusItem: NSStatusItem!
     private var statusDotView: NSView?
     private var menuStatusItem: NSMenuItem!
+    private var menuKeepAwakeItem: NSMenuItem!
     private var menuToggleItem: NSMenuItem!
     private var menuTunnelItem: NSMenuItem!
     private var menuPairItem: NSMenuItem!
+    private var menuLaunchAtLoginItem: NSMenuItem!
+    private var sigTermSource: DispatchSourceSignal?
 #if canImport(Sparkle)
     private var updaterController: SPUStandardUpdaterController?
 #endif
@@ -2411,8 +3570,20 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
             self?.onCheckForUpdates()
         }
         store.start()
+        installSignalHandlers()
         syncStatusAndMenu()
         showMainWindow()
+    }
+
+    private func installSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in
+            self?.store.stopChildProcesses()
+            NSApp.terminate(nil)
+        }
+        source.resume()
+        sigTermSource = source
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -2462,7 +3633,7 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupMainWindow() {
         let hosting = NSHostingController(rootView: MainContentView(store: store))
-        mainWindow = NSWindow(contentViewController: hosting)
+        mainWindow = StewardMainWindow(contentViewController: hosting)
         mainWindow.title = ""
         mainWindow.titleVisibility = .hidden
         mainWindow.titlebarAppearsTransparent = true
@@ -2502,6 +3673,9 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
         menuStatusItem = NSMenuItem(title: "Status: Checking…", action: nil, keyEquivalent: "")
         menuStatusItem.isEnabled = false
         menu.addItem(menuStatusItem)
+        menuKeepAwakeItem = NSMenuItem(title: "Keep-Awake: Standby", action: nil, keyEquivalent: "")
+        menuKeepAwakeItem.isEnabled = false
+        menu.addItem(menuKeepAwakeItem)
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Open Steward", action: #selector(showMainWindow), keyEquivalent: "o"))
         menuToggleItem = NSMenuItem(title: "Permissions Required…", action: #selector(onToggleControl), keyEquivalent: "p")
@@ -2510,6 +3684,8 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(menuTunnelItem)
         menuPairItem = NSMenuItem(title: "Copy Pairing Code", action: #selector(onCopyPairing), keyEquivalent: "")
         menu.addItem(menuPairItem)
+        menuLaunchAtLoginItem = NSMenuItem(title: "Launch at Login", action: #selector(onToggleLaunchAtLogin), keyEquivalent: "")
+        menu.addItem(menuLaunchAtLoginItem)
         menu.addItem(NSMenuItem(title: "Check for Updates…", action: #selector(onCheckForUpdates), keyEquivalent: "u"))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit Steward (Cut All Access)", action: #selector(onQuit), keyEquivalent: "q"))
@@ -2519,7 +3695,6 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
     private func syncStatusAndMenu() {
         let permsOk = store.allPermissionsGranted
         let state = store.control?.state ?? "paused"
-        let human = store.control?.humanActive ?? false
         let isActive = permsOk && state == "active"
 
         statusItem.button?.image = makeCurvyMenuBarIcon(active: isActive)
@@ -2535,11 +3710,6 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
             statusItem.button?.toolTip = "Steward — Claude CLI Needs Attention"
             menuStatusItem.title = "● Claude CLI Issue"
             menuToggleItem.title = isActive ? "Pause Steward (Read-Only)" : "Resume Steward"
-        } else if isActive && human {
-            dotColor = NSColor.systemBlue
-            statusItem.button?.toolTip = "Steward — Yielded (You Are Active)"
-            menuStatusItem.title = "● Yielded · You are active"
-            menuToggleItem.title = "Hand Back Control"
         } else if isActive {
             dotColor = NSColor.systemGreen
             statusItem.button?.toolTip = "Steward — Active"
@@ -2558,15 +3728,39 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
         }
         statusDotView?.layer?.backgroundColor = dotColor.cgColor
 
+        if let ka = store.keepAwake {
+            switch ka.mode {
+            case "full":
+                menuKeepAwakeItem.title = "☀ Awake · Lid Closed OK"
+            case "idle_only":
+                menuKeepAwakeItem.title = "☀ Awake · Lid Open Only"
+            case "safety_released":
+                menuKeepAwakeItem.title = "⚠ Sleep Lock Released (Safety)"
+            default:
+                if !ka.enabled {
+                    menuKeepAwakeItem.title = "☾ Keep-Awake: Off"
+                } else if (ka.when ?? "tunnel") == "tunnel" && !(ka.tunnelActive ?? false) {
+                    menuKeepAwakeItem.title = "☾ Keep-Awake: Standby (Tunnel Off)"
+                } else {
+                    menuKeepAwakeItem.title = "☾ Keep-Awake: Standby (Normal Sleep)"
+                }
+            }
+        } else {
+            menuKeepAwakeItem.title = "☾ Keep-Awake: Standby"
+        }
+
         menuTunnelItem.title = store.cloudflareConnected ? "✓ Cloudflare Tunnel: ON" : store.cloudflareRunning ? "Cloudflare Tunnel: Connecting…" : "Cloudflare Tunnel: OFF"
         if !store.pairingCode.isEmpty {
             menuPairItem.title = "Copy Pairing Code (\(store.pairingCode))"
         }
+        menuLaunchAtLoginItem.state = store.launchAtLoginEnabled ? .on : .off
+        menuLaunchAtLoginItem.title = store.launchAtLoginRequiresApproval ? "Launch at Login (Approve…)" : "Launch at Login"
     }
 
     @objc func showMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
         mainWindow.makeKeyAndOrderFront(nil)
+        mainWindow.clearTextInputFocus()
     }
 
     @objc private func onToggleControl() {
@@ -2586,6 +3780,14 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
         if !store.pairingCode.isEmpty {
             store.copy(store.pairingCode, label: "pairing code")
         }
+    }
+
+    @objc private func onToggleLaunchAtLogin() {
+        if store.launchAtLoginRequiresApproval {
+            store.openLoginItemsSettings()
+            return
+        }
+        store.setLaunchAtLogin(!store.launchAtLoginEnabled)
     }
 
     @objc private func onCheckForUpdates() {

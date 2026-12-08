@@ -40,7 +40,13 @@ import {
   parseSwitchWindowIntent,
   type PendingChannelIntent,
 } from './pending-intent.js';
-import { formatRecipesPromptSection, listSavedRecipes } from './recipes.js';
+import {
+  autoMineRecipesFromLogs,
+  extractStewardOsCallsFromCommand,
+  formatRecipesPromptSection,
+  listSavedRecipes,
+  recordRecipeOutcome,
+} from './recipes.js';
 import { detectScreenshotIntent, type RelayEngine } from './relay.js';
 import type { ScriptRunner } from './scripts-runner.js';
 import type { TaskCheckContext, TaskCheckExecutionResult } from './tasks.js';
@@ -51,7 +57,12 @@ class ClaudeCliExecutionError extends Error {
   public readonly stderr: string;
   public readonly exitCode: number | null;
   public readonly timedOut: boolean;
+  public readonly timeoutKind?: 'idle' | 'max_run';
   public readonly aborted: boolean;
+  public readonly sessionId?: string;
+  public readonly partialText: string;
+  public readonly steps: string[];
+  public readonly skillsUsed: string[];
 
   constructor(
     message: string,
@@ -61,7 +72,12 @@ class ClaudeCliExecutionError extends Error {
       stderr: string;
       exitCode: number | null;
       timedOut: boolean;
+      timeoutKind?: 'idle' | 'max_run';
       aborted?: boolean;
+      sessionId?: string;
+      partialText?: string;
+      steps?: string[];
+      skillsUsed?: string[];
     },
   ) {
     super(message);
@@ -71,8 +87,52 @@ class ClaudeCliExecutionError extends Error {
     this.stderr = meta.stderr;
     this.exitCode = meta.exitCode;
     this.timedOut = meta.timedOut;
+    this.timeoutKind = meta.timeoutKind;
     this.aborted = Boolean(meta.aborted);
+    this.sessionId = meta.sessionId;
+    this.partialText = meta.partialText ?? '';
+    this.steps = meta.steps ?? [];
+    this.skillsUsed = meta.skillsUsed ?? [];
   }
+}
+
+export interface InterruptedRunCheckpoint {
+  channel: string;
+  userMessageId?: string;
+  originalPrompt: string;
+  attachments?: MediaAttachment[];
+  taskContextId?: string;
+  sessionId?: string;
+  completedSteps: string[];
+  inProgressStep?: string;
+  partialText?: string;
+  timeoutKind?: 'idle' | 'max_run';
+  reason?: 'idle_timeout' | 'max_run_timeout' | 'error' | 'aborted' | 'host_restart';
+  hadMutatingOrRelayStep?: boolean;
+  relayHints?: string[];
+  createdAt: string;
+}
+
+export interface InFlightRunRecord {
+  runId: string;
+  channel: string;
+  userMessageId?: string;
+  originalPrompt: string;
+  attachments?: MediaAttachment[];
+  taskContextId?: string;
+  sessionId?: string;
+  model?: string;
+  completedSteps: string[];
+  inProgressStep?: string;
+  partialText?: string;
+  trace: ChatTraceItem[];
+  toolEvents?: TraceToolEvent[];
+  hadMutatingOrRelayStep: boolean;
+  relayHints: string[];
+  startedAt: string;
+  updatedAt: string;
+  interruptedAt?: string;
+  interruptedReason?: 'host_restart' | 'crash';
 }
 
 export interface AgentContextProviders {
@@ -88,6 +148,8 @@ export interface AgentContextProviders {
   applyTaskDirectives?: (directives: TaskActionDirective[]) => Promise<TaskUpdateSummary[]>;
   listSchedules?: () => ScheduleItem[];
   registerHostMedia?: (rawPath: string, caption?: string) => Promise<MediaAttachment | null>;
+  onRecipeFailure?: (slug: string, fallbackCommands?: string[]) => void;
+  onSweepBrokenRecipes?: (fallbackCommands?: string[]) => void;
 }
 
 export interface AgentTurnResult {
@@ -107,6 +169,7 @@ export interface AgentTurnResult {
   proactiveAlerts?: ProactiveAlert[];
   taskUpdates?: TaskUpdateSummary[];
   referencedTaskIds?: string[];
+  suppressedForShutdown?: boolean;
 }
 
 export interface ParsedScheduleIntent {
@@ -391,13 +454,18 @@ export function isSyntheticInputBashCommand(command: string): boolean {
 
 export interface ClaudeStreamToolHooks {
   onToolStart?: (toolUseId: string | undefined, name: string, input: Record<string, unknown> | undefined) => void;
-  onToolEnd?: (toolUseId: string | undefined) => void;
+  onToolEnd?: (toolUseId: string | undefined, meta?: { isError?: boolean; output?: string }) => void;
+  onUserMessageReplay?: () => void;
+  onResult?: () => void;
+  onActivity?: () => void;
 }
 
 export interface ClaudeStreamUpdate {
   phase: ChatRunState['phase'];
   statusText: string;
   model?: string;
+  sessionId?: string;
+  partialText?: string;
   trace: ChatTraceItem[];
   streamingMarkdown: string;
   structural: boolean;
@@ -422,6 +490,7 @@ export class ClaudeStreamTracker {
   private seq = 0;
 
   private model: string | undefined;
+  private sessionId: string | undefined;
   private phase: ChatRunState['phase'] = 'starting';
   private statusText = 'Connecting to Claude…';
   private streamingMarkdown = '';
@@ -460,6 +529,8 @@ export class ClaudeStreamTracker {
       phase: this.phase,
       statusText: this.statusText,
       model: this.model,
+      sessionId: this.sessionId,
+      partialText: this.getPartialText(),
       trace: this.trace.map((t) => ({ ...t })),
       streamingMarkdown: this.streamingMarkdown,
       structural,
@@ -510,12 +581,45 @@ export class ClaudeStreamTracker {
     return this.model;
   }
 
+  public getSessionId(): string | undefined {
+    return this.sessionId;
+  }
+
+  public getSteps(): string[] {
+    return [...this.steps];
+  }
+
+  public getSkillsUsed(): string[] {
+    return Array.from(this.skillsUsed);
+  }
+
+  public getPartialText(): string {
+    if (!this.parsedAnyJson) return '';
+    return (this.resultText || this.assistantChunks.join('\n\n') || this.currentTurnText || this.streamingMarkdown).trim();
+  }
+
+  public recordSteer(detail: string): void {
+    const now = new Date().toISOString();
+    this.pushTrace({
+      id: this.nextId('steer'),
+      kind: 'status',
+      title: 'Steered by user',
+      detail: detail.slice(0, MAX_TOOL_DETAIL_CHARS),
+      status: 'done',
+      startedAt: now,
+      finishedAt: now,
+    });
+    this.statusText = 'Incorporating your update…';
+    this.emit(true, `steered: ${detail.slice(0, 120)}`);
+  }
+
   public getResult(): {
     text: string;
     steps: string[];
     skillsUsed: string[];
     trace: ChatTraceItem[];
     model?: string;
+    sessionId?: string;
   } {
     this.flush();
     const now = new Date().toISOString();
@@ -535,6 +639,7 @@ export class ClaudeStreamTracker {
       skillsUsed: Array.from(this.skillsUsed),
       trace: this.getTrace(),
       model: this.model,
+      sessionId: this.sessionId,
     };
   }
 
@@ -566,6 +671,9 @@ export class ClaudeStreamTracker {
       return;
     }
     this.parsedAnyJson = true;
+    if (typeof obj.session_id === 'string' && obj.session_id.trim()) {
+      this.sessionId = obj.session_id.trim();
+    }
     const now = new Date().toISOString();
 
     if (obj.type === 'system') {
@@ -605,11 +713,13 @@ export class ClaudeStreamTracker {
     }
 
     if (obj.type === 'stream_event' && obj.event && typeof obj.event === 'object') {
+      this.toolHooks?.onActivity?.();
       this.consumeStreamEvent(obj.event as Record<string, unknown>, now);
       return;
     }
 
     if (obj.type === 'assistant') {
+      this.toolHooks?.onActivity?.();
       const msg = obj.message as
         | {
             model?: string;
@@ -709,15 +819,22 @@ export class ClaudeStreamTracker {
     if (obj.type === 'user') {
       const msg = obj.message as
         | {
-            content?: Array<{
-              type?: string;
-              tool_use_id?: string;
-              content?: unknown;
-              is_error?: boolean;
-            }>;
+            content?:
+              | string
+              | Array<{
+                  type?: string;
+                  tool_use_id?: string;
+                  content?: unknown;
+                  is_error?: boolean;
+                }>;
           }
         | undefined;
       const blocks = Array.isArray(msg?.content) ? msg.content : [];
+      const hasToolResult = blocks.some((b) => b.type === 'tool_result');
+      if (!hasToolResult) {
+        this.toolHooks?.onUserMessageReplay?.();
+        return;
+      }
       for (const block of blocks) {
         if (block.type !== 'tool_result') continue;
         const target =
@@ -729,11 +846,11 @@ export class ClaudeStreamTracker {
           target.output = rawOut ? rawOut.slice(0, MAX_TOOL_OUTPUT_CHARS) : undefined;
           target.status = isErr ? 'error' : 'done';
           target.finishedAt = now;
-          this.toolHooks?.onToolEnd?.(block.tool_use_id ?? target.toolUseId);
+          this.toolHooks?.onToolEnd?.(block.tool_use_id ?? target.toolUseId, { isError: isErr, output: rawOut });
           this.statusText = isErr ? `${target.title} failed` : `Finished ${target.title}`;
           this.emit(true, `tool ${target.status}: ${target.title}`);
         } else if (block.tool_use_id) {
-          this.toolHooks?.onToolEnd?.(block.tool_use_id);
+          this.toolHooks?.onToolEnd?.(block.tool_use_id, { isError: isErr, output: rawOut });
         }
       }
       return;
@@ -756,6 +873,7 @@ export class ClaudeStreamTracker {
       this.phase = isErr ? 'error' : 'done';
       this.statusText = isErr ? 'Claude returned an error' : 'Finalizing response…';
       this.emit(true);
+      this.toolHooks?.onResult?.();
     }
   }
 
@@ -940,6 +1058,313 @@ export function extractAttachScreenshotTag(markdown: string): {
   return { cleanMarkdown, requested, windowId };
 }
 
+const INTERRUPTED_CHECKPOINT_TTL_MS = 24 * 60 * 60 * 1000;
+const UNANSWERED_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+function formatHumanDurationApprox(ms?: number): string {
+  if (!ms || ms <= 0) return 'a while';
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${Math.max(1, totalSec)} seconds`;
+  const mins = Math.round(totalSec / 60);
+  if (mins < 60) return mins === 1 ? '1 minute' : `${mins} minutes`;
+  const hrs = Math.round(mins / 60);
+  return hrs === 1 ? '1 hour' : `${hrs} hours`;
+}
+
+function describeTraceToolHuman(item: ChatTraceItem): string {
+  const title = (item.title || item.toolName || 'Ran a step').trim();
+  const detail = (item.detail || '').trim();
+
+  if (title.startsWith('OS · ')) {
+    const action = title.slice(5).trim();
+    if (action === 'relay-message') {
+      const appMatch = detail.match(/relay-message\s+\S+\s+"([^"]+)"/);
+      return appMatch ? `Sent a message to ${appMatch[1]}` : 'Sent a message to another app';
+    }
+    if (action === 'hand-task') {
+      const targetMatch = detail.match(/hand-task\s+([^\s"']+)/);
+      return targetMatch ? `Sent a task to ${targetMatch[1]}` : 'Sent a task to another app';
+    }
+    if (action === 'ide-action') {
+      const ideMatch = detail.match(/ide-action\s+([a-z-]+)\s+([a-z0-9_-]+)/i);
+      if (ideMatch) {
+        const sub = ideMatch[1].toLowerCase();
+        const ide = ideMatch[2];
+        if (sub === 'send-message') return `Sent a message to ${ide}`;
+        if (sub === 'new-chat') return `Opened a new chat in ${ide}`;
+        if (sub === 'read-reply') return `Read reply from ${ide}`;
+        if (sub === 'list-chats') return `Listed chats in ${ide}`;
+        if (sub === 'switch-chat') return `Switched chat in ${ide}`;
+      }
+      return 'Ran IDE action';
+    }
+    if (action === 'paste-media') {
+      const appMatch = detail.match(/paste-media\s+\S+\s+"([^"]+)"/);
+      return appMatch ? `Shared media with ${appMatch[1]}` : 'Shared media with another app';
+    }
+    if (action === 'focus-window' || action === 'switch-window') return 'Switched to a desktop window';
+    if (action === 'open-app') return 'Opened an app';
+    if (action === 'close-app') return 'Closed an app';
+    if (action === 'read-window' || action === 'ocr' || action === 'window-context') return 'Read window contents';
+    if (action === 'list-windows') return 'Checked open windows';
+    if (action === 'screenshot') return 'Took a screenshot';
+    return `Performed desktop action (${action.replace(/-/g, ' ')})`;
+  }
+
+  if (/^Read\s+/i.test(title)) return `Checked ${title.slice(5).trim()}`;
+  if (/^Edit\s+/i.test(title)) return `Edited ${title.slice(5).trim()}`;
+  if (/^Write\s+/i.test(title)) return `Updated ${title.slice(6).trim()}`;
+  if (/^Search\s+/i.test(title)) return title;
+  if (title === 'Run command' && detail) {
+    const firstLine = detail.split('\n')[0].trim();
+    return `Ran \`${firstLine.slice(0, 64)}${firstLine.length > 64 ? '…' : ''}\``;
+  }
+  return title;
+}
+
+export function extractRelayAndMutationInfo(trace: ChatTraceItem[]): {
+  hadMutatingOrRelayStep: boolean;
+  relayHints: string[];
+} {
+  let hadMutatingOrRelayStep = false;
+  const relayHints: string[] = [];
+
+  for (const item of trace) {
+    if (item.kind !== 'tool') continue;
+    const title = (item.title || item.toolName || '').trim();
+    const detail = (item.detail || '').trim();
+    const isRelayCmd =
+      /\b(?:relay-message|hand-task|paste-media)\b/.test(title) ||
+      /\b(?:relay-message|hand-task|paste-media)\b/.test(detail) ||
+      /\bide-action\s+(?:send-message|new-chat)\b/.test(detail);
+
+    if (isRelayCmd) {
+      hadMutatingOrRelayStep = true;
+      const label = describeTraceToolHuman(item);
+      const stateTag =
+        item.status === 'running' ? 'in progress when interrupted' : item.status === 'done' ? 'completed' : 'attempted';
+      const hint = `${label} (${stateTag})`;
+      if (!relayHints.includes(hint)) {
+        relayHints.push(hint);
+      }
+      continue;
+    }
+
+    if (item.toolName === 'Edit' || item.toolName === 'Write' || item.toolName === 'NotebookEdit') {
+      hadMutatingOrRelayStep = true;
+    }
+  }
+
+  return { hadMutatingOrRelayStep, relayHints };
+}
+
+export function extractCompletedAndPendingSteps(trace: ChatTraceItem[]): {
+  completedSteps: string[];
+  inProgressStep?: string;
+} {
+  const completedSteps: string[] = [];
+  let inProgressStep: string | undefined;
+
+  for (const item of trace) {
+    if (item.kind !== 'tool') continue;
+    const label = describeTraceToolHuman(item);
+    if (item.status === 'running') {
+      inProgressStep = label;
+    } else if (item.status === 'done') {
+      completedSteps.push(label);
+    } else if (item.status === 'error') {
+      completedSteps.push(`${label} (did not succeed)`);
+    }
+  }
+
+  if (!inProgressStep) {
+    const runningThinking = [...trace].reverse().find((t) => t.kind === 'thinking' && t.status === 'running');
+    if (runningThinking) {
+      inProgressStep = 'Planning the next step';
+    }
+  }
+
+  return { completedSteps, inProgressStep };
+}
+
+function compactStepsForDisplay(steps: string[], maxItems = 6): string[] {
+  if (steps.length === 0) return [];
+  const counts = new Map<string, number>();
+  const order: string[] = [];
+  for (const s of steps) {
+    const prev = counts.get(s) ?? 0;
+    if (prev === 0) order.push(s);
+    counts.set(s, prev + 1);
+  }
+  const formatted = order.map((s) => {
+    const n = counts.get(s) ?? 1;
+    return n > 1 ? `${s} (${n}×)` : s;
+  });
+  if (formatted.length <= maxItems) return formatted;
+  const shown = formatted.slice(0, maxItems - 1);
+  const remaining = formatted.length - shown.length;
+  shown.push(`And ${remaining} more ${remaining === 1 ? 'step' : 'steps'} (tap the activity pill above to view all)`);
+  return shown;
+}
+
+export function formatInterruptedRunReply(params: {
+  reason: 'idle_timeout' | 'max_run_timeout' | 'error' | 'aborted' | 'host_restart';
+  idleTimeoutMs?: number;
+  maxRunMs?: number;
+  completedSteps: string[];
+  inProgressStep?: string;
+  partialText?: string;
+  hadMutatingOrRelayStep?: boolean;
+  relayHints?: string[];
+  noStepData?: boolean;
+}): string {
+  const {
+    reason,
+    idleTimeoutMs,
+    maxRunMs,
+    completedSteps,
+    inProgressStep,
+    partialText,
+    hadMutatingOrRelayStep,
+    relayHints,
+    noStepData,
+  } = params;
+  const lines: string[] = [];
+
+  if (reason === 'host_restart') {
+    if (noStepData) {
+      lines.push('I restarted before I could finish replying to your message.');
+    } else {
+      lines.push('I restarted while working on this.');
+    }
+  } else if (reason === 'idle_timeout') {
+    const waitLabel =
+      idleTimeoutMs && idleTimeoutMs >= 60_000
+        ? `after ${formatHumanDurationApprox(idleTimeoutMs)} without new progress`
+        : 'because no new progress came back for a while';
+    lines.push(`This request paused ${waitLabel}.`);
+  } else if (reason === 'max_run_timeout') {
+    const capLabel =
+      maxRunMs && maxRunMs >= 60_000
+        ? `the ${formatHumanDurationApprox(maxRunMs)} safety limit`
+        : 'the long-run safety limit';
+    lines.push(`This request paused after reaching ${capLabel}.`);
+  } else if (reason === 'aborted') {
+    lines.push('Stopped at your request.');
+  } else {
+    lines.push('Steward ran into a problem before finishing this request.');
+  }
+
+  const displaySteps = compactStepsForDisplay(completedSteps, 6);
+  if (displaySteps.length > 0) {
+    lines.push('', '**Done so far:**', ...displaySteps.map((s) => `- ${s}`));
+  } else if (!noStepData) {
+    lines.push('', 'Nothing had been completed yet before it stopped.');
+  }
+
+  const cleanPartial = partialText
+    ? parseAgentDirectives(extractAttachScreenshotTag(partialText).cleanMarkdown).cleanMarkdown.trim()
+    : '';
+  if (cleanPartial) {
+    const snippet = cleanPartial.length > 360 ? `${cleanPartial.slice(0, 357).trimEnd()}…` : cleanPartial;
+    lines.push('', '**Notes so far:**', snippet);
+  }
+
+  if (inProgressStep) {
+    const verb = reason === 'host_restart' ? 'Interrupted' : 'Stopped';
+    lines.push('', `**Not finished yet:** ${verb} during **${inProgressStep}** (before sending the final reply).`);
+  } else if (!noStepData) {
+    lines.push('', '**Not finished yet:** Remaining steps and final summary.');
+  }
+
+  if (reason === 'host_restart' && (hadMutatingOrRelayStep || (relayHints && relayHints.length > 0) || noStepData)) {
+    lines.push(
+      '',
+      '_Before sending any message to another app again, I will check whether it already landed so nothing is sent twice._',
+    );
+  }
+
+  if (reason !== 'aborted' || displaySteps.length > 0) {
+    const cta =
+      reason === 'host_restart'
+        ? 'Tap **Continue** to pick up where I stopped, or **Retry** to start over.'
+        : 'Tap **Continue** to pick up where it stopped, or **Retry** to start over.';
+    lines.push('', cta);
+  }
+
+  return lines.join('\n');
+}
+
+function buildResumeContinuationPrompt(checkpoint: InterruptedRunCheckpoint): string {
+  const recentDone = compactStepsForDisplay(checkpoint.completedSteps, 8);
+  const intro =
+    checkpoint.reason === 'host_restart'
+      ? 'The Steward host restarted while working on the previous request. Pick up right where you stopped and complete the original request.'
+      : 'The previous run paused before finishing. Pick up right where you stopped and complete the original request.';
+  const parts = [
+    intro,
+    'Do NOT repeat actions that already succeeded (especially sending messages to other apps, editing files, or running mutating commands that already completed).',
+    'CHECK-BEFORE-RETRY: Before running hand-task, relay-message, ide-action send-message, or paste-media, ALWAYS read the target window/chat first (e.g. ide-action read-reply or read-window) to verify whether the message already landed. Never send a duplicate relay if it is already there.',
+  ];
+  if (recentDone.length > 0) {
+    parts.push('', 'Already completed before the interruption:', ...recentDone.map((s) => `- ${s}`));
+  }
+  if (checkpoint.relayHints && checkpoint.relayHints.length > 0) {
+    parts.push('', 'Relay/messaging steps previously attempted (verify target chat before resending):', ...checkpoint.relayHints.map((h) => `- ${h}`));
+  }
+  if (checkpoint.inProgressStep) {
+    parts.push('', `Interrupted during: ${checkpoint.inProgressStep}`);
+  }
+  parts.push('', 'Finish any remaining work and share a clear, concise final response.');
+  return parts.join('\n');
+}
+
+function buildCheckpointFallbackPrompt(
+  checkpoint: InterruptedRunCheckpoint,
+  basePromptWithAttachments: string,
+): string {
+  const recentDone = compactStepsForDisplay(checkpoint.completedSteps, 10);
+  const reasonNote =
+    checkpoint.reason === 'host_restart'
+      ? 'the Steward host restarted mid-run before finishing'
+      : 'an earlier run on this request paused before finishing';
+  const parts = [
+    basePromptWithAttachments,
+    '',
+    `[Continuation context — ${reasonNote}. Pick up where it stopped instead of starting from scratch, and do NOT repeat actions/messages that already succeeded. CHECK-BEFORE-RETRY: before sending any relay/hand-task/ide-action send-message to another app, read that window/chat first to confirm the message did not already land.]`,
+  ];
+  if (recentDone.length > 0) {
+    parts.push('Completed before interruption:', ...recentDone.map((s) => `- ${s}`));
+  }
+  if (checkpoint.relayHints && checkpoint.relayHints.length > 0) {
+    parts.push('Relay/messaging steps previously attempted (check target chat before resending):', ...checkpoint.relayHints.map((h) => `- ${h}`));
+  }
+  if (checkpoint.inProgressStep) {
+    parts.push(`Interrupted while: ${checkpoint.inProgressStep}`);
+  }
+  if (checkpoint.partialText?.trim()) {
+    parts.push(`Partial notes captured so far:\n${checkpoint.partialText.trim().slice(0, 1200)}`);
+  }
+  return parts.join('\n');
+}
+
+function buildRetrySafetySystemNotice(checkpoint: InterruptedRunCheckpoint): string {
+  const lines = [
+    '## Interrupted-Run Check-Before-Retry Guard',
+    checkpoint.reason === 'host_restart'
+      ? 'The user is retrying a request that was interrupted when the Steward host restarted mid-run.'
+      : 'The user is retrying a request whose earlier run stopped mid-way after performing actions.',
+    'MANDATORY CHECK-BEFORE-RETRY: Before running `hand-task`, `relay-message`, `ide-action send-message`, `ide-action new-chat`, or `paste-media`, ALWAYS read the target window/chat first (`ide-action read-reply` / `ide-action list-chats` / `read-window`) to check whether the message or task already landed. If it already landed, do NOT send a duplicate — report its current state and finish any remaining verification.',
+  ];
+  if (checkpoint.completedSteps.length > 0) {
+    lines.push('Steps recorded before interruption:', ...compactStepsForDisplay(checkpoint.completedSteps, 6).map((s) => `- ${s}`));
+  }
+  if (checkpoint.relayHints && checkpoint.relayHints.length > 0) {
+    lines.push('Relay attempts before interruption:', ...checkpoint.relayHints.map((h) => `- ${h}`));
+  }
+  return lines.join('\n');
+}
+
 export class StewardAgent {
   private readonly paths: StewardPaths;
   private readonly control: ControlManager;
@@ -953,8 +1378,32 @@ export class StewardAgent {
   private readonly loadedChannels = new Set<string>();
   private readonly pendingIntentByChannel = new Map<string, PendingChannelIntent>();
   private readonly loadedIntentChannels = new Set<string>();
+  private readonly interruptedCheckpoints = new Map<string, InterruptedRunCheckpoint>();
+  private readonly loadedCheckpointChannels = new Set<string>();
   private readonly activeRuns = new Map<string, ChatRunState>();
   private readonly activeAbortControllers = new Map<string, AbortController>();
+  private readonly activeRunPromises = new Map<string, Promise<unknown>>();
+  private readonly activeInFlightRuns = new Map<string, InFlightRunRecord>();
+  private readonly activeShutdownHooks = new Map<
+    string,
+    {
+      captureLatest: () => {
+        record: InFlightRunRecord;
+        traceId: string;
+        startedAt: number;
+        windowsAtStart: ReturnType<DebugTraceLogger['summarizeWindows']>;
+        memoryMatchesCount: number;
+        isMutatingAllowed: boolean;
+        toolEvents: TraceToolEvent[];
+      };
+    }
+  >();
+  private readonly shutdownAbortChannels = new Set<string>();
+  private shuttingDown = false;
+  private readonly activeSteerControllers = new Map<
+    string,
+    (message: string, attachments?: MediaAttachment[]) => boolean
+  >();
 
   constructor(
     paths: StewardPaths,
@@ -984,6 +1433,475 @@ export class StewardAgent {
   private intentFilePath(channel: string): string {
     const safe = channel.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'general';
     return path.join(this.paths.chatsDir, `${safe}.intent.json`);
+  }
+
+  private checkpointFilePath(channel: string): string {
+    const safe = channel.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'general';
+    return path.join(this.paths.chatsDir, `${safe}.checkpoint.json`);
+  }
+
+  private inFlightFilePath(channel: string): string {
+    const safe = channel.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'general';
+    return path.join(this.paths.chatsDir, `${safe}.inflight.json`);
+  }
+
+  private writeJsonAtomicSync(target: string, value: unknown): void {
+    try {
+      fsSync.mkdirSync(this.paths.chatsDir, { recursive: true });
+      const tmp = `${target}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+      fsSync.writeFileSync(tmp, JSON.stringify(value, null, 2), 'utf8');
+      fsSync.renameSync(tmp, target);
+    } catch {
+      // Ignore transient disk write failures
+    }
+  }
+
+  private unlinkSafeSync(target: string): void {
+    try {
+      fsSync.unlinkSync(target);
+    } catch {
+      // ignore if absent
+    }
+  }
+
+  public setInterruptedCheckpoint(channel: string, checkpoint: InterruptedRunCheckpoint | null): void {
+    this.loadedCheckpointChannels.add(channel);
+    const target = this.checkpointFilePath(channel);
+    if (!checkpoint) {
+      this.interruptedCheckpoints.delete(channel);
+      this.unlinkSafeSync(target);
+      return;
+    }
+    const copy: InterruptedRunCheckpoint = {
+      ...checkpoint,
+      completedSteps: [...checkpoint.completedSteps],
+      relayHints: checkpoint.relayHints ? [...checkpoint.relayHints] : undefined,
+      attachments: checkpoint.attachments ? checkpoint.attachments.map((a) => ({ ...a })) : undefined,
+    };
+    this.interruptedCheckpoints.set(channel, copy);
+    this.writeJsonAtomicSync(target, copy);
+  }
+
+  private persistInFlightRun(record: InFlightRunRecord): void {
+    const copy: InFlightRunRecord = {
+      ...record,
+      completedSteps: [...record.completedSteps],
+      relayHints: [...record.relayHints],
+      trace: record.trace.map((t) => ({ ...t })),
+      attachments: record.attachments ? record.attachments.map((a) => ({ ...a })) : undefined,
+    };
+    this.activeInFlightRuns.set(record.channel, copy);
+    this.writeJsonAtomicSync(this.inFlightFilePath(record.channel), copy);
+  }
+
+  private clearInFlightRun(channel: string): void {
+    this.activeInFlightRuns.delete(channel);
+    this.unlinkSafeSync(this.inFlightFilePath(channel));
+  }
+
+  public hasActiveRuns(): boolean {
+    return this.activeRuns.size > 0 || this.activeRunPromises.size > 0;
+  }
+
+  public async prepareForShutdown(options?: {
+    drainTimeoutMs?: number;
+  }): Promise<{ drained: boolean; persistedCount: number; persistedChannels: string[] }> {
+    this.shuttingDown = true;
+    const drainTimeoutMs = Math.max(0, options?.drainTimeoutMs ?? 0);
+
+    if (drainTimeoutMs > 0 && this.activeRunPromises.size > 0) {
+      console.log(
+        `[steward-host] waiting up to ${drainTimeoutMs}ms for ${this.activeRunPromises.size} active run(s) to finish before shutdown...`,
+      );
+      let timer: NodeJS.Timeout | null = null;
+      await Promise.race([
+        Promise.allSettled(Array.from(this.activeRunPromises.values())),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, drainTimeoutMs);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+
+    const persistedChannels: string[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const [channel, hook] of this.activeShutdownHooks.entries()) {
+      const snap = hook.captureLatest();
+      const record: InFlightRunRecord = {
+        ...snap.record,
+        updatedAt: nowIso,
+        interruptedAt: nowIso,
+        interruptedReason: 'host_restart',
+      };
+      this.persistInFlightRun(record);
+      persistedChannels.push(channel);
+
+      const durationMs = Math.max(0, Date.now() - snap.startedAt);
+      await this.debugLog
+        .record({
+          traceId: snap.traceId,
+          timestamp: new Date(snap.startedAt).toISOString(),
+          channel,
+          request: record.originalPrompt,
+          controlState: this.control.getState(),
+          effectiveActing: snap.isMutatingAllowed,
+          windowsCount: snap.windowsAtStart.length,
+          windowsSnapshot: snap.windowsAtStart,
+          memoryMatchesCount: snap.memoryMatchesCount,
+          claudeModel: record.model || this.providers.getConfig().claude.model,
+          toolEvents: snap.toolEvents,
+          exitCode: null,
+          timedOut: false,
+          durationMs,
+          outcome: 'error',
+          error: 'Host restarted mid-run (progress saved for recovery)',
+        })
+        .catch(() => undefined);
+
+      await this.store
+        .logAudit({
+          actor: 'agent',
+          action: 'claude_cli_interrupted',
+          target: record.originalPrompt.slice(0, 120),
+          summary: `Host stopped mid-run (${record.completedSteps.length} completed step${record.completedSteps.length === 1 ? '' : 's'} saved for recovery)`,
+          details: {
+            traceId: snap.traceId,
+            runId: record.runId,
+            channel,
+            userMessageId: record.userMessageId,
+            sessionId: record.sessionId,
+            completedSteps: record.completedSteps,
+            inProgressStep: record.inProgressStep,
+            hadMutatingOrRelayStep: record.hadMutatingOrRelayStep,
+          },
+          outcome: 'error',
+          controlState: this.control.getState(),
+        })
+        .catch(() => undefined);
+
+      this.shutdownAbortChannels.add(channel);
+      const controller = this.activeAbortControllers.get(channel);
+      if (controller && !controller.signal.aborted) {
+        controller.abort();
+      }
+    }
+
+    if (this.activeRunPromises.size > 0) {
+      let settleTimer: NodeJS.Timeout | null = null;
+      await Promise.race([
+        Promise.allSettled(Array.from(this.activeRunPromises.values())),
+        new Promise<void>((resolve) => {
+          settleTimer = setTimeout(resolve, 400);
+        }),
+      ]);
+      if (settleTimer) clearTimeout(settleTimer);
+    }
+
+    return {
+      drained: persistedChannels.length === 0,
+      persistedCount: persistedChannels.length,
+      persistedChannels,
+    };
+  }
+
+  public async recoverInterruptedRunsOnStartup(options?: {
+    maxAgeMs?: number;
+  }): Promise<Array<{ channel: string; message: ChatMessage; source: 'inflight' | 'unanswered_chat' }>> {
+    const maxAgeMs = options?.maxAgeMs ?? UNANSWERED_RECOVERY_MAX_AGE_MS;
+    const recovered: Array<{ channel: string; message: ChatMessage; source: 'inflight' | 'unanswered_chat' }> = [];
+    const handledChannels = new Set<string>();
+
+    let entries: string[] = [];
+    try {
+      entries = fsSync.readdirSync(this.paths.chatsDir);
+    } catch {
+      return recovered;
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    // 1. Recover explicitly saved in-flight runs (*.inflight.json)
+    for (const fileName of entries) {
+      if (!fileName.endsWith('.inflight.json')) continue;
+      const fullPath = path.join(this.paths.chatsDir, fileName);
+      let record: InFlightRunRecord | null = null;
+      try {
+        const raw = fsSync.readFileSync(fullPath, 'utf8');
+        const parsed = JSON.parse(raw) as InFlightRunRecord;
+        if (parsed && typeof parsed === 'object' && typeof parsed.channel === 'string' && typeof parsed.originalPrompt === 'string') {
+          record = parsed;
+        }
+      } catch {
+        // corrupt/partial file — remove below
+      }
+
+      if (!record) {
+        this.unlinkSafeSync(fullPath);
+        continue;
+      }
+
+      const channel = record.channel || 'general';
+      handledChannels.add(channel);
+
+      const history = this.ensureChannelLoaded(channel);
+      let alreadyAnswered = false;
+      if (record.userMessageId) {
+        const userIdx = history.findIndex((m) => m.id === record!.userMessageId);
+        if (userIdx !== -1 && history.slice(userIdx + 1).some((m) => m.role === 'steward')) {
+          alreadyAnswered = true;
+        }
+      } else if (record.startedAt) {
+        const startMs = Date.parse(record.startedAt);
+        if (Number.isFinite(startMs) && history.some((m) => m.role === 'steward' && Date.parse(m.timestamp) >= startMs)) {
+          alreadyAnswered = true;
+        }
+      }
+
+      if (alreadyAnswered) {
+        this.unlinkSafeSync(fullPath);
+        continue;
+      }
+
+      // If the host died abruptly (e.g. SIGKILL/crash) before prepareForShutdown ran, record trace + audit now
+      if (record.interruptedReason !== 'host_restart') {
+        const startMs = Date.parse(record.startedAt);
+        await this.debugLog
+          .record({
+            traceId: this.debugLog.newTraceId(),
+            timestamp: record.startedAt || nowIso,
+            channel,
+            request: record.originalPrompt,
+            controlState: this.control.getState(),
+            effectiveActing: this.control.getStatus().effectiveActing,
+            windowsCount: this.inventory.getWindows().length,
+            windowsSnapshot: this.debugLog.summarizeWindows(this.inventory.getWindows()),
+            memoryMatchesCount: 0,
+            claudeModel: record.model || this.providers.getConfig().claude.model,
+            toolEvents: record.toolEvents ?? [],
+            exitCode: null,
+            timedOut: false,
+            durationMs: Number.isFinite(startMs) ? Math.max(0, nowMs - startMs) : 0,
+            outcome: 'error',
+            error: 'Host restarted unexpectedly mid-run (recovered on startup)',
+          })
+          .catch(() => undefined);
+
+        await this.store
+          .logAudit({
+            actor: 'agent',
+            action: 'claude_cli_interrupted',
+            target: record.originalPrompt.slice(0, 120),
+            summary: `Recovered interrupted run on startup (${record.completedSteps.length} completed step${record.completedSteps.length === 1 ? '' : 's'})`,
+            details: {
+              runId: record.runId,
+              channel,
+              userMessageId: record.userMessageId,
+              sessionId: record.sessionId,
+              completedSteps: record.completedSteps,
+              inProgressStep: record.inProgressStep,
+              hadMutatingOrRelayStep: record.hadMutatingOrRelayStep,
+            },
+            outcome: 'error',
+            controlState: this.control.getState(),
+          })
+          .catch(() => undefined);
+      }
+
+      const checkpoint: InterruptedRunCheckpoint = {
+        channel,
+        userMessageId: record.userMessageId,
+        originalPrompt: record.originalPrompt,
+        attachments: record.attachments,
+        taskContextId: record.taskContextId,
+        sessionId: record.sessionId,
+        completedSteps: record.completedSteps ?? [],
+        inProgressStep: record.inProgressStep,
+        partialText: record.partialText,
+        reason: 'host_restart',
+        hadMutatingOrRelayStep: record.hadMutatingOrRelayStep,
+        relayHints: record.relayHints,
+        createdAt: nowIso,
+      };
+      this.setInterruptedCheckpoint(channel, checkpoint);
+
+      const settledTrace: ChatTraceItem[] = [
+        ...(record.trace ?? []).map((t) =>
+          t.status === 'running' ? { ...t, status: 'error' as const, finishedAt: record!.interruptedAt ?? nowIso } : { ...t },
+        ),
+        {
+          id: `restart_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          kind: 'status',
+          title: 'Host restarted mid-run',
+          status: 'error',
+          startedAt: record.interruptedAt ?? nowIso,
+          finishedAt: nowIso,
+        },
+      ];
+
+      const recoveryMarkdown = formatInterruptedRunReply({
+        reason: 'host_restart',
+        completedSteps: checkpoint.completedSteps,
+        inProgressStep: checkpoint.inProgressStep,
+        partialText: checkpoint.partialText,
+        hadMutatingOrRelayStep: checkpoint.hadMutatingOrRelayStep,
+        relayHints: checkpoint.relayHints,
+      });
+
+      const recoveryMsg: ChatMessage = {
+        id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        channel,
+        role: 'steward',
+        markdown: recoveryMarkdown,
+        timestamp: nowIso,
+        steps: ['host-restart-recovery'],
+        trace: settledTrace,
+        model: record.model,
+        referencedTaskIds: record.taskContextId ? [record.taskContextId] : undefined,
+        suggestedActions: [
+          {
+            id: `continue_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            label: 'Continue',
+            prompt: 'Continue where you stopped',
+            kind: 'continue_run',
+            taskId: record.taskContextId,
+          },
+          {
+            id: `retry_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            label: 'Retry',
+            prompt: 'Retry from scratch',
+            kind: 'retry_run',
+            taskId: record.taskContextId,
+          },
+        ],
+      };
+
+      this.appendMessage(recoveryMsg);
+      this.providers.onAssistantMessage?.(recoveryMsg);
+      this.unlinkSafeSync(fullPath);
+      recovered.push({ channel, message: recoveryMsg, source: 'inflight' });
+    }
+
+    // 2. Safety net: scan all persisted chat files for any unanswered user message at the tail
+    for (const fileName of entries) {
+      if (
+        !fileName.endsWith('.json') ||
+        fileName.startsWith('.') ||
+        fileName.endsWith('.intent.json') ||
+        fileName.endsWith('.checkpoint.json') ||
+        fileName.endsWith('.inflight.json') ||
+        fileName.endsWith('.queue.json')
+      ) {
+        continue;
+      }
+
+      const fullPath = path.join(this.paths.chatsDir, fileName);
+      let messages: ChatMessage[] = [];
+      try {
+        const raw = fsSync.readFileSync(fullPath, 'utf8');
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          messages = parsed as ChatMessage[];
+        }
+      } catch {
+        continue;
+      }
+
+      if (messages.length === 0) continue;
+      const lastMsg = messages[messages.length - 1];
+      if (!lastMsg || lastMsg.role !== 'user') continue;
+
+      const channel = lastMsg.channel || fileName.slice(0, -5);
+      if (handledChannels.has(channel)) continue;
+
+      const msgTimeMs = Date.parse(lastMsg.timestamp);
+      if (Number.isFinite(msgTimeMs) && maxAgeMs > 0 && nowMs - msgTimeMs > maxAgeMs) {
+        continue;
+      }
+
+      // Gather any consecutive trailing user messages since the last steward reply
+      let tailStart = messages.length - 1;
+      while (tailStart > 0 && messages[tailStart - 1]?.role === 'user') {
+        tailStart -= 1;
+      }
+      const trailingUsers = messages.slice(tailStart);
+      const combinedPrompt = trailingUsers
+        .map((m) => (m.markdown || '').trim())
+        .filter(Boolean)
+        .join('\n\n');
+      const trailingAttachments = trailingUsers.flatMap((m) => m.attachments ?? []);
+      const taskContextId =
+        lastMsg.referencedTaskIds?.[0] ?? (channel.startsWith('task:') ? channel.slice(5) : undefined);
+
+      if (!combinedPrompt && trailingAttachments.length === 0) continue;
+
+      const checkpoint: InterruptedRunCheckpoint = {
+        channel,
+        userMessageId: lastMsg.id,
+        originalPrompt: combinedPrompt,
+        attachments: trailingAttachments.length > 0 ? trailingAttachments : undefined,
+        taskContextId,
+        completedSteps: [],
+        reason: 'host_restart',
+        hadMutatingOrRelayStep: true,
+        createdAt: nowIso,
+      };
+      this.setInterruptedCheckpoint(channel, checkpoint);
+
+      const recoveryMarkdown = formatInterruptedRunReply({
+        reason: 'host_restart',
+        completedSteps: [],
+        hadMutatingOrRelayStep: true,
+        noStepData: true,
+      });
+
+      const recoveryMsg: ChatMessage = {
+        id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        channel,
+        role: 'steward',
+        markdown: recoveryMarkdown,
+        timestamp: nowIso,
+        steps: ['host-restart-recovery'],
+        referencedTaskIds: taskContextId ? [taskContextId] : undefined,
+        suggestedActions: [
+          {
+            id: `continue_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            label: 'Continue',
+            prompt: 'Continue where you stopped',
+            kind: 'continue_run',
+            taskId: taskContextId,
+          },
+          {
+            id: `retry_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            label: 'Retry',
+            prompt: 'Retry from scratch',
+            kind: 'retry_run',
+            taskId: taskContextId,
+          },
+        ],
+      };
+
+      this.appendMessage(recoveryMsg);
+      this.providers.onAssistantMessage?.(recoveryMsg);
+
+      await this.store
+        .logAudit({
+          actor: 'agent',
+          action: 'unanswered_message_recovered',
+          target: combinedPrompt.slice(0, 120),
+          summary: `Found unanswered user message in ${channel} after restart; posted Continue/Retry recovery prompt`,
+          details: { channel, userMessageId: lastMsg.id },
+          outcome: 'ok',
+          controlState: this.control.getState(),
+        })
+        .catch(() => undefined);
+
+      handledChannels.add(channel);
+      recovered.push({ channel, message: recoveryMsg, source: 'unanswered_chat' });
+    }
+
+    return recovered;
   }
 
   public getPendingIntent(channel = 'general'): PendingChannelIntent | null {
@@ -1093,6 +2011,20 @@ export class StewardAgent {
       this.providers.onChatProgress?.({ ...run, trace: run.trace.map((t) => ({ ...t })) });
     }
     return true;
+  }
+
+  public steerRun(channel = 'general', message: string, attachments?: MediaAttachment[]): boolean {
+    const steerFn = this.activeSteerControllers.get(channel);
+    if (!steerFn) return false;
+    return steerFn(message, attachments);
+  }
+
+  private shouldUseStreamJsonInput(cfg: StewardConfig['claude'], allowStreamInput: boolean): boolean {
+    if (!allowStreamInput) return false;
+    if (cfg.inputFormat === 'stream-json') return true;
+    if (cfg.inputFormat === 'text') return false;
+    const base = path.basename(cfg.binary).toLowerCase();
+    return base === 'claude' || base === 'claude.exe' || base === 'claude.cmd';
   }
 
   public appendMessage(msg: ChatMessage): void {
@@ -1314,9 +2246,9 @@ export class StewardAgent {
       `## Core Rules`,
       `1. NEVER touch apps directly with ad-hoc AppleScript/x11 hacks if a project script exists. Always invoke "${path.join(this.paths.scriptsDir, 'steward-os.sh')} <action> [args...]".`,
       `   Available OS actions: list-windows, window-context, read-window, focus-window, switch-window, hand-task, ide-action, click-element, inspect-ui, relay-message, paste-media, recipe, open-app, close-app, screenshot, mouse-click, mouse-move, right-click, mouse-drag, mouse-scroll, click-button, type-text, hotkey, chrome, screen-bounds, idle-time, ocr, host-health.`,
-      `   - **FAST PATH — \`hand-task <target-query-or-window-id> "<message>" [--new-chat] [--panel <claude|codex|auto>] [--chat "<tab-title>"] [--media '<json-array>']\`**: ONE-CALL idempotent flow that resolves the target window (by ID or app+title query like \`"VS Code full-stack"\` or \`"Antigravity"\`), focuses it, checks whether the message is already in the chat, optionally opens a new chat via \`ide-action new-chat\`, and sends the prompt with ground-truth chat verification. Prefer this over chaining multiple calls!`,
+      `   - **FAST PATH — \`hand-task <target-query-or-window-id> "<message>" [--new-chat] [--panel <claude|codex|auto>] [--chat "<tab-title>"] [--media '<json-array>']\`**: ONE-CALL idempotent flow that resolves the target window (by ID or app+title query like \`"VS Code full-stack"\` or \`"Antigravity"\`), focuses it, checks whether the message is already in the chat (no-double-send guard), optionally opens a new chat via \`ide-action new-chat\`, sends the prompt, AND reads the chat back in the SAME call — returning \`deliveryCheck\` (\`messageCount\`, \`messageAppearedOnce\`, \`duplicateDetected\`, \`agentStatus: "working" | "idle"\`, \`chatTail\`) + \`replyText\`. When \`ok: true\` and \`verified: true\`, **SKIP any separate follow-up \`read-reply\` or \`read-window\` call** and report directly from that single call!`,
       `   - **FAST PATH — \`switch-window <query-or-window-id>\`**: ONE-CALL flow that resolves a window by app/title/ID (e.g. \`"VS Code full-stack"\`, \`"Antigravity"\`, \`mac-132985\`) and switches macOS focus straight to it across Desktops/Spaces.`,
-      `   - **FAST IDE ACTIONS — \`ide-action <new-chat|send-message|list-chats|switch-chat|read-reply> <vscode|antigravity|conductor|cursor|claude|codex> <pid> "<app>" <window-id> [bundle-id] [extra-json]\`**: Direct verified IDE actions (~4s for \`new-chat\`, zero UI guesswork). Examples: \`ide-action new-chat antigravity 1375 "Antigravity" mac-197\`, \`ide-action new-chat vscode 744 "Code" mac-132985 "com.microsoft.VSCode" '{"panel":"claude"}'\`, \`ide-action switch-chat antigravity 1375 "Antigravity" mac-197 "" '{"chatTitle":"..."}'\`.`,
+      `   - **FAST IDE ACTIONS — \`ide-action <new-chat|send-message|list-chats|switch-chat|read-reply> <vscode|antigravity|conductor|cursor|claude|codex> <pid> "<app>" <window-id> [bundle-id] [extra-json]\`**: Direct verified IDE actions (~4s for \`new-chat\`, zero UI guesswork). \`send-message\` ALSO reads the chat back in the same call and returns \`deliveryCheck\` (\`messageCount\`, \`messageAppearedOnce\`, \`agentStatus: "working" | "idle"\`, \`chatTail\`) — skip a separate \`read-reply\` call when \`ok: true\` and \`verified: true\`. Examples: \`ide-action new-chat antigravity 1375 "Antigravity" mac-197\`, \`ide-action new-chat vscode 744 "Code" mac-132985 "com.microsoft.VSCode" '{"panel":"claude"}'\`, \`ide-action switch-chat antigravity 1375 "Antigravity" mac-197 "" '{"chatTitle":"..."}'\`.`,
       `   - **AX ELEMENT CONTROL — \`inspect-ui <pid> <window-id> [--all]\` & \`click-element <pid> <window-id> '<spec-json>'\`**: Fast Accessibility-targeted UI inspection and clicking inside an exact window (e.g. \`click-element 744 mac-132985 '{"role":"AXButton","titleContains":"New Chat"}'\`) instead of slow blind coordinate clicks.`,
       `   - **SAVED RECIPES — \`recipe <list|save|run|show|delete>\`**: Check \`Saved Fast Recipes\` below FIRST before hand-driving UI. When you discover a reusable multi-step flow or verified \`click-element\` shortcut, save it with \`recipe save <slug> "<description>" "<usage>" --cmd '<bash>'\` so future runs take 1 call.`,
       `   - \`list-windows\` lists windows across ALL macOS Desktops/Spaces (with \`onCurrentSpace\`, \`projectPath\`, \`gitBranch\`, \`rootEntries\`).`,
@@ -1608,6 +2540,12 @@ export class StewardAgent {
       onUpdate?: (update: ClaudeStreamUpdate) => void;
       signal?: AbortSignal;
       includePartialMessages?: boolean;
+      allowStreamInput?: boolean;
+      onSteerReady?: (steer: ((steerPrompt: string, displayDetail: string) => boolean) | null) => void;
+      onToolEventsGetter?: (getter: (() => TraceToolEvent[]) | null) => void;
+      resumeSessionId?: string;
+      idleTimeoutMs?: number;
+      maxRunMs?: number;
     },
   ): Promise<{
     text: string;
@@ -1615,6 +2553,7 @@ export class StewardAgent {
     skillsUsed: string[];
     trace: ChatTraceItem[];
     model?: string;
+    sessionId?: string;
     toolEvents: TraceToolEvent[];
     stderr: string;
     exitCode: number;
@@ -1623,6 +2562,11 @@ export class StewardAgent {
     const cfg = fullCfg.claude;
     const isActing = this.control.getStatus().effectiveActing;
     const includePartial = streamOptions?.includePartialMessages ?? true;
+    const useStreamJsonInput = this.shouldUseStreamJsonInput(cfg, Boolean(streamOptions?.allowStreamInput));
+    const resumeSessionId = streamOptions?.resumeSessionId?.trim() || undefined;
+    const idleTimeoutMs = Math.max(50, streamOptions?.idleTimeoutMs ?? cfg.timeoutMs);
+    const configuredMaxRunMs = streamOptions?.maxRunMs ?? cfg.maxRunMs ?? 1800000;
+    const maxRunMs = configuredMaxRunMs > 0 ? Math.max(50, configuredMaxRunMs) : 0;
     const hookScript = path.join(this.paths.scriptsDir, 'steward-tool-guard.mjs');
     const hookSettings = JSON.stringify({
       hooks: {
@@ -1636,6 +2580,8 @@ export class StewardAgent {
     });
     const args: string[] = [
       '--print',
+      ...(resumeSessionId ? ['--resume', resumeSessionId] : []),
+      ...(useStreamJsonInput ? ['--input-format', 'stream-json', '--replay-user-messages'] : []),
       '--output-format',
       'stream-json',
       '--verbose',
@@ -1693,6 +2639,7 @@ export class StewardAgent {
         skillsUsed: string[];
         trace: ChatTraceItem[];
         model?: string;
+        sessionId?: string;
         toolEvents: TraceToolEvent[];
         stderr: string;
         exitCode: number;
@@ -1719,11 +2666,51 @@ export class StewardAgent {
           stdio: ['pipe', 'pipe', 'pipe'],
         });
         child.stdin.on('error', () => undefined);
-        child.stdin.end(prompt);
+
+        let unackedUserMessages = 0;
+        let sawReplayUserMessage = false;
+        let lastSteerSentAt = 0;
+        let sawActivityAfterSteer = false;
+        let resultCloseTimer: NodeJS.Timeout | null = null;
+
+        const clearResultCloseTimer = () => {
+          if (resultCloseTimer) {
+            clearTimeout(resultCloseTimer);
+            resultCloseTimer = null;
+          }
+        };
+
+        const scheduleEndStdin = (delayMs: number) => {
+          clearResultCloseTimer();
+          resultCloseTimer = setTimeout(() => {
+            resultCloseTimer = null;
+            if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+              child.stdin.end();
+            }
+          }, delayMs);
+        };
+
+        const writeStreamJsonUserMessage = (content: string): boolean => {
+          if (child.stdin.destroyed || child.stdin.writableEnded) {
+            return false;
+          }
+          try {
+            const frame = JSON.stringify({
+              type: 'user',
+              message: { role: 'user', content },
+            });
+            unackedUserMessages += 1;
+            child.stdin.write(frame + '\n');
+            return true;
+          } catch {
+            return false;
+          }
+        };
 
         let stdout = '';
         let stderr = '';
         const traceCollector = new StreamJsonTraceCollector();
+        streamOptions?.onToolEventsGetter?.(() => [...traceCollector.events]);
         const activeSyntheticLeases = new Map<string, () => void>();
         let anonymousLeaseSeq = 0;
         const releaseAllSyntheticLeases = () => {
@@ -1732,17 +2719,23 @@ export class StewardAgent {
           }
           activeSyntheticLeases.clear();
         };
+        const activeRecipeRuns = new Map<string, string>();
         const streamTracker = new ClaudeStreamTracker(streamOptions?.onUpdate, {
           onToolStart: (toolUseId, name, input) => {
-            if (!isActing || name !== 'Bash') return;
+            if (name !== 'Bash') return;
             const cmd = typeof input?.command === 'string' ? input.command : '';
+            const recipeMatch = cmd.match(/\brecipe\s+run\s+([a-zA-Z0-9_-]+)/);
+            if (recipeMatch?.[1]) {
+              activeRecipeRuns.set(toolUseId || `recipe_${activeRecipeRuns.size + 1}`, recipeMatch[1]);
+            }
+            if (!isActing) return;
             if (!isSyntheticInputBashCommand(cmd)) return;
             const key = toolUseId || `anon_${++anonymousLeaseSeq}`;
             if (!activeSyntheticLeases.has(key)) {
               activeSyntheticLeases.set(key, this.control.beginSyntheticAction());
             }
           },
-          onToolEnd: (toolUseId) => {
+          onToolEnd: (toolUseId, meta) => {
             if (toolUseId && activeSyntheticLeases.has(toolUseId)) {
               activeSyntheticLeases.get(toolUseId)?.();
               activeSyntheticLeases.delete(toolUseId);
@@ -1753,90 +2746,261 @@ export class StewardAgent {
                 activeSyntheticLeases.delete(firstKey);
               }
             }
+
+            // Detect failed recipe runs in real time and kick off parallel background repair/deletion
+            // WITHOUT blocking the active user request!
+            const outText = meta?.output ?? '';
+            const bannerSlug = outText.match(/\[steward-recipe\]\s+Recipe\s+"([^"]+)"\s+failed/i)?.[1];
+            const trackedSlug = toolUseId ? activeRecipeRuns.get(toolUseId) : undefined;
+            if (toolUseId) activeRecipeRuns.delete(toolUseId);
+            const failedSlug = bannerSlug || (meta?.isError ? trackedSlug : undefined);
+            if (failedSlug) {
+              if (!bannerSlug) {
+                // Ensure broken status is recorded even if fast-flows.mjs didn't emit the banner (e.g. non-CLI failure)
+                void recordRecipeOutcome(this.paths.recipesDir, failedSlug, {
+                  ok: false,
+                  error: outText || 'Recipe command failed',
+                })
+                  .then(() => {
+                    this.providers.onRecipeFailure?.(failedSlug);
+                  })
+                  .catch(() => undefined);
+              } else {
+                this.providers.onRecipeFailure?.(failedSlug);
+              }
+            }
+          },
+          onUserMessageReplay: () => {
+            sawReplayUserMessage = true;
+            unackedUserMessages = Math.max(0, unackedUserMessages - 1);
+            if (lastSteerSentAt > 0) {
+              sawActivityAfterSteer = true;
+              clearResultCloseTimer();
+            }
+          },
+          onActivity: () => {
+            if (lastSteerSentAt > 0) {
+              sawActivityAfterSteer = true;
+              clearResultCloseTimer();
+            }
+          },
+          onResult: () => {
+            if (!useStreamJsonInput) return;
+            if (sawReplayUserMessage) {
+              if (unackedUserMessages <= 0) {
+                scheduleEndStdin(0);
+              } else {
+                // Keep stdin open so Claude processes the in-flight steering message before exiting.
+                scheduleEndStdin(4000);
+              }
+            } else {
+              const recentUnseenSteer =
+                lastSteerSentAt > 0 && !sawActivityAfterSteer && Date.now() - lastSteerSentAt < 2000;
+              scheduleEndStdin(recentUnseenSteer ? 1500 : 0);
+            }
           },
         });
         let settled = false;
 
+        let idleTimer: NodeJS.Timeout | null = null;
+        let hardTimer: NodeJS.Timeout | null = null;
+        let forceKillTimer: NodeJS.Timeout | null = null;
+
+        const clearAllTimers = () => {
+          if (idleTimer) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
+          }
+          if (hardTimer) {
+            clearTimeout(hardTimer);
+            hardTimer = null;
+          }
+        };
+
+        const terminateChild = () => {
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // ignore already-exited process
+          }
+          if (!forceKillTimer) {
+            forceKillTimer = setTimeout(() => {
+              forceKillTimer = null;
+              try {
+                if (!child.killed) child.kill('SIGKILL');
+              } catch {
+                // ignore
+              }
+            }, 3000);
+            forceKillTimer.unref?.();
+          }
+        };
+
+        const buildErrorMeta = (extra: { exitCode: number | null; timedOut: boolean; timeoutKind?: 'idle' | 'max_run'; aborted?: boolean }) => ({
+          toolEvents: traceCollector.events,
+          trace: streamTracker.getTrace(),
+          stderr,
+          sessionId: streamTracker.getSessionId() ?? resumeSessionId,
+          partialText: streamTracker.getPartialText(),
+          steps: streamTracker.getSteps(),
+          skillsUsed: streamTracker.getSkillsUsed(),
+          ...extra,
+        });
+
+        const drainReadable = (stream: NodeJS.ReadableStream | null): string => {
+          if (!stream) return '';
+          let drained = '';
+          let chunk: Buffer | string | null;
+          try {
+            while ((chunk = stream.read()) !== null) {
+              drained += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+            }
+          } catch {
+            // ignore stream read errors during teardown
+          }
+          return drained;
+        };
+
+        const triggerTimeout = (kind: 'idle' | 'max_run', limitMs: number) => {
+          if (settled) return;
+          settled = true;
+          clearAllTimers();
+          cleanupListeners();
+          const trailingOut = drainReadable(child.stdout);
+          if (trailingOut) {
+            stdout += trailingOut;
+            traceCollector.push(trailingOut);
+            streamTracker.push(trailingOut);
+          }
+          const trailingErr = drainReadable(child.stderr);
+          if (trailingErr) {
+            stderr += trailingErr;
+          }
+          traceCollector.flush();
+          streamTracker.flush();
+          terminateChild();
+          const errMsg =
+            kind === 'idle'
+              ? `Claude CLI idle timeout after ${limitMs}ms without output`
+              : `Claude CLI exceeded max run limit of ${limitMs}ms`;
+          reject(
+            new ClaudeCliExecutionError(
+              errMsg,
+              buildErrorMeta({ exitCode: null, timedOut: true, timeoutKind: kind }),
+            ),
+          );
+        };
+
+        const resetIdleTimer = () => {
+          if (settled) return;
+          if (idleTimer) clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => triggerTimeout('idle', idleTimeoutMs), idleTimeoutMs);
+        };
+
+        if (useStreamJsonInput) {
+          writeStreamJsonUserMessage(prompt);
+          streamOptions?.onSteerReady?.((steerPrompt: string, displayDetail: string) => {
+            if (settled) return false;
+            clearResultCloseTimer();
+            resetIdleTimer();
+            lastSteerSentAt = Date.now();
+            sawActivityAfterSteer = false;
+            const ok = writeStreamJsonUserMessage(steerPrompt);
+            if (ok) {
+              streamTracker.recordSteer(displayDetail);
+            }
+            return ok;
+          });
+        } else {
+          child.stdin.end(prompt);
+        }
+
         const onAbort = () => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          clearAllTimers();
+          clearResultCloseTimer();
+          streamOptions?.onSteerReady?.(null);
           releaseAllSyntheticLeases();
           traceCollector.flush();
           streamTracker.flush();
-          child.kill('SIGTERM');
+          terminateChild();
           reject(
-            new ClaudeCliExecutionError('Stopped by user', {
-              toolEvents: traceCollector.events,
-              trace: streamTracker.getTrace(),
-              stderr,
-              exitCode: null,
-              timedOut: false,
-              aborted: true,
-            }),
+            new ClaudeCliExecutionError(
+              'Stopped by user',
+              buildErrorMeta({ exitCode: null, timedOut: false, aborted: true }),
+            ),
           );
         };
         streamOptions?.signal?.addEventListener('abort', onAbort, { once: true });
 
         const cleanupListeners = () => {
+          clearResultCloseTimer();
+          streamOptions?.onSteerReady?.(null);
+          streamOptions?.onToolEventsGetter?.(null);
           streamOptions?.signal?.removeEventListener('abort', onAbort);
           releaseAllSyntheticLeases();
         };
 
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          cleanupListeners();
-          traceCollector.flush();
-          streamTracker.flush();
-          child.kill('SIGTERM');
-          reject(
-            new ClaudeCliExecutionError(`Claude CLI timed out after ${cfg.timeoutMs}ms`, {
-              toolEvents: traceCollector.events,
-              trace: streamTracker.getTrace(),
-              stderr,
-              exitCode: null,
-              timedOut: true,
-            }),
-          );
-        }, cfg.timeoutMs);
+        // Start progress-aware idle timer (resets on stdout/stderr progress) + hard safety cap
+        // once the child actually spawns so OS spawn jitter under load does not prematurely trigger timeouts.
+        let timersStarted = false;
+        const startRunTimers = () => {
+          if (settled || timersStarted) return;
+          timersStarted = true;
+          resetIdleTimer();
+          if (maxRunMs > 0) {
+            hardTimer = setTimeout(() => triggerTimeout('max_run', maxRunMs), maxRunMs);
+          }
+        };
+        if (child.exitCode !== null) {
+          startRunTimers();
+        } else {
+          child.once('spawn', startRunTimers);
+        }
 
         child.stdout.on('data', (d: Buffer) => {
+          startRunTimers();
+          resetIdleTimer();
           const textChunk = d.toString('utf8');
           stdout += textChunk;
           traceCollector.push(textChunk);
           streamTracker.push(textChunk);
         });
         child.stderr.on('data', (d: Buffer) => {
+          startRunTimers();
+          resetIdleTimer();
           stderr += d.toString('utf8');
         });
         child.on('error', (err) => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          clearAllTimers();
           cleanupListeners();
           traceCollector.flush();
           streamTracker.flush();
           reject(
-            new ClaudeCliExecutionError(err.message, {
-              toolEvents: traceCollector.events,
-              trace: streamTracker.getTrace(),
-              stderr,
-              exitCode: null,
-              timedOut: false,
-            }),
+            new ClaudeCliExecutionError(
+              err.message,
+              buildErrorMeta({ exitCode: null, timedOut: false }),
+            ),
           );
         });
         child.on('close', (code) => {
+          if (forceKillTimer) {
+            clearTimeout(forceKillTimer);
+            forceKillTimer = null;
+          }
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          clearAllTimers();
           cleanupListeners();
           traceCollector.flush();
           if (code === 0 && stdout.trim().length > 0) {
             const parsed = streamTracker.getResult();
             resolve({
               ...parsed,
+              sessionId: parsed.sessionId ?? resumeSessionId,
               toolEvents: traceCollector.events,
               stderr,
               exitCode: 0,
@@ -1844,36 +3008,70 @@ export class StewardAgent {
           } else {
             streamTracker.flush();
             reject(
-              new ClaudeCliExecutionError(stderr.trim() || `Claude CLI exited with code ${code}`, {
-                toolEvents: traceCollector.events,
-                trace: streamTracker.getTrace(),
-                stderr,
-                exitCode: code,
-                timedOut: false,
-              }),
+              new ClaudeCliExecutionError(
+                stderr.trim() || `Claude CLI exited with code ${code}`,
+                buildErrorMeta({ exitCode: code, timedOut: false }),
+              ),
             );
           }
         });
       });
     } catch (err) {
       const cliErr = err instanceof ClaudeCliExecutionError ? err : null;
-      // Never retry user cancellations or timeouts
-      if (cliErr?.aborted || cliErr?.timedOut || (err instanceof Error && err.message.includes('timed out'))) {
+      // Never retry user cancellations, timeouts, or failed --resume attempts (caller falls back cleanly)
+      if (
+        cliErr?.aborted ||
+        cliErr?.timedOut ||
+        Boolean(resumeSessionId) ||
+        (err instanceof Error && err.message.includes('timed out'))
+      ) {
         throw err;
       }
-      // Automatic crash-recovery retry once on unexpected CLI failure (and drop --include-partial-messages if unsupported)
+      // Automatic crash-recovery retry once on unexpected CLI failure (and drop unsupported flags if needed)
       if (attempt === 1) {
         const unsupportedPartial = Boolean(
           includePartial && cliErr?.stderr && /include-partial-messages|unknown option/i.test(cliErr.stderr),
         );
-        await new Promise((r) => setTimeout(r, unsupportedPartial ? 150 : 800));
+        const unsupportedStreamInput = Boolean(
+          useStreamJsonInput && cliErr?.stderr && /input-format|replay-user-messages|unknown option/i.test(cliErr.stderr),
+        );
+        await new Promise((r) => setTimeout(r, unsupportedPartial || unsupportedStreamInput ? 150 : 800));
         return this.invokeClaudeCli(prompt, systemPrompt, 2, skipToolGuard, {
           ...streamOptions,
           includePartialMessages: unsupportedPartial ? false : includePartial,
+          allowStreamInput: unsupportedStreamInput ? false : streamOptions?.allowStreamInput,
         });
       }
       throw err;
     }
+  }
+
+  public getInterruptedCheckpoint(channel = 'general'): InterruptedRunCheckpoint | null {
+    if (!this.loadedCheckpointChannels.has(channel)) {
+      this.loadedCheckpointChannels.add(channel);
+      try {
+        const raw = fsSync.readFileSync(this.checkpointFilePath(channel), 'utf8');
+        const parsed = JSON.parse(raw) as InterruptedRunCheckpoint;
+        if (parsed && typeof parsed === 'object' && typeof parsed.originalPrompt === 'string' && parsed.createdAt) {
+          this.interruptedCheckpoints.set(channel, parsed);
+        }
+      } catch {
+        // No saved checkpoint on disk
+      }
+    }
+    const cp = this.interruptedCheckpoints.get(channel);
+    if (!cp) return null;
+    const ageMs = Date.now() - new Date(cp.createdAt).getTime();
+    if (ageMs > INTERRUPTED_CHECKPOINT_TTL_MS) {
+      this.setInterruptedCheckpoint(channel, null);
+      return null;
+    }
+    return {
+      ...cp,
+      completedSteps: [...cp.completedSteps],
+      relayHints: cp.relayHints ? [...cp.relayHints] : undefined,
+      attachments: cp.attachments ? cp.attachments.map((a) => ({ ...a })) : undefined,
+    };
   }
 
   public async handleRequest(
@@ -1884,20 +3082,90 @@ export class StewardAgent {
       channel?: string;
       taskContextId?: string;
       attachments?: MediaAttachment[];
+      recoveryAction?: 'continue' | 'retry';
+      userMessageId?: string;
     } = {},
   ): Promise<AgentTurnResult> {
     const startedAt = Date.now();
     let trimmed = prompt.trim();
-    const attachments = options.attachments ?? [];
+    let attachments = options.attachments ?? [];
+    const cfg = this.providers.getConfig();
+    const channel = options.channel ?? 'general';
+
+    if (this.shuttingDown) {
+      return {
+        markdown: '',
+        steps: ['host-shutdown-interrupted'],
+        suppressedForShutdown: true,
+      };
+    }
+
+    // Handle Continue / Retry recovery for an interrupted run on this channel
+    const existingCheckpoint = this.getInterruptedCheckpoint(channel);
+    let continueCheckpoint: InterruptedRunCheckpoint | null = null;
+    let retrySafetyNotice: string | undefined;
+    let effectiveUserMessageId = options.userMessageId;
+    if (existingCheckpoint) {
+      const wantsContinue =
+        options.recoveryAction === 'continue' ||
+        (!options.recoveryAction &&
+          attachments.length === 0 &&
+          /^(?:continue|resume|keep going|continue where you stopped|pick up where you (?:stopped|left off))\.?$/i.test(
+            trimmed,
+          ));
+      const wantsRetry =
+        options.recoveryAction === 'retry' ||
+        (!options.recoveryAction &&
+          attachments.length === 0 &&
+          /^(?:retry|retry from scratch|try again|start over)\.?$/i.test(trimmed));
+
+      if (wantsContinue) {
+        continueCheckpoint = existingCheckpoint;
+        trimmed = existingCheckpoint.originalPrompt;
+        if (!effectiveUserMessageId && existingCheckpoint.userMessageId) {
+          effectiveUserMessageId = existingCheckpoint.userMessageId;
+        }
+        if (attachments.length === 0 && existingCheckpoint.attachments?.length) {
+          attachments = existingCheckpoint.attachments;
+        }
+      } else if (wantsRetry) {
+        this.setInterruptedCheckpoint(channel, null);
+        trimmed = existingCheckpoint.originalPrompt;
+        if (existingCheckpoint.reason === 'host_restart' || existingCheckpoint.hadMutatingOrRelayStep) {
+          retrySafetyNotice = buildRetrySafetySystemNotice(existingCheckpoint);
+        }
+        if (attachments.length === 0 && existingCheckpoint.attachments?.length) {
+          attachments = existingCheckpoint.attachments;
+        }
+      } else {
+        this.setInterruptedCheckpoint(channel, null);
+      }
+    }
+
     const hasAttachments = attachments.length > 0;
     let attachmentPaths = attachments
       .map((a) => a.localPath)
       .filter((p): p is string => typeof p === 'string' && p.length > 0);
-    const cfg = this.providers.getConfig();
-    const channel = options.channel ?? 'general';
     const inferredTaskId =
-      options.taskContextId ?? (channel.startsWith('task:') ? channel.slice(5) : undefined);
+      options.taskContextId ??
+      continueCheckpoint?.taskContextId ??
+      (channel.startsWith('task:') ? channel.slice(5) : undefined);
     const referencedTaskIds = this.extractReferencedTaskIds(trimmed, inferredTaskId);
+
+    if (continueCheckpoint) {
+      return this.executeClaudeTurn({
+        startedAt,
+        trimmed,
+        attachments,
+        channel,
+        userMessageId: effectiveUserMessageId,
+        inferredTaskId,
+        referencedTaskIds,
+        liveViewActive: options.liveViewActive,
+        skipRiskCheck: options.skipRiskCheck,
+        continueCheckpoint,
+      });
+    }
 
     // 1. Destructive action confirmation gate (Security)
     if (!options.skipRiskCheck) {
@@ -2513,30 +3781,150 @@ export class StewardAgent {
     }
 
     // 7. General planning & execution via local Claude CLI (A2, A4, J6)
+    return this.executeClaudeTurn({
+      startedAt,
+      trimmed,
+      attachments,
+      channel,
+      userMessageId: effectiveUserMessageId,
+      inferredTaskId,
+      referencedTaskIds,
+      liveViewActive: options.liveViewActive,
+      skipRiskCheck: options.skipRiskCheck,
+      continueCheckpoint: null,
+      extraSystemNotice: retrySafetyNotice,
+    });
+  }
+
+  private async executeClaudeTurn(params: {
+    startedAt: number;
+    trimmed: string;
+    attachments: MediaAttachment[];
+    channel: string;
+    userMessageId?: string;
+    inferredTaskId?: string;
+    referencedTaskIds: string[];
+    liveViewActive?: boolean;
+    skipRiskCheck?: boolean;
+    continueCheckpoint: InterruptedRunCheckpoint | null;
+    extraSystemNotice?: string;
+  }): Promise<AgentTurnResult> {
+    const runPromise = this.runClaudeTurnInternal(params);
+    this.activeRunPromises.set(params.channel, runPromise);
+    try {
+      return await runPromise;
+    } finally {
+      if (this.activeRunPromises.get(params.channel) === runPromise) {
+        this.activeRunPromises.delete(params.channel);
+      }
+    }
+  }
+
+  private async runClaudeTurnInternal(params: {
+    startedAt: number;
+    trimmed: string;
+    attachments: MediaAttachment[];
+    channel: string;
+    userMessageId?: string;
+    inferredTaskId?: string;
+    referencedTaskIds: string[];
+    liveViewActive?: boolean;
+    skipRiskCheck?: boolean;
+    continueCheckpoint: InterruptedRunCheckpoint | null;
+    extraSystemNotice?: string;
+  }): Promise<AgentTurnResult> {
+    const {
+      startedAt,
+      trimmed,
+      attachments,
+      channel,
+      userMessageId,
+      inferredTaskId,
+      referencedTaskIds,
+      liveViewActive,
+      skipRiskCheck,
+      continueCheckpoint,
+      extraSystemNotice,
+    } = params;
+    const cfg = this.providers.getConfig();
     const traceId = this.debugLog.newTraceId();
     const runId = `run_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
     const abortController = new AbortController();
     this.activeAbortControllers.set(channel, abortController);
+    this.shutdownAbortChannels.delete(channel);
+
+    let liveSteerFn: ((steerPrompt: string, displayDetail: string) => boolean) | null = null;
+    let liveToolEventsGetter: (() => TraceToolEvent[]) | null = null;
+    const preSpawnSteers: Array<{ steerPrompt: string; displayDetail: string }> = [];
+    let spawnStarted = false;
+    let runFinished = false;
+    let liveSessionId: string | undefined = continueCheckpoint?.sessionId;
+    let livePartialText = continueCheckpoint?.partialText ?? '';
+    let lastInFlightPersistAt = 0;
+
+    const formatSteerPrompt = (steerMsg: string, steerAttachments?: MediaAttachment[]): string => {
+      const body = this.buildPromptWithAttachments(steerMsg.trim(), steerAttachments ?? []);
+      return `[User steering update sent mid-run — incorporate this immediately into your current work without starting over]:\n\n${body}`;
+    };
 
     const runState: ChatRunState = {
       runId,
       channel,
       status: 'running',
       phase: 'starting',
-      statusText: 'Gathering Mac context & memory…',
+      statusText: continueCheckpoint ? 'Resuming where Steward stopped…' : 'Gathering Mac context & memory…',
       model: cfg.claude.model,
       startedAt: new Date(startedAt).toISOString(),
+      lastActivityAt: new Date(startedAt).toISOString(),
       trace: [
         {
           id: 'prep_context',
           kind: 'status',
-          title: 'Preparing context & memory',
+          title: continueCheckpoint ? 'Resuming previous run' : 'Preparing context & memory',
           status: 'running',
           startedAt: new Date(startedAt).toISOString(),
         },
       ],
       streamingMarkdown: '',
     };
+
+    const buildInFlightSnapshot = (): InFlightRunRecord => {
+      const { completedSteps: runDone, inProgressStep } = extractCompletedAndPendingSteps(runState.trace);
+      const mergedCompleted = [...(continueCheckpoint?.completedSteps ?? []), ...runDone];
+      const { hadMutatingOrRelayStep, relayHints } = extractRelayAndMutationInfo(runState.trace);
+      const mergedRelayHints = Array.from(new Set([...(continueCheckpoint?.relayHints ?? []), ...relayHints]));
+      const mergedPartial = (livePartialText || runState.streamingMarkdown || continueCheckpoint?.partialText || '').trim();
+      return {
+        runId,
+        channel,
+        userMessageId,
+        originalPrompt: trimmed,
+        attachments: attachments.length > 0 ? attachments : undefined,
+        taskContextId: inferredTaskId,
+        sessionId: liveSessionId,
+        model: runState.model || cfg.claude.model,
+        completedSteps: mergedCompleted,
+        inProgressStep,
+        partialText: mergedPartial || undefined,
+        trace: runState.trace.map((t) => ({ ...t })),
+        toolEvents: liveToolEventsGetter ? liveToolEventsGetter() : undefined,
+        hadMutatingOrRelayStep: Boolean(continueCheckpoint?.hadMutatingOrRelayStep || hadMutatingOrRelayStep),
+        relayHints: mergedRelayHints,
+        startedAt: runState.startedAt,
+        updatedAt: new Date().toISOString(),
+      };
+    };
+
+    const persistInFlightProgress = (force: boolean) => {
+      if (runFinished || this.shutdownAbortChannels.has(channel)) return;
+      const now = Date.now();
+      if (!force && now - lastInFlightPersistAt < 500) return;
+      lastInFlightPersistAt = now;
+      this.persistInFlightRun(buildInFlightSnapshot());
+    };
+
+    // Persist initial in-flight marker immediately so even an abrupt crash/SIGKILL is recoverable
+    persistInFlightProgress(true);
 
     let lastEmitAt = 0;
     let pendingEmitTimer: NodeJS.Timeout | null = null;
@@ -2582,12 +3970,60 @@ export class StewardAgent {
       }
     };
 
-    console.log(`[steward-claude] [${channel}] started (${runId}): "${trimmed.slice(0, 90)}"`);
+    this.activeSteerControllers.set(channel, (steerMsg, steerAttachments) => {
+      if (runFinished || abortController.signal.aborted) return false;
+      const steerPrompt = formatSteerPrompt(steerMsg, steerAttachments);
+      const displayDetail = steerMsg.trim() || `${steerAttachments?.length ?? 0} attachment(s)`;
+      if (liveSteerFn) {
+        return liveSteerFn(steerPrompt, displayDetail);
+      }
+      if (!spawnStarted) {
+        preSpawnSteers.push({ steerPrompt, displayDetail });
+        const now = new Date().toISOString();
+        runState.trace.push({
+          id: `steer_pre_${preSpawnSteers.length}`,
+          kind: 'status',
+          title: 'Steered by user',
+          detail: displayDetail.slice(0, MAX_TOOL_DETAIL_CHARS),
+          status: 'done',
+          startedAt: now,
+          finishedAt: now,
+        });
+        runState.statusText = 'Incorporating your update…';
+        runState.lastActivityAt = now;
+        emitRunProgress(true);
+        return true;
+      }
+      return false;
+    });
+
+    console.log(
+      `[steward-claude] [${channel}] ${continueCheckpoint ? 'resumed' : 'started'} (${runId}): "${trimmed.slice(0, 90)}"`,
+    );
     emitRunProgress(true);
 
-    const { prompt: systemPrompt, memoryMatchesCount } = await this.buildSystemPrompt(channel, trimmed, referencedTaskIds);
-    const windowsAtStart = this.debugLog.summarizeWindows(this.inventory.getWindows());
+    let windowsAtStart = this.debugLog.summarizeWindows(this.inventory.getWindows());
+    let memoryMatchesCount = 0;
     const isMutatingAllowed = this.control.getStatus().effectiveActing;
+
+    this.activeShutdownHooks.set(channel, {
+      captureLatest: () => ({
+        record: buildInFlightSnapshot(),
+        traceId,
+        startedAt,
+        windowsAtStart,
+        memoryMatchesCount,
+        isMutatingAllowed,
+        toolEvents: liveToolEventsGetter ? liveToolEventsGetter() : [],
+      }),
+    });
+
+    const builtSystem = await this.buildSystemPrompt(channel, trimmed, referencedTaskIds);
+    const systemPrompt = extraSystemNotice
+      ? `${builtSystem.prompt}\n\n${extraSystemNotice}`
+      : builtSystem.prompt;
+    memoryMatchesCount = builtSystem.memoryMatchesCount;
+    windowsAtStart = this.debugLog.summarizeWindows(this.inventory.getWindows());
     const shotIntent = detectScreenshotIntent(trimmed);
     let beforeUrl: string | undefined;
     let afterUrl: string | undefined;
@@ -2596,28 +4032,40 @@ export class StewardAgent {
     if (prepTrace) {
       prepTrace.status = 'done';
       prepTrace.finishedAt = new Date().toISOString();
-      prepTrace.detail = `${windowsAtStart.length} windows · ${memoryMatchesCount} memory matches`;
+      prepTrace.detail = continueCheckpoint
+        ? `${continueCheckpoint.completedSteps.length} prior steps · ${continueCheckpoint.sessionId ? 'resuming session' : 'using saved context'}`
+        : `${windowsAtStart.length} windows · ${memoryMatchesCount} memory matches`;
     }
 
     // Only capture a "before" screenshot when the user explicitly asked for before/after
-    if (isMutatingAllowed && !options.liveViewActive && shotIntent === 'before_after') {
+    if (isMutatingAllowed && !liveViewActive && shotIntent === 'before_after') {
       runState.phase = 'capturing';
       runState.statusText = 'Capturing before screenshot…';
+      runState.lastActivityAt = new Date().toISOString();
       emitRunProgress(true);
       beforeUrl = (await this.relay.takeScreenshot().catch(() => null))?.url;
     }
 
     runState.phase = 'starting';
-    runState.statusText = `Starting Claude (${cfg.claude.model})…`;
+    runState.statusText = continueCheckpoint ? 'Picking up where Steward stopped…' : 'Working on your request…';
+    runState.lastActivityAt = new Date().toISOString();
     const prefixTrace = runState.trace.map((t) => ({ ...t }));
     emitRunProgress(true);
 
-    const finalizeRun = (status: 'done' | 'error', statusText: string) => {
+    const finalizeRun = (status: 'done' | 'error', statusText: string, options?: { preserveInFlight?: boolean }) => {
+      runFinished = true;
+      liveSteerFn = null;
+      liveToolEventsGetter = null;
       if (pendingEmitTimer) {
         clearTimeout(pendingEmitTimer);
         pendingEmitTimer = null;
       }
       this.activeAbortControllers.delete(channel);
+      this.activeSteerControllers.delete(channel);
+      this.activeShutdownHooks.delete(channel);
+      if (!options?.preserveInFlight) {
+        this.clearInFlightRun(channel);
+      }
       runState.status = status;
       runState.phase = status === 'done' ? 'done' : 'error';
       runState.statusText = statusText;
@@ -2626,22 +4074,74 @@ export class StewardAgent {
       emitRunProgress(true);
     };
 
+    const makeStreamCallbacks = () => ({
+      signal: abortController.signal,
+      allowStreamInput: true,
+      onSteerReady: (fn: ((steerPrompt: string, displayDetail: string) => boolean) | null) => {
+        liveSteerFn = fn;
+      },
+      onToolEventsGetter: (getter: (() => TraceToolEvent[]) | null) => {
+        liveToolEventsGetter = getter;
+      },
+      onUpdate: (u: ClaudeStreamUpdate) => {
+        runState.phase = u.phase;
+        runState.statusText = u.statusText;
+        runState.lastActivityAt = new Date().toISOString();
+        if (u.model) runState.model = u.model;
+        if (u.sessionId) liveSessionId = u.sessionId;
+        if (u.partialText) livePartialText = u.partialText;
+        runState.trace = [...prefixTrace, ...u.trace];
+        runState.streamingMarkdown = sanitizeStreamingDirectives(u.streamingMarkdown);
+        if (u.logLine) {
+          console.log(`[steward-claude] [${channel}] ${u.logLine}`);
+        }
+        emitRunProgress(u.structural);
+        persistInFlightProgress(u.structural);
+      },
+    });
+
     try {
-      const cliPrompt = this.buildPromptWithAttachments(trimmed, attachments);
-      const cliOut = await this.invokeClaudeCli(cliPrompt, systemPrompt, 1, Boolean(options.skipRiskCheck), {
-        signal: abortController.signal,
-        onUpdate: (u) => {
-          runState.phase = u.phase;
-          runState.statusText = u.statusText;
-          if (u.model) runState.model = u.model;
-          runState.trace = [...prefixTrace, ...u.trace];
-          runState.streamingMarkdown = sanitizeStreamingDirectives(u.streamingMarkdown);
-          if (u.logLine) {
-            console.log(`[steward-claude] [${channel}] ${u.logLine}`);
+      const baseCliPrompt = this.buildPromptWithAttachments(trimmed, attachments);
+      spawnStarted = true;
+      const preSpawnSuffix =
+        preSpawnSteers.length > 0
+          ? `\n\n${preSpawnSteers.map((s) => s.steerPrompt).join('\n\n')}`
+          : '';
+
+      let cliOut;
+      if (continueCheckpoint) {
+        if (continueCheckpoint.sessionId) {
+          try {
+            const resumePrompt = `${buildResumeContinuationPrompt(continueCheckpoint)}${preSpawnSuffix}`;
+            cliOut = await this.invokeClaudeCli(resumePrompt, systemPrompt, 1, Boolean(skipRiskCheck), {
+              ...makeStreamCallbacks(),
+              resumeSessionId: continueCheckpoint.sessionId,
+            });
+          } catch (resumeErr) {
+            const rCliErr = resumeErr instanceof ClaudeCliExecutionError ? resumeErr : null;
+            if (rCliErr?.aborted || rCliErr?.timedOut) {
+              throw resumeErr;
+            }
+            console.log(
+              `[steward-claude] [${channel}] --resume failed (${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)}); falling back to saved progress checkpoint`,
+            );
+            runState.statusText = 'Continuing with saved progress…';
+            runState.lastActivityAt = new Date().toISOString();
+            emitRunProgress(true);
+            const fallbackPrompt = `${buildCheckpointFallbackPrompt(continueCheckpoint, baseCliPrompt)}${preSpawnSuffix}`;
+            cliOut = await this.invokeClaudeCli(fallbackPrompt, systemPrompt, 1, Boolean(skipRiskCheck), makeStreamCallbacks());
           }
-          emitRunProgress(u.structural);
-        },
-      });
+        } else {
+          const fallbackPrompt = `${buildCheckpointFallbackPrompt(continueCheckpoint, baseCliPrompt)}${preSpawnSuffix}`;
+          cliOut = await this.invokeClaudeCli(fallbackPrompt, systemPrompt, 1, Boolean(skipRiskCheck), makeStreamCallbacks());
+        }
+      } else {
+        const cliPrompt = `${baseCliPrompt}${preSpawnSuffix}`;
+        cliOut = await this.invokeClaudeCli(cliPrompt, systemPrompt, 1, Boolean(skipRiskCheck), makeStreamCallbacks());
+      }
+
+      // Clear any saved interrupted checkpoint once the turn completes
+      this.setInterruptedCheckpoint(channel, null);
 
       const { cleanMarkdown: withoutShot, requested: agentRequestedShot, windowId: agentShotWindowId } = extractAttachScreenshotTag(
         cliOut.text,
@@ -2675,7 +4175,7 @@ export class StewardAgent {
       let screenshots: ScreenshotPair | undefined;
       let screenshotUrl: string | undefined;
 
-      if (!options.liveViewActive) {
+      if (!liveViewActive) {
         if (shotIntent === 'before_after') {
           runState.phase = 'capturing';
           runState.statusText = 'Capturing after screenshot…';
@@ -2734,6 +4234,52 @@ export class StewardAgent {
         screenshots: auditScreenshots,
       });
 
+      // Automatically mine repeated steward-os.sh call sequences from traces & audit logs
+      // and save them as reusable 1-call recipes so future runs appear in Saved Fast Recipes.
+      await autoMineRecipesFromLogs({
+        recipesDir: this.paths.recipesDir,
+        tracesLogPath: this.paths.tracesLogPath,
+        auditLogPath: this.paths.auditLogPath,
+        onRecipeSaved: async (recipe, isNew) => {
+          if (!isNew) return;
+          await this.store
+            .logAudit({
+              actor: 'evolution',
+              action: 'recipe_auto_saved',
+              target: recipe.name,
+              summary: `Auto-saved reusable 1-call recipe "${recipe.name}" (${recipe.sourceSequence?.join(' -> ') ?? 'repeated sequence'}, seen ${recipe.occurrences ?? 2}x)`,
+              details: {
+                recipe: recipe.name,
+                usage: recipe.usage,
+                sourceSequence: recipe.sourceSequence,
+                occurrences: recipe.occurrences,
+              },
+              outcome: 'ok',
+              controlState: this.control.getState(),
+            })
+            .catch(() => undefined);
+        },
+      }).catch(() => undefined);
+
+      // Schedule non-blocking background healing/cleanup of any broken recipes, passing any
+      // working fallback steward-os.sh commands from this turn so repairs can learn from them.
+      const fallbackCommands: string[] = [];
+      let sawRecipeAttempt = false;
+      for (let i = 0; i < cliOut.toolEvents.length; i++) {
+        const ev = cliOut.toolEvents[i];
+        if (ev.kind !== 'tool_use' || ev.name !== 'Bash' || !ev.inputSummary) continue;
+        const nextEv = cliOut.toolEvents[i + 1];
+        const failed = nextEv?.kind === 'tool_result' && Boolean(nextEv.isError);
+        if (/\brecipe\s+run\b/.test(ev.inputSummary)) {
+          sawRecipeAttempt = true;
+          continue;
+        }
+        if (sawRecipeAttempt && !failed && extractStewardOsCallsFromCommand(ev.inputSummary).length > 0) {
+          fallbackCommands.push(ev.inputSummary);
+        }
+      }
+      this.providers.onSweepBrokenRecipes?.(fallbackCommands.length > 0 ? fallbackCommands : undefined);
+
       await this.store.logJournal({
         request: trimmed,
         channel,
@@ -2765,25 +4311,125 @@ export class StewardAgent {
         referencedTaskIds: allReferencedTaskIds.length > 0 ? allReferencedTaskIds : undefined,
       };
     } catch (err) {
+      // If aborted specifically because the Steward host is shutting down, keep the persisted
+      // .inflight.json intact so startup recovery posts the clean restart notice with Continue/Retry.
+      if (this.shutdownAbortChannels.has(channel) || this.shuttingDown) {
+        this.shutdownAbortChannels.delete(channel);
+        finalizeRun('error', 'Interrupted by host restart', { preserveInFlight: true });
+        return {
+          markdown: '',
+          steps: ['host-shutdown-interrupted'],
+          durationMs: Date.now() - startedAt,
+          model: runState.model || cfg.claude.model,
+          suppressedForShutdown: true,
+        };
+      }
+
       const msg = err instanceof Error ? err.message : String(err);
       const cliErr = err instanceof ClaudeCliExecutionError ? err : null;
       const durationMs = Date.now() - startedAt;
+      const nowIso = new Date().toISOString();
+
+      // Extract completed vs. in-progress steps BEFORE closing still-running trace items
+      const rawCliTrace = cliErr?.trace ?? [];
+      const { completedSteps: runCompletedSteps, inProgressStep } = extractCompletedAndPendingSteps(rawCliTrace);
+      const mergedCompletedSteps = [
+        ...(continueCheckpoint?.completedSteps ?? []),
+        ...runCompletedSteps,
+      ];
+      const { hadMutatingOrRelayStep: runHadMut, relayHints: runRelayHints } = extractRelayAndMutationInfo(rawCliTrace);
+      const mergedRelayHints = Array.from(new Set([...(continueCheckpoint?.relayHints ?? []), ...runRelayHints]));
+      const mergedHadMut = Boolean(continueCheckpoint?.hadMutatingOrRelayStep || runHadMut);
+      const partialText = (cliErr?.partialText || continueCheckpoint?.partialText || '').trim();
+      const capturedSessionId = cliErr?.sessionId || continueCheckpoint?.sessionId;
+
+      const settledCliTrace: ChatTraceItem[] = rawCliTrace.map((t) =>
+        t.status === 'running'
+          ? { ...t, status: cliErr?.aborted ? 'done' : 'error', finishedAt: nowIso }
+          : { ...t },
+      );
+
+      const errorReason: 'idle_timeout' | 'max_run_timeout' | 'error' | 'aborted' = cliErr?.aborted
+        ? 'aborted'
+        : cliErr?.timedOut
+          ? cliErr.timeoutKind === 'max_run'
+            ? 'max_run_timeout'
+            : 'idle_timeout'
+          : 'error';
+
+      const traceEventTitle =
+        errorReason === 'aborted'
+          ? 'Stopped by user'
+          : errorReason === 'idle_timeout'
+            ? 'Paused (waiting for progress)'
+            : errorReason === 'max_run_timeout'
+              ? 'Paused (long-run limit)'
+              : 'Stopped before finishing';
+
       const errorTrace: ChatTraceItem[] = [
         ...prefixTrace,
-        ...(cliErr?.trace ?? []),
+        ...settledCliTrace,
         {
           id: `err_${Date.now()}`,
           kind: cliErr?.aborted ? 'status' : 'error',
-          title: cliErr?.aborted ? 'Stopped by user' : cliErr?.timedOut ? 'Timed out' : 'Execution error',
-          detail: msg,
+          title: traceEventTitle,
           status: cliErr?.aborted ? 'done' : 'error',
-          startedAt: new Date().toISOString(),
-          finishedAt: new Date().toISOString(),
+          startedAt: nowIso,
+          finishedAt: nowIso,
         },
       ];
       runState.trace = errorTrace;
-      finalizeRun(cliErr?.aborted ? 'done' : 'error', cliErr?.aborted ? 'Stopped' : 'Failed');
+      finalizeRun(cliErr?.aborted ? 'done' : 'error', cliErr?.aborted ? 'Stopped' : 'Paused');
       console.log(`[steward-claude] [${channel}] ${cliErr?.aborted ? 'stopped' : 'error'} after ${durationMs}ms: ${msg}`);
+
+      // Save continuation checkpoint so Continue picks up where it stopped and Retry starts fresh
+      const shouldOfferRecovery = !cliErr?.aborted || mergedCompletedSteps.length > 0 || Boolean(capturedSessionId);
+      if (shouldOfferRecovery) {
+        this.setInterruptedCheckpoint(channel, {
+          channel,
+          userMessageId,
+          originalPrompt: trimmed,
+          attachments: attachments.length > 0 ? attachments : undefined,
+          taskContextId: inferredTaskId,
+          sessionId: capturedSessionId,
+          completedSteps: mergedCompletedSteps,
+          inProgressStep,
+          partialText: partialText || undefined,
+          timeoutKind: cliErr?.timeoutKind,
+          reason: errorReason,
+          hadMutatingOrRelayStep: mergedHadMut,
+          relayHints: mergedRelayHints.length > 0 ? mergedRelayHints : undefined,
+          createdAt: nowIso,
+        });
+      }
+
+      const recoveryActions: SuggestedAction[] | undefined = shouldOfferRecovery
+        ? [
+            {
+              id: `continue_${Date.now()}`,
+              label: 'Continue',
+              prompt: 'Continue where you stopped',
+              kind: 'continue_run',
+              taskId: inferredTaskId,
+            },
+            {
+              id: `retry_${Date.now()}`,
+              label: 'Retry',
+              prompt: 'Retry from scratch',
+              kind: 'retry_run',
+              taskId: inferredTaskId,
+            },
+          ]
+        : undefined;
+
+      const userFacingMarkdown = formatInterruptedRunReply({
+        reason: errorReason,
+        idleTimeoutMs: cfg.claude.timeoutMs,
+        maxRunMs: cfg.claude.maxRunMs,
+        completedSteps: mergedCompletedSteps,
+        inProgressStep,
+        partialText,
+      });
 
       await this.debugLog.record({
         traceId,
@@ -2810,7 +4456,14 @@ export class StewardAgent {
         action: 'claude_cli_request',
         target: trimmed.slice(0, 120),
         summary: cliErr?.aborted ? `Stopped by user (${traceId})` : `Error (${traceId}): ${msg}`,
-        details: { traceId, timedOut: Boolean(cliErr?.timedOut), aborted: Boolean(cliErr?.aborted), toolEventCount: cliErr?.toolEvents.length ?? 0 },
+        details: {
+          traceId,
+          timedOut: Boolean(cliErr?.timedOut),
+          timeoutKind: cliErr?.timeoutKind,
+          aborted: Boolean(cliErr?.aborted),
+          sessionId: capturedSessionId,
+          toolEventCount: cliErr?.toolEvents.length ?? 0,
+        },
         outcome: cliErr?.aborted ? 'ok' : 'error',
         controlState: this.control.getState(),
       });
@@ -2818,20 +4471,30 @@ export class StewardAgent {
         request: trimmed,
         channel,
         intent: 'general_agent_request',
-        steps: [cliErr?.aborted ? 'claude-cli-stopped' : 'claude-cli-error'],
-        skillsUsed: [],
+        steps:
+          cliErr?.steps && cliErr.steps.length > 0
+            ? [...cliErr.steps, cliErr?.aborted ? 'claude-cli-stopped' : 'claude-cli-paused']
+            : [cliErr?.aborted ? 'claude-cli-stopped' : 'claude-cli-error'],
+        skillsUsed: cliErr?.skillsUsed ?? [],
         outcome: 'error',
         summary: `${msg} (trace ${traceId})`,
         durationMs,
       });
+
+      if (mergedCompletedSteps.length > 0) {
+        const recent = compactStepsForDisplay(mergedCompletedSteps, 4).join('; ');
+        await this.store.appendWorkingMemory(
+          `Partially worked on "${trimmed.slice(0, 70)}" before pausing: ${recent.slice(0, 180)}`,
+        );
+      }
+
       return {
-        markdown: cliErr?.aborted
-          ? `Stopped at your request. You can expand the activity trace above to see what Claude completed before stopping.`
-          : `I hit an issue executing that via Claude CLI (trace \`${traceId}\`):\n\n\`\`\`\n${msg}\n\`\`\`\n\nFull tool-by-tool trace saved to \`logs/traces.jsonl\`.`,
-        steps: [cliErr?.aborted ? 'claude-cli-stopped' : 'claude-cli-error'],
+        markdown: userFacingMarkdown,
+        steps: [cliErr?.aborted ? 'claude-cli-stopped' : cliErr?.timedOut ? 'claude-cli-paused' : 'claude-cli-error'],
         trace: errorTrace,
         durationMs,
         model: runState.model || cfg.claude.model,
+        suggestedActions: recoveryActions,
       };
     }
   }

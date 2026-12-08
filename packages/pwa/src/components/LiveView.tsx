@@ -45,20 +45,20 @@ const QUALITY_OPTIONS: Array<{
   {
     id: 'saver',
     title: 'Data Saver',
-    subtitle: 'Caps at ~170–240 kbps · motion-adaptive up to 12 fps for slow 3G/4G',
-    badge: 'Ultra Low Data',
+    subtitle: '854px · ~375–500 kbps · up to 12 fps for slow cellular',
+    badge: 'Low Data',
   },
   {
     id: 'balanced',
     title: 'Balanced',
-    subtitle: 'Smooth ~340–480 kbps · motion-adaptive up to 18 fps',
-    badge: '720p–1080p',
+    subtitle: '1440px · ~1.4–1.8 Mbps · crisp everyday clarity up to 18 fps',
+    badge: '1440px',
   },
   {
     id: 'crisp',
     title: 'Crisp Text HD',
-    subtitle: 'Up to ~630–900 kbps · 24 fps with crisp-on-stop text refinement',
-    badge: 'High Detail',
+    subtitle: '1920px Full HD · ~3.4–4.5 Mbps · razor-sharp code & UI text at 24 fps',
+    badge: 'Full HD',
   },
 ];
 
@@ -76,6 +76,7 @@ export const LiveView: React.FC<Props> = ({
   onBack,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const commandTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamClientRef = useRef<AdaptiveStreamClient | null>(null);
   const vncMountRef = useRef<HTMLDivElement | null>(null);
@@ -300,8 +301,8 @@ export const LiveView: React.FC<Props> = ({
         return;
       }
       const winParam = activeWindowId ? `windowId=${encodeURIComponent(activeWindowId)}&` : '';
-      const maxDim = qualityPref === 'saver' ? 640 : qualityPref === 'crisp' ? 1280 : 960;
-      const q = qualityPref === 'saver' ? 48 : qualityPref === 'crisp' ? 72 : 60;
+      const maxDim = qualityPref === 'saver' ? 854 : qualityPref === 'crisp' ? 1920 : 1440;
+      const q = qualityPref === 'saver' ? 56 : qualityPref === 'crisp' ? 86 : 74;
       const nextUrl = `/api/live-frame?${winParam}maxDim=${maxDim}&q=${q}&t=${Date.now()}`;
       const started = performance.now();
       const preloader = new Image();
@@ -399,6 +400,9 @@ export const LiveView: React.FC<Props> = ({
         setStatusNote('Steward executed command');
       }
       setCommand('');
+      if (commandTextareaRef.current) {
+        commandTextareaRef.current.style.height = 'auto';
+      }
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : 'Action failed');
     } finally {
@@ -452,7 +456,7 @@ export const LiveView: React.FC<Props> = ({
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-slate-950 dark:bg-black">
       {/* Clean Mobile Top Toolbar */}
-      <div className="shrink-0 px-3 py-1.5 bg-white border-b border-slate-200/90 dark:bg-[#0b0f16] dark:border-white/[0.08] flex items-center justify-between gap-2">
+      <div className="safe-top shrink-0 px-3 pb-2 bg-white border-b border-slate-200/70 dark:bg-[#0b0d12] dark:border-white/[0.06] flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
           {onBack && (
             <button
@@ -596,19 +600,24 @@ export const LiveView: React.FC<Props> = ({
       {/* Bottom Live Command Bar */}
       <form
         onSubmit={handleLiveCommand}
-        className="shrink-0 safe-bottom px-3.5 py-2.5 bg-white/95 border-t border-slate-200/90 dark:bg-[#0b0f16]/95 dark:border-white/[0.08] backdrop-blur-xl flex items-center gap-2"
+        className="shrink-0 safe-bottom px-3.5 py-2.5 bg-white/95 border-t border-slate-200/70 dark:bg-[#0b0d12]/95 dark:border-white/[0.06] backdrop-blur-xl flex items-end gap-2"
       >
-        <input
-          type="text"
+        <textarea
+          ref={commandTextareaRef}
+          rows={1}
           value={command}
-          onChange={(e) => setCommand(e.target.value)}
-          enterKeyHint="send"
+          onChange={(e) => {
+            setCommand(e.target.value);
+            e.currentTarget.style.height = 'auto';
+            e.currentTarget.style.height = `${Math.min(e.currentTarget.scrollHeight, 120)}px`;
+          }}
+          enterKeyHint="enter"
           placeholder={
             targetWindow && mode === 'window'
               ? `Tell Steward to act in ${targetWindow.app}…`
               : 'Tell Steward to act on screen…'
           }
-          className="flex-1 h-11 rounded-2xl bg-slate-100 border border-slate-300/90 px-4 text-[16px] text-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-emerald-600 dark:bg-[#161b24] dark:border-white/[0.1] dark:text-white dark:placeholder:text-slate-500 dark:focus:border-emerald-500"
+          className="flex-1 min-h-[44px] max-h-[120px] rounded-2xl bg-slate-100 border border-slate-300/90 px-4 py-2.5 text-[16px] leading-snug text-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-emerald-600 dark:bg-[#161b24] dark:border-white/[0.1] dark:text-white dark:placeholder:text-slate-500 dark:focus:border-emerald-500 resize-none"
         />
         <button
           type="submit"
@@ -698,48 +707,48 @@ export const LiveView: React.FC<Props> = ({
           {/* Live Telemetry Summary Strip */}
           <div className="grid grid-cols-3 gap-2">
             <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+              <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-600 dark:text-slate-400">
                 <Gauge className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                 <span>Bandwidth</span>
               </div>
               <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
                 {transport === 'adaptive' ? `${stats.txKbps} kbps` : transport === 'vnc' ? 'VNC' : 'JPEG'}
               </div>
-              <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 truncate">
+              <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5 truncate">
                 {transport === 'adaptive' ? stats.tierLabel : 'Fallback'}
               </div>
             </div>
 
             <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+              <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-600 dark:text-slate-400">
                 <Wifi className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
                 <span>Latency</span>
               </div>
               <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
                 {transport === 'adaptive' && stats.rttMs > 0 ? `${stats.rttMs} ms` : '—'}
               </div>
-              <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+              <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5">
                 {stats.health === 'good' ? 'Smooth' : stats.health === 'fair' ? 'Adapting' : 'Congested'}
               </div>
             </div>
 
             <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600 dark:text-slate-400">
+              <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-600 dark:text-slate-400">
                 <Activity className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
                 <span>Video</span>
               </div>
               <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
                 {transport === 'adaptive' ? `${stats.fps} fps` : '—'}
               </div>
-              <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums truncate">
-                {stats.width > 0 ? `${stats.width}×${stats.height}` : stats.codec.toUpperCase()}
+              <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums truncate">
+                {stats.width > 0 ? `${stats.width}×${stats.height}` : stats.codec}
               </div>
             </div>
           </div>
 
           {/* Quality Mode Cards */}
           <div className="space-y-2">
-            <div className="text-[12px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 px-1">
+            <div className="text-[13px] font-semibold text-slate-600 dark:text-[#9ba3b4] px-1">
               Quality Mode
             </div>
             {QUALITY_OPTIONS.map((opt) => {
@@ -762,7 +771,7 @@ export const LiveView: React.FC<Props> = ({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2">
                       <span className="text-[15px] font-semibold">{opt.title}</span>
-                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700 dark:bg-white/[0.08] dark:text-slate-300">
+                      <span className="text-[12px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700 dark:bg-white/[0.08] dark:text-slate-300">
                         {opt.badge}
                       </span>
                     </div>
@@ -775,8 +784,8 @@ export const LiveView: React.FC<Props> = ({
           </div>
 
           {/* Transport Switcher */}
-          <div className="space-y-2 pt-1 border-t border-slate-200/80 dark:border-white/[0.08]">
-            <div className="text-[12px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-400 px-1">
+          <div className="space-y-2 pt-1 border-t border-slate-200/70 dark:border-white/[0.06]">
+            <div className="text-[13px] font-semibold text-slate-600 dark:text-[#9ba3b4] px-1">
               Transport Engine
             </div>
             <div className="grid grid-cols-2 gap-2">

@@ -1,38 +1,89 @@
 #!/usr/bin/env bash
-# Usage: relay-message.sh <pid> <app-name> <message>
+# Usage: relay-message.sh <pid> <app-name> <message> [window-id] [bundle-id] [media-paths-json]
 set -euo pipefail
 export DISPLAY="${DISPLAY:-:0}"
 PID="${1:?pid required}"
 APP="${2:?app required}"
-MESSAGE="${3:?message required}"
+MESSAGE="${3:-}"
+WIN_ID="${4:-}"
+MEDIA_JSON="${6:-}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-"$ROOT/scripts/linux/focus-window.sh" "$PID" "$APP"
+"$ROOT/scripts/linux/focus-window.sh" "$PID" "$APP" "$WIN_ID"
 sleep 0.2
 
-# Focus editable chat composer via AT-SPI2 for GUI agent apps
-if command -v python3 >/dev/null 2>&1; then
-  if ! echo "$APP" | grep -qiE 'terminal|alacritty|kitty|konsole|xterm|wezterm|ghostty'; then
-    python3 "$ROOT/native/linux/steward_atspi.py" --focus-input "$PID" >/dev/null 2>&1 || true
-    sleep 0.1
+IS_TERMINAL=0
+if echo "$APP" | grep -qiE 'terminal|alacritty|kitty|konsole|xterm|wezterm|ghostty'; then
+  IS_TERMINAL=1
+fi
+
+MEDIA_PATHS=()
+if [[ -n "$MEDIA_JSON" && "$MEDIA_JSON" != "[]" ]]; then
+  while IFS= read -r line; do
+    if [[ -n "$line" && -f "$line" ]]; then
+      MEDIA_PATHS+=("$line")
+    fi
+  done < <(node -e '
+    try {
+      const arr = JSON.parse(process.argv[1] || "[]");
+      if (Array.isArray(arr)) {
+        for (const p of arr) if (typeof p === "string" && p.trim()) console.log(p.trim());
+      }
+    } catch {}
+  ' "$MEDIA_JSON")
+fi
+
+if [[ "$IS_TERMINAL" -eq 1 && "${#MEDIA_PATHS[@]}" -gt 0 ]]; then
+  JOINED_PATHS=""
+  for mp in "${MEDIA_PATHS[@]}"; do
+    JOINED_PATHS+="${JOINED_PATHS:+ }$mp"
+  done
+  if [[ -n "$MESSAGE" ]]; then
+    MESSAGE="$MESSAGE [Attached media: $JOINED_PATHS]"
+  else
+    MESSAGE="Please inspect this attached media: $JOINED_PATHS"
   fi
 fi
 
-if command -v xclip >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
-  PREV="$(xclip -o -selection clipboard 2>/dev/null || true)"
-  printf '%s' "$MESSAGE" | xclip -i -selection clipboard
-  sleep 0.08
-  if echo "$APP" | grep -qiE 'terminal|alacritty|kitty|konsole|xterm|wezterm'; then
-    xdotool key --clearmodifiers ctrl+shift+v
-  else
-    xdotool key --clearmodifiers ctrl+v
-  fi
+# Focus editable chat composer via AT-SPI2 for GUI agent apps
+if command -v python3 >/dev/null 2>&1 && [[ "$IS_TERMINAL" -eq 0 ]]; then
+  python3 "$ROOT/native/linux/steward_atspi.py" --focus-input "$PID" >/dev/null 2>&1 || true
   sleep 0.1
-  xdotool key --clearmodifiers Return
-  sleep 0.12
-  printf '%s' "$PREV" | xclip -i -selection clipboard 2>/dev/null || true
-elif command -v xdotool >/dev/null 2>&1; then
-  xdotool type --clearmodifiers --delay 12 "$MESSAGE"
+fi
+
+if [[ "$IS_TERMINAL" -eq 0 && "${#MEDIA_PATHS[@]}" -gt 0 ]] && command -v xclip >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
+  for mp in "${MEDIA_PATHS[@]}"; do
+    MIME="$(file --mime-type -b "$mp" 2>/dev/null || echo 'application/octet-stream')"
+    if [[ "$MIME" == image/* ]]; then
+      xclip -selection clipboard -t "$MIME" -i "$mp" || true
+    else
+      printf 'file://%s\n' "$mp" | xclip -selection clipboard -t text/uri-list || true
+    fi
+    sleep 0.1
+    xdotool key --clearmodifiers ctrl+v || true
+    sleep 0.45
+  done
+fi
+
+if [[ -n "$MESSAGE" ]]; then
+  if command -v xclip >/dev/null 2>&1 && command -v xdotool >/dev/null 2>&1; then
+    PREV="$(xclip -o -selection clipboard 2>/dev/null || true)"
+    printf '%s' "$MESSAGE" | xclip -i -selection clipboard
+    sleep 0.08
+    if [[ "$IS_TERMINAL" -eq 1 ]]; then
+      xdotool key --clearmodifiers ctrl+shift+v
+    else
+      xdotool key --clearmodifiers ctrl+v
+    fi
+    sleep 0.1
+    xdotool key --clearmodifiers Return
+    sleep 0.12
+    printf '%s' "$PREV" | xclip -i -selection clipboard 2>/dev/null || true
+  elif command -v xdotool >/dev/null 2>&1; then
+    xdotool type --clearmodifiers --delay 12 "$MESSAGE"
+    xdotool key --clearmodifiers Return
+  fi
+elif [[ "${#MEDIA_PATHS[@]}" -gt 0 ]] && command -v xdotool >/dev/null 2>&1; then
   xdotool key --clearmodifiers Return
 fi
 echo '{"sent":true}'

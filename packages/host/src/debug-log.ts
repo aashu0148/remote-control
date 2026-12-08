@@ -216,3 +216,61 @@ export class DebugTraceLogger {
     }
   }
 }
+
+export interface TraceSpeedStats {
+  count: number;
+  okCount: number;
+  meanDurationMs: number;
+  medianDurationMs: number;
+  p90DurationMs: number;
+  meanToolCalls: number;
+  medianToolCalls: number;
+}
+
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  if (p === 0.5) {
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
+  const idx = Math.min(sorted.length - 1, Math.floor(sorted.length * p));
+  return sorted[idx];
+}
+
+export function summarizeTraceSpeed(
+  traces: Array<Pick<RequestTraceRecord, 'durationMs' | 'outcome' | 'toolEvents'>>,
+  options: { onlyOk?: boolean } = {},
+): TraceSpeedStats {
+  const filtered = options.onlyOk ? traces.filter((t) => t.outcome === 'ok') : traces;
+  const okCount = traces.filter((t) => t.outcome === 'ok').length;
+  if (filtered.length === 0) {
+    return {
+      count: 0,
+      okCount,
+      meanDurationMs: 0,
+      medianDurationMs: 0,
+      p90DurationMs: 0,
+      meanToolCalls: 0,
+      medianToolCalls: 0,
+    };
+  }
+  const durations = filtered
+    .map((t) => t.durationMs)
+    .filter((d) => Number.isFinite(d) && d >= 0)
+    .sort((a, b) => a - b);
+  const toolCounts = filtered
+    .map((t) => (t.toolEvents ?? []).filter((e) => e.kind === 'tool_use').length)
+    .sort((a, b) => a - b);
+
+  const mean = (arr: number[]) => (arr.length ? arr.reduce((sum, n) => sum + n, 0) / arr.length : 0);
+
+  return {
+    count: filtered.length,
+    okCount,
+    meanDurationMs: Math.round(mean(durations)),
+    medianDurationMs: Math.round(percentile(durations, 0.5)),
+    p90DurationMs: Math.round(percentile(durations, 0.9)),
+    meanToolCalls: Number(mean(toolCounts).toFixed(2)),
+    medianToolCalls: Number(percentile(toolCounts, 0.5).toFixed(2)),
+  };
+}

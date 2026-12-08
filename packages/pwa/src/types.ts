@@ -2,6 +2,79 @@ export type ControlState = 'active' | 'paused' | 'quit';
 export type WindowStatus = 'working' | 'idle' | 'waiting_for_input' | 'error';
 export type ReaderSource = 'accessibility' | 'dom' | 'transcript' | 'terminal' | 'ocr' | 'none';
 export type GuardianLevel = 'normal' | 'watch' | 'warn' | 'act' | 'protect';
+export type ThermalState = 'nominal' | 'fair' | 'serious' | 'critical' | 'unknown';
+export type KeepAwakeMode = 'off' | 'idle_only' | 'full' | 'safety_released';
+export type KeepAwakeWhen = 'tunnel' | 'always' | 'control';
+export type KeepAwakeSafetyReason = 'low_battery' | 'thermal_lid_closed' | 'thermal_critical';
+
+export interface KeepAwakeStatus {
+  enabled: boolean;
+  when?: KeepAwakeWhen;
+  tunnelActive?: boolean;
+  allowLidClosed: boolean;
+  active: boolean;
+  mode: KeepAwakeMode;
+  idleAssertionActive: boolean;
+  lidClosedAssertionActive: boolean;
+  clamshellHelperInstalled: boolean;
+  lidClosed: boolean | null;
+  thermalState: ThermalState;
+  powerSource: 'ac' | 'battery' | 'unknown';
+  batteryPercent: number | null;
+  minBatteryPercent: number;
+  safetyReason: KeepAwakeSafetyReason | null;
+  safetyMessage: string | null;
+  lastChangedAt: string;
+  lastError?: string | null;
+}
+
+export type SttEngine = 'parakeet' | 'whisperkit';
+export type SttModelState = 'available' | 'downloading' | 'ready' | 'active' | 'error';
+export type SttModelSource =
+  | 'steward'
+  | 'hex'
+  | 'fluidaudio'
+  | 'typewhisper'
+  | 'macparakeet'
+  | 'superwhisper'
+  | 'huggingface'
+  | 'custom';
+
+export interface SttModelEntry {
+  id: string;
+  engine: SttEngine;
+  name: string;
+  description: string;
+  languages: string;
+  sizeLabel: string;
+  recommended: boolean;
+  state: SttModelState;
+  installed: boolean;
+  active: boolean;
+  source: SttModelSource | null;
+  sourceLabel: string | null;
+  localPath: string | null;
+  downloadProgress: number | null;
+  downloadMessage: string | null;
+  error: string | null;
+  canDelete: boolean;
+}
+
+export interface SttStatus {
+  supported: boolean;
+  enabled: boolean;
+  active: boolean;
+  activeModelId: string | null;
+  activeModelName: string | null;
+  activeModelSource: SttModelSource | null;
+  activeModelSourceLabel: string | null;
+  downloadingModelId: string | null;
+  downloadProgress: number | null;
+  downloadMessage: string | null;
+  lastError: string | null;
+  removeFillerWords?: boolean;
+  models: SttModelEntry[];
+}
 
 export interface WindowBounds {
   x: number;
@@ -138,6 +211,8 @@ export interface HostHealth {
   cpuPercent: number;
   powerSource: 'ac' | 'battery' | 'unknown';
   batteryPercent: number | null;
+  thermalState?: ThermalState;
+  lidClosed?: boolean | null;
   guardianLevel: GuardianLevel;
   guardianNote?: string;
   topProcesses: ProcessMemInfo[];
@@ -160,6 +235,24 @@ export interface ScreenshotPair {
   beforeUrl?: string;
   afterUrl?: string;
   capturedAt: string;
+}
+
+export type MediaKind = 'image' | 'video' | 'audio' | 'file';
+
+export interface MediaAttachment {
+  id: string;
+  filename: string;
+  originalName: string;
+  mimeType: string;
+  kind: MediaKind;
+  sizeBytes: number;
+  width?: number;
+  height?: number;
+  url: string;
+  localPath?: string;
+  caption?: string;
+  source: 'user' | 'steward';
+  createdAt: string;
 }
 
 export interface AuditEntry {
@@ -207,10 +300,26 @@ export interface ChatRunState {
   statusText: string;
   model?: string;
   startedAt: string;
+  lastActivityAt?: string;
   finishedAt?: string;
   durationMs?: number;
   trace: ChatTraceItem[];
   streamingMarkdown: string;
+}
+
+export interface QueuedChatItem {
+  id: string;
+  channel: string;
+  message: string;
+  createdAt: string;
+  taskContextId?: string;
+  replyToMessageId?: string;
+  selectedOptionIds?: string[];
+  customAnswer?: string;
+  attachments?: MediaAttachment[];
+  attachmentIds?: string[];
+  liveViewActive?: boolean;
+  recoveryAction?: 'continue' | 'retry';
 }
 
 export interface InteractiveOption {
@@ -233,6 +342,7 @@ export interface InteractivePrompt {
   answered?: boolean;
   selectedOptionIds?: string[];
   customAnswer?: string;
+  askedAt?: string;
   answeredAt?: string;
 }
 
@@ -240,7 +350,7 @@ export interface SuggestedAction {
   id: string;
   label: string;
   prompt?: string;
-  kind: 'prompt' | 'delegate' | 'view_task' | 'run_task' | 'focus_window';
+  kind: 'prompt' | 'delegate' | 'view_task' | 'run_task' | 'focus_window' | 'continue_run' | 'retry_run';
   taskId?: string;
   windowId?: string;
 }
@@ -332,6 +442,11 @@ export interface AgentTask {
   nextPlannedAction?: string;
   lastSummary?: string;
   lastDecision?: string;
+  waitingOnTaskId?: string;
+  waitingOnTaskShortId?: string;
+  waitingOnReason?: string;
+  handoffNote?: string;
+  staleNote?: string;
   pendingQuestion?: InteractivePrompt;
   activity: TaskActivityEntry[];
   createdAt: string;
@@ -359,6 +474,7 @@ export interface ChatMessage {
   timestamp: string;
   screenshots?: ScreenshotPair;
   screenshotUrl?: string;
+  attachments?: MediaAttachment[];
   confirmationId?: string;
   deliveryConfirmed?: boolean;
   steps?: string[];
@@ -403,7 +519,29 @@ export interface SkillMetadata {
 export interface AuthStatus {
   paired: boolean;
   hasPasskey: boolean;
+  passkeyCountForOrigin?: number;
+  totalPasskeyCount?: number;
+  currentRpId?: string;
+  passkeySupportedOrigin?: boolean;
+  isEphemeralOrigin?: boolean;
   authenticated: boolean;
   hostname: string;
   platform: string;
+}
+
+export interface PasskeySummary {
+  id: string;
+  rpId: string | null;
+  label: string;
+  transports?: string[];
+  createdAt: string;
+  lastUsedAt?: string;
+  matchesCurrentOrigin: boolean;
+}
+
+export interface PasskeyListResponse {
+  currentRpId: string;
+  passkeySupportedOrigin: boolean;
+  isEphemeralOrigin: boolean;
+  passkeys: PasskeySummary[];
 }

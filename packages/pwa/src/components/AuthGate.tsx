@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { Eye, EyeOff, Fingerprint, KeyRound, Laptop, ShieldCheck } from 'lucide-react';
-import { api } from '../api';
+import { Eye, EyeOff, Fingerprint, Info, KeyRound, Laptop, ShieldCheck } from 'lucide-react';
+import { api, formatPasskeyError } from '../api';
 import type { AuthStatus } from '../types';
 import { ThemeToggleButton } from './ThemeControl';
 
@@ -9,15 +9,38 @@ interface Props {
   onAuthenticated: () => void;
 }
 
+const dismissKeyForHost = (host: string) => `steward.passkeyPromptDismissed.${host}`;
+
+function isPromptDismissed(host: string): boolean {
+  try {
+    return Boolean(host && window.localStorage.getItem(dismissKeyForHost(host)) === '1');
+  } catch {
+    return false;
+  }
+}
+
+function markPromptDismissed(host: string): void {
+  try {
+    if (host) window.localStorage.setItem(dismissKeyForHost(host), '1');
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
   const [pairingCode, setPairingCode] = useState('');
   const [passcode, setPasscode] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
-  const [pairedOfferPasskey, setPairedOfferPasskey] = useState(false);
+  const [offerPasskeyMode, setOfferPasskeyMode] = useState<null | 'paired' | 'unlocked'>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const platformLabel = authStatus.platform === 'darwin' ? 'macOS' : 'Linux';
+  const currentHost = authStatus.currentRpId || (typeof window !== 'undefined' ? window.location.hostname : '');
+  const browserCanPasskey =
+    typeof window !== 'undefined' && window.isSecureContext && typeof PublicKeyCredential !== 'undefined';
+  const canUsePasskeyHere = browserCanPasskey && authStatus.passkeySupportedOrigin !== false;
+  const hasOtherDomainPasskeys = !authStatus.hasPasskey && (authStatus.totalPasskeyCount ?? 0) > 0;
 
   const handlePair = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -30,8 +53,8 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
     setBusy(true);
     try {
       await api.pair(cleaned, passcode);
-      if (typeof PublicKeyCredential !== 'undefined') {
-        setPairedOfferPasskey(true);
+      if (canUsePasskeyHere) {
+        setOfferPasskeyMode('paired');
       } else {
         onAuthenticated();
       }
@@ -42,17 +65,24 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
     }
   };
 
-  const handleEnrollPasskeyAfterPair = async () => {
+  const handleEnrollPasskey = async () => {
     setError(null);
     setBusy(true);
     try {
       await api.registerPasskey();
       onAuthenticated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Passkey setup skipped or failed');
+      setError(formatPasskeyError(err, 'register', currentHost));
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleSkipPasskeyOffer = () => {
+    if (offerPasskeyMode === 'unlocked') {
+      markPromptDismissed(currentHost);
+    }
+    onAuthenticated();
   };
 
   const handlePasscode = async (e: React.FormEvent) => {
@@ -61,7 +91,16 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
     setBusy(true);
     try {
       await api.loginPasscode(passcode);
-      onAuthenticated();
+      if (
+        canUsePasskeyHere &&
+        !authStatus.hasPasskey &&
+        !authStatus.isEphemeralOrigin &&
+        !isPromptDismissed(currentHost)
+      ) {
+        setOfferPasskeyMode('unlocked');
+      } else {
+        onAuthenticated();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Invalid passcode');
     } finally {
@@ -76,14 +115,14 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
       await api.loginPasskey();
       onAuthenticated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Face ID / Passkey cancelled');
+      setError(formatPasskeyError(err, 'login', currentHost));
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div className="h-[100dvh] w-full max-w-[430px] mx-auto bg-[#f4f6f9] dark:bg-[#06080c] flex flex-col justify-between px-6 safe-top safe-bottom scroll-y-touch relative overflow-x-hidden">
+    <div className="h-[100dvh] w-full max-w-[430px] mx-auto bg-[#f5f6f8] dark:bg-[#090b0f] flex flex-col justify-between px-6 safe-top safe-bottom scroll-y-touch relative overflow-x-hidden">
       {/* Top-right theme switcher for outdoor daylight readability before unlock */}
       <div className="absolute right-4 safe-top top-2 z-20">
         <ThemeToggleButton className="bg-white border-slate-200/90 shadow-xs dark:bg-white/[0.06] dark:border-white/[0.09] dark:shadow-none" />
@@ -129,24 +168,39 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
 
       {/* Interactive Auth Area (thumb-zone) */}
       <div className="pb-6 relative z-10">
-        {pairedOfferPasskey ? (
+        {offerPasskeyMode ? (
           <div className="space-y-4">
             <div className="rounded-2xl bg-emerald-50 border border-emerald-300/80 dark:bg-emerald-500/10 dark:border-emerald-500/30 p-4 flex items-start gap-3">
               <ShieldCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-              <div className="text-[14px] text-emerald-950 dark:text-emerald-100 leading-snug">
-                Paired with <strong className="font-semibold">{authStatus.hostname}</strong>. Turn on Face ID / Passkey for instant one-tap unlock.
+              <div className="text-[14px] text-emerald-950 dark:text-emerald-100 leading-snug space-y-1">
+                <div>
+                  {offerPasskeyMode === 'paired' ? (
+                    <>
+                      Paired with <strong className="font-semibold">{authStatus.hostname}</strong>. Turn on Face ID / Passkey for instant one-tap unlock.
+                    </>
+                  ) : (
+                    <>
+                      Save a Face ID / Passkey for <strong className="font-semibold break-all">{currentHost}</strong> so you can unlock in one tap next time.
+                    </>
+                  )}
+                </div>
+                {authStatus.isEphemeralOrigin && (
+                  <p className="text-[12.5px] text-emerald-800/90 dark:text-emerald-200/80">
+                    Note: Quick Tunnel URLs change when restarted. For a permanent passkey, use a Cloudflare Named Tunnel.
+                  </p>
+                )}
               </div>
             </div>
 
             {error && (
-              <div className="rounded-xl bg-rose-50 border border-rose-300 text-rose-800 dark:bg-rose-500/15 dark:border-rose-500/30 dark:text-rose-200 px-3.5 py-2.5 text-[13px]">
+              <div className="rounded-xl bg-rose-50 border border-rose-300 text-rose-800 dark:bg-rose-500/15 dark:border-rose-500/30 dark:text-rose-200 px-3.5 py-2.5 text-[13px] leading-snug">
                 {error}
               </div>
             )}
 
             <button
               type="button"
-              onClick={handleEnrollPasskeyAfterPair}
+              onClick={handleEnrollPasskey}
               disabled={busy}
               className="w-full h-14 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-[0.98] disabled:opacity-50 font-semibold text-[16px] flex items-center justify-center gap-2.5 transition"
             >
@@ -156,7 +210,7 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
 
             <button
               type="button"
-              onClick={onAuthenticated}
+              onClick={handleSkipPasskeyOffer}
               className="w-full h-12 rounded-2xl bg-white border border-slate-200/90 active:bg-slate-100 text-slate-700 dark:bg-[#161b24] dark:border-transparent dark:active:bg-[#1e2532] dark:text-slate-300 text-[15px] font-medium transition"
             >
               Skip for now
@@ -211,7 +265,7 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
             </div>
 
             {error && (
-              <div className="rounded-xl bg-rose-50 border border-rose-300 text-rose-800 dark:bg-rose-500/15 dark:border-rose-500/30 dark:text-rose-200 px-3.5 py-2.5 text-[13px]">
+              <div className="rounded-xl bg-rose-50 border border-rose-300 text-rose-800 dark:bg-rose-500/15 dark:border-rose-500/30 dark:text-rose-200 px-3.5 py-2.5 text-[13px] leading-snug">
                 {error}
               </div>
             )}
@@ -226,7 +280,7 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
           </form>
         ) : (
           <div className="space-y-4">
-            {authStatus.hasPasskey && (
+            {authStatus.hasPasskey && canUsePasskeyHere && (
               <>
                 <button
                   type="button"
@@ -240,10 +294,23 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
 
                 <div className="flex items-center gap-3 py-1">
                   <div className="flex-1 h-px bg-slate-200 dark:bg-white/[0.08]" />
-                  <span className="text-[12px] text-slate-500 uppercase tracking-wider font-medium">or passcode</span>
+                  <span className="text-[12px] text-slate-500 font-medium">Or passcode</span>
                   <div className="flex-1 h-px bg-slate-200 dark:bg-white/[0.08]" />
                 </div>
               </>
+            )}
+
+            {hasOtherDomainPasskeys && (
+              <div className="rounded-2xl bg-white border border-slate-200/90 shadow-xs text-slate-700 dark:bg-[#0f131a] dark:border-white/[0.08] dark:shadow-none dark:text-slate-300 px-3.5 py-3 text-[13px] leading-snug flex items-start gap-2.5">
+                <Info className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                <span>
+                  {authStatus.isEphemeralOrigin
+                    ? 'Quick Tunnel URL changed — passkeys are tied to the domain. Unlock with your passcode (or switch to a Named Tunnel for permanent Face ID).'
+                    : authStatus.passkeySupportedOrigin === false
+                      ? 'Passkeys require HTTPS on a domain name. Unlock with your passcode here.'
+                      : `No passkey is registered for ${currentHost} yet. Unlock with your passcode to add Face ID / Passkey for this address.`}
+                </span>
+              </div>
             )}
 
             <form onSubmit={handlePasscode} className="space-y-3.5">
@@ -269,7 +336,7 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
               </div>
 
               {error && (
-                <div className="rounded-xl bg-rose-50 border border-rose-300 text-rose-800 dark:bg-rose-500/15 dark:border-rose-500/30 dark:text-rose-200 px-3.5 py-2.5 text-[13px]">
+                <div className="rounded-xl bg-rose-50 border border-rose-300 text-rose-800 dark:bg-rose-500/15 dark:border-rose-500/30 dark:text-rose-200 px-3.5 py-2.5 text-[13px] leading-snug">
                   {error}
                 </div>
               )}
@@ -278,7 +345,7 @@ export const AuthGate: React.FC<Props> = ({ authStatus, onAuthenticated }) => {
                 type="submit"
                 disabled={busy}
                 className={`w-full h-13 rounded-2xl font-semibold text-[16px] transition active:scale-[0.98] disabled:opacity-50 ${
-                  authStatus.hasPasskey
+                  authStatus.hasPasskey && canUsePasskeyHere
                     ? 'bg-white active:bg-slate-100 border border-slate-300 text-slate-900 dark:bg-[#161b24] dark:active:bg-[#1e2532] dark:border-white/[0.08] dark:text-white'
                     : 'bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 shadow-[0_8px_24px_rgba(16,185,129,0.22)]'
                 }`}

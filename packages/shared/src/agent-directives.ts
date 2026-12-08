@@ -32,6 +32,11 @@ export interface TaskActionDirective {
   runImmediately?: boolean;
 }
 
+export interface MediaAttachDirective {
+  path: string;
+  caption?: string;
+}
+
 export interface TaskCheckResultDirective {
   decision: string;
   actionTaken: string;
@@ -47,6 +52,7 @@ export interface TaskCheckResultDirective {
     windowId?: string;
     windowApp?: string;
     message: string;
+    mediaPaths?: string[];
   };
   userQuestion?: Omit<InteractivePrompt, 'id'>;
   notifyUser?: boolean;
@@ -58,6 +64,7 @@ export interface ParsedAgentDirectives {
   suggestedActions: SuggestedAction[];
   proactiveAlerts: ProactiveAlert[];
   taskActions: TaskActionDirective[];
+  mediaAttachments: MediaAttachDirective[];
   taskCheckResult?: TaskCheckResultDirective;
 }
 
@@ -266,11 +273,15 @@ function normalizeTaskCheckResult(raw: unknown): TaskCheckResultDirective | unde
   let relayInstruction: TaskCheckResultDirective['relayInstruction'];
   if (o.relayInstruction && typeof o.relayInstruction === 'object') {
     const ri = o.relayInstruction as Record<string, unknown>;
-    if (typeof ri.message === 'string' && ri.message.trim()) {
+    const mediaPaths = Array.isArray(ri.mediaPaths)
+      ? ri.mediaPaths.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+      : undefined;
+    if ((typeof ri.message === 'string' && ri.message.trim()) || (mediaPaths && mediaPaths.length > 0)) {
       relayInstruction = {
         windowId: typeof ri.windowId === 'string' && ri.windowId.trim() ? ri.windowId.trim() : undefined,
         windowApp: typeof ri.windowApp === 'string' && ri.windowApp.trim() ? ri.windowApp.trim() : undefined,
-        message: ri.message.trim(),
+        message: typeof ri.message === 'string' ? ri.message.trim() : '',
+        mediaPaths: mediaPaths && mediaPaths.length > 0 ? mediaPaths : undefined,
       };
     }
   }
@@ -301,6 +312,30 @@ function normalizeTaskCheckResult(raw: unknown): TaskCheckResultDirective | unde
   };
 }
 
+function normalizeMediaAttachments(raw: unknown): MediaAttachDirective[] {
+  const arr = Array.isArray(raw) ? raw : raw && typeof raw === 'object' ? [raw] : typeof raw === 'string' ? [raw] : [];
+  const out: MediaAttachDirective[] = [];
+  for (const item of arr) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push({ path: item.trim() });
+    } else if (item && typeof item === 'object') {
+      const o = item as Record<string, unknown>;
+      const filePath =
+        typeof o.path === 'string'
+          ? o.path.trim()
+          : typeof o.filePath === 'string'
+            ? o.filePath.trim()
+            : '';
+      if (!filePath) continue;
+      out.push({
+        path: filePath,
+        caption: typeof o.caption === 'string' && o.caption.trim() ? o.caption.trim().slice(0, 240) : undefined,
+      });
+    }
+  }
+  return out.slice(0, 8);
+}
+
 /**
  * Strips all complete and in-progress `[STEWARD_*]` structured blocks from streaming markdown
  * so users never see raw JSON directives while Claude is streaming a response.
@@ -308,11 +343,12 @@ function normalizeTaskCheckResult(raw: unknown): TaskCheckResultDirective | unde
 export function sanitizeStreamingDirectives(markdown: string): string {
   return markdown
     .replace(/\[ATTACH_SCREENSHOT(?::[A-Za-z0-9_-]+)?\]/g, '')
+    .replace(/\[ATTACH_MEDIA:[^\]]+\]/g, '')
     .replace(
-      /\[STEWARD_(?:QUESTION|SUGGESTIONS|ALERTS|TASK_ACTION|TASK_CHECK_RESULT)\][\s\S]*?\[\/STEWARD_(?:QUESTION|SUGGESTIONS|ALERTS|TASK_ACTION|TASK_CHECK_RESULT)\]/g,
+      /\[STEWARD_(?:QUESTION|SUGGESTIONS|ALERTS|TASK_ACTION|TASK_CHECK_RESULT|ATTACH_MEDIA)\][\s\S]*?\[\/STEWARD_(?:QUESTION|SUGGESTIONS|ALERTS|TASK_ACTION|TASK_CHECK_RESULT|ATTACH_MEDIA)\]/g,
       '',
     )
-    .replace(/\[STEWARD_(?:QUESTION|SUGGESTIONS|ALERTS|TASK_ACTION|TASK_CHECK_RESULT)\][\s\S]*$/g, '')
+    .replace(/\[STEWARD_(?:QUESTION|SUGGESTIONS|ALERTS|TASK_ACTION|TASK_CHECK_RESULT|ATTACH_MEDIA)\][\s\S]*$/g, '')
     .replace(/\n{3,}/g, '\n\n')
     .trimEnd();
 }
@@ -324,12 +360,14 @@ export function sanitizeStreamingDirectives(markdown: string): string {
  * - `[STEWARD_ALERTS][...][/STEWARD_ALERTS]`
  * - `[STEWARD_TASK_ACTION]{...}[/STEWARD_TASK_ACTION]`
  * - `[STEWARD_TASK_CHECK_RESULT]{...}[/STEWARD_TASK_CHECK_RESULT]`
+ * - `[STEWARD_ATTACH_MEDIA]{...}[/STEWARD_ATTACH_MEDIA]` or `[ATTACH_MEDIA:/abs/path]`
  */
 export function parseAgentDirectives(markdown: string): ParsedAgentDirectives {
   let interactivePrompt: InteractivePrompt | undefined;
   const suggestedActions: SuggestedAction[] = [];
   const proactiveAlerts: ProactiveAlert[] = [];
   const taskActions: TaskActionDirective[] = [];
+  const mediaAttachments: MediaAttachDirective[] = [];
   let taskCheckResult: TaskCheckResultDirective | undefined;
 
   let clean = markdown;
@@ -361,6 +399,17 @@ export function parseAgentDirectives(markdown: string): ParsedAgentDirectives {
     return '';
   });
 
+  clean = clean.replace(/\[STEWARD_ATTACH_MEDIA\]([\s\S]*?)\[\/STEWARD_ATTACH_MEDIA\]/g, (_m, body: string) => {
+    mediaAttachments.push(...normalizeMediaAttachments(tryParseJson(body)));
+    return '';
+  });
+
+  clean = clean.replace(/\[ATTACH_MEDIA:([^\]]+)\]/g, (_m, rawPath: string) => {
+    const trimmed = rawPath.trim();
+    if (trimmed) mediaAttachments.push({ path: trimmed });
+    return '';
+  });
+
   clean = clean.replace(/\n{3,}/g, '\n\n').trim();
 
   return {
@@ -369,6 +418,7 @@ export function parseAgentDirectives(markdown: string): ParsedAgentDirectives {
     suggestedActions: suggestedActions.slice(0, 5),
     proactiveAlerts: proactiveAlerts.slice(0, 4),
     taskActions,
+    mediaAttachments: mediaAttachments.slice(0, 8),
     taskCheckResult,
   };
 }

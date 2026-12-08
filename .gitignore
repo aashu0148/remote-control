@@ -3,6 +3,7 @@ dist/
 *.tsbuildinfo
 .DS_Store
 native/macos/bin/
+native/macos/stt/.build/
 *.pem
 *.key
 *.crt

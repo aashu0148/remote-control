@@ -157,28 +157,99 @@ describe('Low-Latency Adaptive Screen Streaming (STV1 + ABR + /ws/stream)', () =
     expect(abr.getCurrentTier().id).toBe('low');
     expect(abr.getHealth()).toBe('poor');
 
-    // Continued severe congestion drops further to Tier 0 (Ultra Saver 180kbps)
+    // Continued severe congestion drops further to Tier 0 (Ultra Saver 240kbps H.264 / 180kbps HEVC)
     now += 2000;
     const downgraded2 = abr.evaluate({
       nowMs: now,
       rttMs: 520,
       bufferedBytes: abr.getMaxBufferedBytes() + 9000,
-      inFlightFrames: 8,
+      inFlightFrames: 12,
       droppedFramesDelta: 2,
       decodeQueueSize: 4,
       framesDeliveredRecently: true,
     });
     expect(downgraded2).toBe(true);
     expect(abr.getCurrentTier().id).toBe('ultra_low');
-    expect(abr.getEffectiveTarget().bitrate).toBe(120_000);
+    expect(abr.getEffectiveTarget().bitrate).toBe(240_000);
 
-    // HEVC applies 30% bitrate savings at equivalent screen-text sharpness
+    // HEVC applies 25% bitrate savings at equivalent screen-text sharpness
     abr.setCodec('hevc');
-    expect(abr.getEffectiveTarget().bitrate).toBe(84_000);
+    expect(abr.getEffectiveTarget().bitrate).toBe(180_000);
 
-    // Data Saver preference caps at Tier 1 even when network recovers
+    // Data Saver preference snaps to Tier 1 and caps at Tier 1 even when network recovers
     abr.setPreference('saver');
+    expect(abr.getCurrentTier().id).toBe('low');
     expect(abr.getMaxAllowedTier()).toBe(1);
+  });
+
+  it('honors explicit manual quality modes (saver / balanced / crisp) without viewport clamping or silent ABR downgrades', () => {
+    // Even on a small iPhone SE viewport (375x667 dpr=2) at 1x zoom or dpr=1 emulator, manual presets deliver full tier specs
+    const abr = new AdaptiveBitrateController('auto', 'hevc');
+    abr.updateViewport(375, 667, 2, 1.0);
+
+    expect(abr.setPreference('saver')).toBe(true);
+    const saver = abr.getEffectiveTarget();
+    expect(saver.tier.id).toBe('low');
+    expect(saver.maxDim).toBe(854);
+    expect(saver.fps).toBe(12);
+    expect(saver.bitrate).toBe(375_000);
+
+    expect(abr.setPreference('balanced')).toBe(true);
+    const balanced = abr.getEffectiveTarget();
+    expect(balanced.tier.id).toBe('balanced');
+    expect(balanced.maxDim).toBe(1440);
+    expect(balanced.fps).toBe(18);
+    expect(balanced.bitrate).toBe(1_350_000);
+
+    expect(abr.setPreference('crisp')).toBe(true);
+    const crisp = abr.getEffectiveTarget();
+    expect(crisp.tier.id).toBe('crisp');
+    expect(crisp.maxDim).toBe(1920);
+    expect(crisp.fps).toBe(24);
+    expect(crisp.bitrate).toBe(3_375_000);
+
+    // Strictly increasing resolution and bitrate across every manual tier
+    expect(balanced.maxDim).toBeGreaterThan(saver.maxDim);
+    expect(crisp.maxDim).toBeGreaterThan(balanced.maxDim);
+    expect(balanced.bitrate).toBeGreaterThan(saver.bitrate);
+    expect(crisp.bitrate).toBeGreaterThan(balanced.bitrate);
+
+    // Manual 'crisp' must NEVER be silently downgraded by transient congestion spikes (health still updates)
+    const downgraded = abr.evaluate({
+      nowMs: 50_000,
+      rttMs: 450,
+      bufferedBytes: abr.getMaxBufferedBytes() + 50_000,
+      inFlightFrames: 18,
+      droppedFramesDelta: 4,
+      decodeQueueSize: 3,
+      framesDeliveredRecently: true,
+    });
+    expect(downgraded).toBe(false);
+    expect(abr.getCurrentTier().id).toBe('crisp');
+    expect(abr.getEffectiveTarget().maxDim).toBe(1920);
+    expect(abr.getHealth()).toBe('poor');
+
+    // Direct constructor initialization with 'crisp' starts immediately at Crisp HD (not Balanced)
+    const directCrisp = new AdaptiveBitrateController('crisp', 'h264');
+    expect(directCrisp.getCurrentTier().id).toBe('crisp');
+    expect(directCrisp.getEffectiveTarget().maxDim).toBe(1920);
+    expect(directCrisp.getEffectiveTarget().bitrate).toBe(4_500_000);
+
+    // High-FPS Crisp HD (24 fps) allows normal in-flight frames (e.g. 8) without false congestion
+    const autoHighFps = new AdaptiveBitrateController('auto', 'hevc');
+    autoHighFps.setPreference('crisp');
+    autoHighFps.setPreference('auto'); // stays at tier 3 in auto
+    const falseCongestion = autoHighFps.evaluate({
+      nowMs: 60_000,
+      rttMs: 25,
+      bufferedBytes: 32_000,
+      inFlightFrames: 8,
+      droppedFramesDelta: 0,
+      decodeQueueSize: 0,
+      framesDeliveredRecently: true,
+    });
+    expect(falseCongestion).toBe(false);
+    expect(autoHighFps.getHealth()).toBe('good');
   });
 
   it('streams authenticated H.264 packets over /ws/stream, handles target/quality/pause/PLI, and severs on Quit (C3)', async () => {
@@ -322,18 +393,34 @@ describe('Low-Latency Adaptive Screen Streaming (STV1 + ABR + /ws/stream)', () =
     expect(receivedBin[1].readUInt8(4)).toBe(STV1_FLAG_KEYFRAME);
     expect(receivedBin[1].subarray(STV1_HEADER_BYTES).equals(keyPayload)).toBe(true);
 
-    // Control messages: switch target, switch quality to saver, pause, resume, PLI
+    // Control messages: switch target, switch quality through saver -> balanced -> crisp, pause, resume, PLI
     ws.send(JSON.stringify({ type: 'target', windowId: null }));
     ws.send(JSON.stringify({ type: 'quality', quality: 'saver' }));
+    ws.send(JSON.stringify({ type: 'quality', quality: 'balanced' }));
+    ws.send(JSON.stringify({ type: 'quality', quality: 'crisp' }));
     ws.send(JSON.stringify({ type: 'pause' }));
     ws.send(JSON.stringify({ type: 'resume' }));
     ws.send(JSON.stringify({ type: 'pli' }));
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 100));
 
     expect(backendEvents.some((e) => e.type === 'target' && e.arg === undefined)).toBe(true);
     expect(backendEvents.some((e) => e.type === 'paused' && e.arg === true)).toBe(true);
     expect(backendEvents.some((e) => e.type === 'paused' && e.arg === false)).toBe(true);
     expect(backendEvents.some((e) => e.type === 'keyframe')).toBe(true);
+
+    // Verify quality switches propagate distinct, increasing reconfigure params to the capture backend
+    const reconfigs = backendEvents
+      .filter((e) => e.type === 'reconfigure')
+      .map((e) => e.arg as Partial<CaptureBackendConfig>);
+    expect(reconfigs.some((r) => r.tier === 1 && r.maxDim === 854 && r.bitrate === 500_000)).toBe(true);
+    expect(reconfigs.some((r) => r.tier === 2 && r.maxDim === 1440 && r.bitrate === 1_800_000)).toBe(true);
+    expect(reconfigs.some((r) => r.tier === 3 && r.maxDim === 1920 && r.bitrate === 4_500_000)).toBe(true);
+
+    // Verify immediate stats replies reflect each selected quality tier and targetBitrateKbps
+    const statsMsgs = receivedJson.filter((m) => m.type === 'stats');
+    expect(statsMsgs.some((m) => m.tier === 'low' && m.maxDim === 854 && m.targetBitrateKbps === 500)).toBe(true);
+    expect(statsMsgs.some((m) => m.tier === 'balanced' && m.maxDim === 1440 && m.targetBitrateKbps === 1800)).toBe(true);
+    expect(statsMsgs.some((m) => m.tier === 'crisp' && m.maxDim === 1920 && m.targetBitrateKbps === 4500)).toBe(true);
 
     // C3: Closing host immediately closes active stream sockets & stops native capture backend
     const closedPromise = new Promise<void>((resolve) => ws.once('close', () => resolve()));

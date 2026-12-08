@@ -32,11 +32,11 @@ function makeSample(overrides: Partial<RawSystemSample> & { processes?: ProcessM
 describe('Memory Guardian 4-tier Escalation Ladder (G1)', () => {
   const cfg = StewardConfigSchema.parse({}).guardian;
 
-  it('triggers Watch when free memory < 25% or one process > 4 GB', async () => {
+  it('triggers Watch when free memory < 15% or one process > 4 GB', async () => {
     const engine = new MemoryGuardianEngine(cfg);
     const res = await engine.processSample(
       makeSample({
-        memoryFreePercent: 22,
+        memoryFreePercent: 12,
         processes: [
           { pid: 400, name: 'vite', command: 'node vite', rssMb: 4200, cpuPercent: 10, protected: false, category: 'dev-server' },
         ],
@@ -47,11 +47,26 @@ describe('Memory Guardian 4-tier Escalation Ladder (G1)', () => {
     expect(res.health.guardianNote).toContain('vite');
   });
 
-  it('triggers Warn when free memory < 15% or pressure turns yellow', async () => {
+  it('does NOT trigger Warn at 20% free memory even when macOS reports yellow pressure', async () => {
     const engine = new MemoryGuardianEngine(cfg);
     const res = await engine.processSample(
       makeSample({
-        memoryFreePercent: 13,
+        memoryFreePercent: 20,
+        memoryPressure: 'yellow',
+        processes: [
+          { pid: 501, name: 'Claude', command: 'claude --session', rssMb: 1800, cpuPercent: 15, protected: false, category: 'agent' },
+        ],
+      }),
+    );
+    expect(res.health.guardianLevel).toBe('normal');
+    expect(res.events).toHaveLength(0);
+  });
+
+  it('triggers Warn only when free memory drops below 8%', async () => {
+    const engine = new MemoryGuardianEngine(cfg);
+    const res = await engine.processSample(
+      makeSample({
+        memoryFreePercent: 7.5,
         memoryPressure: 'yellow',
         processes: [
           { pid: 501, name: 'Claude', command: 'claude --session', rssMb: 2600, cpuPercent: 25, protected: false, category: 'agent' },
@@ -63,7 +78,7 @@ describe('Memory Guardian 4-tier Escalation Ladder (G1)', () => {
     expect(res.events[0]?.processName).toBe('Claude');
   });
 
-  it('triggers Act (< 8% / red): stops worst non-essential process first, spares agent, and restarts after recovery', async () => {
+  it('triggers Act (< 5% or red below warn threshold): stops worst non-essential process first, spares agent, and restarts after recovery', async () => {
     const terminate = vi.fn().mockResolvedValue(true);
     const restart = vi.fn().mockResolvedValue(true);
     const controller: ProcessController = { terminate, restart };
@@ -72,7 +87,7 @@ describe('Memory Guardian 4-tier Escalation Ladder (G1)', () => {
     const t0 = 1_000_000;
     const actRes = await engine.processSample(
       makeSample({
-        memoryFreePercent: 6.5,
+        memoryFreePercent: 4.5,
         memoryPressure: 'red',
         processes: [
           { pid: 10, name: 'steward-host', command: 'node steward', rssMb: 120, cpuPercent: 1, protected: true, category: 'steward' },
@@ -89,7 +104,7 @@ describe('Memory Guardian 4-tier Escalation Ladder (G1)', () => {
     expect(actRes.events[0]?.memoryFreedMb).toBe(2100);
     expect(engine.getStoppedProcesses().length).toBe(1);
 
-    // Memory recovers above 30%
+    // Memory recovers above 20%
     await engine.processSample(makeSample({ memoryFreePercent: 40 }), t0 + 500);
     expect(restart).not.toHaveBeenCalled();
 
@@ -98,13 +113,13 @@ describe('Memory Guardian 4-tier Escalation Ladder (G1)', () => {
     expect(recovered.events[0]?.action).toBe('restarted_process');
   });
 
-  it('triggers Protect (< 4% or swap thrashing): force-kills largest non-protected process while NEVER touching Steward or Tailscale', async () => {
+  it('triggers Protect (< 3% or swap thrashing): force-kills largest non-protected process while NEVER touching Steward or Tailscale', async () => {
     const terminate = vi.fn().mockResolvedValue(true);
     const engine = new MemoryGuardianEngine(cfg, { terminate, restart: vi.fn() });
 
     const res = await engine.processSample(
       makeSample({
-        memoryFreePercent: 3.1,
+        memoryFreePercent: 2.5,
         memoryPressure: 'red',
         swapThrashing: true,
         processes: [

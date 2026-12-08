@@ -345,6 +345,219 @@ export function messageNewlyAppearedInChat(beforeChat, afterChat, message) {
   return false;
 }
 
+export function countMessageOccurrencesInChat(chat, message) {
+  const probes = buildMessageProbes(message);
+  const norm = normalizeForMatch(chat?.allNonChromeText || chat?.text || '');
+  if (!norm || probes.length === 0) return { count: 0, probe: '' };
+  for (const probe of probes) {
+    const count = countSubstringOccurrences(norm, probe);
+    if (count > 0) return { count, probe };
+  }
+  return { count: 0, probe: probes[0] };
+}
+
+const NON_GENERATION_CANCEL_RE =
+  /\b(?:cancel\s+(?:search|find|filter|edit|rename|dialog|modal)|clear\s+search|close|dismiss|stop\s+(?:sharing|recording|debugging|server|preview))\b/i;
+
+const EXPLICIT_GENERATION_STOP_RE =
+  /\b(?:stop\s+(?:generating|response|agent|claude|codex|stream|turn|run)|interrupt|esc\s+to\s+interrupt|abort\s+generation|cancel\s+(?:request|generation|run|turn))\b/i;
+
+const ACTIVE_WORKING_TEXT_RE =
+  /\b(?:esc\s+to\s+interrupt|claude\s+is\s+working|agent\s+is\s+working|queue\s+another\s+message|generating\s+response|running\s+command|(?:thinking|working|analyzing|planning|searching|reading|editing|executing|streaming|compiling|building|testing)\s*(?:\.{2,3}|…))\b/i;
+
+const TRAILING_WORKING_LINE_RE =
+  /^\s*(?:thinking|working|generating|running|analyzing|planning|searching|reading|editing|thought\s+for\s+\d+s?)\s*(?:\.{2,3}|…)?\s*$/i;
+
+const BRAILLE_SPINNER_RE = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
+
+export function detectAgentActivityState({
+  ui = null,
+  beforeUi = null,
+  chat = null,
+  rawText = '',
+  adapter = null,
+  composer = null,
+  queued = false,
+  sentMessage = '',
+} = {}) {
+  const signals = [];
+
+  if (queued) {
+    signals.push('queued_indicator');
+  }
+
+  // 1. Check enabled Stop/Cancel/Interrupt button in the chat/composer region (or newly appeared)
+  const stopLabels = Array.isArray(adapter?.stopButtonLabels) && adapter.stopButtonLabels.length > 0
+    ? adapter.stopButtonLabels.map((s) => s.toLowerCase())
+    : ['stop', 'cancel', 'interrupt', 'abort'];
+
+  const beforeButtonSigs = new Set(
+    (beforeUi?.elements || [])
+      .filter((el) => /button/i.test(String(el.role || '')))
+      .map((el) => elementSignature(el)),
+  );
+
+  for (const el of ui?.elements || []) {
+    const role = String(el.role || '');
+    if (el.enabled === false) continue;
+
+    if (role === 'AXProgressIndicator' || role === 'AXBusyIndicator') {
+      const isNearChat =
+        !composer ||
+        (Number(el.x || 0) >= Number(composer.x || 0) - 120 &&
+          Number(el.x || 0) <= Number(composer.x || 0) + Number(composer.width || 0) + 120);
+      if (isNearChat) {
+        signals.push(`progress_indicator:${role}`);
+      }
+      continue;
+    }
+
+    if (!/button/i.test(role)) continue;
+    const label = elementLabel(el);
+    const hay = elementAllText(el).join(' ');
+    if (!hay) continue;
+    if (NON_GENERATION_CANCEL_RE.test(hay)) continue;
+
+    const lowerLabel = label.toLowerCase();
+    const isExplicitStop = EXPLICIT_GENERATION_STOP_RE.test(hay);
+    const matchesAdapterStop = stopLabels.some(
+      (sl) =>
+        lowerLabel === sl ||
+        lowerLabel.startsWith(`${sl} `) ||
+        elementAllText(el).some((t) => {
+          const lt = t.toLowerCase();
+          return lt === sl || lt.startsWith(`${sl} `);
+        }),
+    );
+    if (!isExplicitStop && !matchesAdapterStop) continue;
+
+    const newlyAppeared = beforeUi ? !beforeButtonSigs.has(elementSignature(el)) : false;
+    const nearComposer =
+      composer &&
+      Number(el.x || 0) >= Number(composer.x || 0) - 90 &&
+      Number(el.x || 0) <= Number(composer.x || 0) + Number(composer.width || 0) + 90 &&
+      Number(el.y || 0) >= Number(composer.y || 0) - 160 &&
+      Number(el.y || 0) <= Number(composer.y || 0) + Number(composer.height || 0) + 120;
+    const inLowerChatPane =
+      !composer &&
+      Number(ui?.windowHeight || 0) > 0 &&
+      Number(el.y || 0) >= Number(ui.windowY || 0) + Number(ui.windowHeight || 0) * 0.45;
+
+    if (isExplicitStop || nearComposer || newlyAppeared || inLowerChatPane) {
+      signals.push(`stop_button:${label || hay.slice(0, 40)}`);
+    }
+  }
+
+  // 2. Check chat tail lines (prioritizing lines at/after the newly sent message)
+  const lines = Array.isArray(chat?.allNonChromeLines)
+    ? chat.allNonChromeLines
+    : String(chat?.allNonChromeText || chat?.text || rawText || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+
+  let tailLines = lines.slice(-5);
+  if (sentMessage && lines.length > 0) {
+    const probes = buildMessageProbes(sentMessage);
+    let lastMatchIdx = -1;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const normLine = normalizeForMatch(lines[i]);
+      if (probes.some((p) => normLine.includes(p.slice(0, 32)))) {
+        lastMatchIdx = i;
+        break;
+      }
+    }
+    if (lastMatchIdx >= 0 && lastMatchIdx < lines.length - 1) {
+      tailLines = lines.slice(lastMatchIdx + 1).slice(-6);
+    } else if (lastMatchIdx === lines.length - 1) {
+      // Sent message is the very last line (no assistant working line after it yet)
+      tailLines = [];
+    }
+  }
+
+  const lastLine = tailLines[tailLines.length - 1] || '';
+  for (const line of tailLines) {
+    if (BRAILLE_SPINNER_RE.test(line)) {
+      signals.push(`spinner:${line.slice(0, 60)}`);
+      break;
+    }
+    if (QUEUED_INDICATOR_RE.test(normalizeLabel(line))) {
+      signals.push(`queued_text:${line.slice(0, 60)}`);
+      break;
+    }
+    if (ACTIVE_WORKING_TEXT_RE.test(line)) {
+      signals.push(`working_text:${line.slice(0, 60)}`);
+      break;
+    }
+  }
+  if (lastLine && TRAILING_WORKING_LINE_RE.test(lastLine)) {
+    signals.push(`trailing_working:${lastLine.slice(0, 60)}`);
+  }
+
+  const dedupSignals = Array.from(new Set(signals));
+  const working = dedupSignals.length > 0;
+  return {
+    status: working ? 'working' : 'idle',
+    working,
+    signals: dedupSignals,
+  };
+}
+
+export function buildDeliveryVerification({
+  beforeChat = null,
+  afterChat = null,
+  afterUi = null,
+  beforeUi = null,
+  afterReadText = '',
+  adapter = null,
+  composer = null,
+  message = '',
+  alreadyDelivered = false,
+  queued = false,
+} = {}) {
+  const cleanMsg = String(message || '').trim();
+  const afterOcc = cleanMsg ? countMessageOccurrencesInChat(afterChat, cleanMsg) : { count: 0, probe: '' };
+  const beforeOcc = cleanMsg && !alreadyDelivered ? countMessageOccurrencesInChat(beforeChat, cleanMsg) : { count: 0, probe: '' };
+  const messageCount = afterOcc.count;
+  const occurrencesAdded = alreadyDelivered ? 0 : Math.max(0, afterOcc.count - beforeOcc.count);
+  const messageAppearedOnce = cleanMsg
+    ? alreadyDelivered
+      ? messageCount === 1
+      : messageCount === 1 && occurrencesAdded === 1
+    : true;
+  const duplicateDetected = cleanMsg
+    ? alreadyDelivered
+      ? messageCount > 1
+      : occurrencesAdded > 1
+    : false;
+
+  const activity = detectAgentActivityState({
+    ui: afterUi,
+    beforeUi: alreadyDelivered ? null : beforeUi,
+    chat: afterChat,
+    rawText: afterReadText,
+    adapter,
+    composer,
+    queued,
+    sentMessage: cleanMsg,
+  });
+
+  const fullText = String(afterChat?.text || afterReadText || '').trim();
+  const chatTail = fullText.length > 1200 ? fullText.slice(-1200) : fullText;
+
+  return {
+    verified: true,
+    messageCount,
+    occurrencesAdded,
+    messageAppearedOnce,
+    duplicateDetected,
+    agentStatus: activity.status,
+    agentWorking: activity.working,
+    agentSignals: activity.signals,
+    chatTail,
+  };
+}
+
 const QUEUED_INDICATOR_RE = /\b(?:\d+\s+queued|queued\s+(?:message|prompt|follow-?up)|message\s+queued|up\s+next\s*\(\d+\))\b|^queued$/i;
 
 function countQueuedIndicators(ui, readText) {
@@ -1496,6 +1709,14 @@ export async function runIdeAction(params, injectedDeps) {
       };
     }
 
+    const activity = detectAgentActivityState({
+      ui,
+      chat,
+      rawText: read.text || '',
+      adapter,
+      composer,
+    });
+
     return {
       ok: true,
       verified: true,
@@ -1506,8 +1727,12 @@ export async function runIdeAction(params, injectedDeps) {
       app,
       selectedChat: activeTitle || undefined,
       ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
+      agentStatus: activity.status,
+      agentWorking: activity.working,
       replyText: chat.text,
-      detail: activeTitle ? `Active chat: ${activeTitle}` : 'Read latest window output',
+      detail: activeTitle
+        ? `Active chat: ${activeTitle} (agent ${activity.status})`
+        : `Read latest window output (agent ${activity.status})`,
     };
   }
 
@@ -2282,8 +2507,20 @@ export async function runIdeAction(params, injectedDeps) {
       : '';
 
     // Idempotency guard: if the message (or its first ~80 chars) is ALREADY in the target chat,
-    // do NOT resend — report already delivered!
+    // do NOT resend — report already delivered with full verified readback!
     if (cleanMsg && messageAlreadyInChat(beforeChat, cleanMsg)) {
+      const deliveryCheck = buildDeliveryVerification({
+        beforeChat,
+        afterChat: beforeChat,
+        afterUi: beforeUi,
+        beforeUi: null,
+        afterReadText: beforeRead.text || '',
+        adapter,
+        composer: initialComposer,
+        message: cleanMsg,
+        alreadyDelivered: true,
+        queued: false,
+      });
       return {
         ok: true,
         verified: true,
@@ -2298,8 +2535,15 @@ export async function runIdeAction(params, injectedDeps) {
         ...(switchedFromTab ? { switchedFromTab } : {}),
         ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
         method: 'already_in_chat',
+        messageCount: deliveryCheck.messageCount,
+        messageAppearedOnce: deliveryCheck.messageAppearedOnce,
+        duplicateDetected: deliveryCheck.duplicateDetected,
+        agentStatus: deliveryCheck.agentStatus,
+        agentWorking: deliveryCheck.agentWorking,
+        chatTail: deliveryCheck.chatTail,
+        deliveryCheck,
         replyText: beforeChat.text || '',
-        detail: `Message is already present in ${adapter.displayName}${chatDetailSuffix} — skipped resend (already delivered).`,
+        detail: `Message is already present in ${adapter.displayName}${chatDetailSuffix} (${deliveryCheck.messageCount}x, agent ${deliveryCheck.agentStatus}) — skipped resend (already delivered).`,
         focus,
       };
     }
@@ -2591,6 +2835,67 @@ export async function runIdeAction(params, injectedDeps) {
         ? (sendButtonUsed ? 'composer_media_paste_and_send_button' : 'composer_media_paste_and_enter')
         : (sendButtonUsed ? 'composer_paste_and_send_button' : 'composer_paste_and_enter');
 
+    // Read-back verification in the same call: check occurrence count + whether the agent is working or idle.
+    // If agent still looks idle on the immediate 450ms read, wait one brief beat (900ms) and re-read once
+    // so the IDE has time to show its Stop button / "Thinking..." indicator without requiring a second tool call.
+    const isQueuedOnly = Boolean(evalRes.queuedIndicatorAppeared && !evalRes.seenInChat);
+    let finalUi = afterUi;
+    let finalComposer = afterComposer;
+    let finalRead = afterRead;
+    let finalChat = evalRes.afterChat;
+    let deliveryCheck = buildDeliveryVerification({
+      beforeChat,
+      afterChat: finalChat,
+      afterUi: finalUi,
+      beforeUi,
+      afterReadText: finalRead.text || '',
+      adapter,
+      composer: finalComposer,
+      message: cleanMsg,
+      alreadyDelivered: false,
+      queued: isQueuedOnly,
+    });
+
+    if (!deliveryCheck.agentWorking && evalRes.focusStillGood && !inputError) {
+      await deps.sleep(900);
+      const refreshedUi = await deps.inspectUI(pid, windowId, true).catch(() => null);
+      const refreshedRead = await deps.readText(pid, app, windowId).catch(() => null);
+      if (refreshedUi || refreshedRead?.text) {
+        const candUi = refreshedUi || finalUi;
+        const candComposer = findChatComposerElement(candUi, adapter.composerLabels);
+        const candReadText = refreshedRead?.text ?? finalRead.text ?? '';
+        const candChat = extractChatContent(candReadText, candUi, adapter, {
+          excludeComposerValue: candComposer?.value,
+        });
+        if (candChat.hasChatContent || (cleanMsg && messageMatchesText(candReadText, cleanMsg))) {
+          finalUi = candUi;
+          finalComposer = candComposer;
+          finalRead = refreshedRead || finalRead;
+          finalChat = candChat;
+          deliveryCheck = buildDeliveryVerification({
+            beforeChat,
+            afterChat: finalChat,
+            afterUi: finalUi,
+            beforeUi,
+            afterReadText: finalRead.text || '',
+            adapter,
+            composer: finalComposer,
+            message: cleanMsg,
+            alreadyDelivered: false,
+            queued: isQueuedOnly || hasNewQueuedIndicator(beforeUi, beforeRead.text || '', finalUi, finalRead.text || ''),
+          });
+        }
+      }
+    }
+
+    const presenceLabel = isQueuedOnly && deliveryCheck.messageCount === 0
+      ? 'queued behind active run'
+      : deliveryCheck.messageAppearedOnce
+        ? 'verified in chat once (1x)'
+        : deliveryCheck.duplicateDetected
+          ? `warning: seen ${deliveryCheck.messageCount}x in chat`
+          : `seen ${deliveryCheck.messageCount}x in chat`;
+
     return {
       ok: true,
       verified: true,
@@ -2600,21 +2905,29 @@ export async function runIdeAction(params, injectedDeps) {
       windowId,
       app,
       delivered: true,
-      ...(evalRes.queuedIndicatorAppeared && !evalRes.seenInChat ? { queued: true } : {}),
+      ...(isQueuedOnly ? { queued: true } : {}),
       ...(focusLostAfterSend ? { focusLostAfterSend: true } : {}),
       selectedChat: selectedChatLabel || undefined,
       ...(switchedFromTab ? { switchedFromTab } : {}),
       ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
       buttonClicked: sendButtonUsed || undefined,
       method,
-      replyText: evalRes.afterChat.text || afterRead.text || '',
+      messageCount: deliveryCheck.messageCount,
+      messageAppearedOnce: deliveryCheck.messageAppearedOnce,
+      duplicateDetected: deliveryCheck.duplicateDetected,
+      agentStatus: deliveryCheck.agentStatus,
+      agentWorking: deliveryCheck.agentWorking,
+      chatTail: deliveryCheck.chatTail,
+      deliveryCheck,
+      replyText: finalChat.text || finalRead.text || '',
       detail:
         (pastedMediaCount > 0
           ? `Delivered ${pastedMediaCount} media file${pastedMediaCount === 1 ? '' : 's'}${cleanMsg ? ' and message' : ''} to ${adapter.displayName}`
-          : evalRes.queuedIndicatorAppeared && !evalRes.seenInChat
+          : isQueuedOnly
             ? `Queued message in ${adapter.displayName}`
             : `Delivered message to ${adapter.displayName}`) +
         chatDetailSuffix +
+        ` — ${presenceLabel}, agent ${deliveryCheck.agentStatus}.` +
         (focusLostAfterSend ? ' (confirmed in chat despite focus drift after send)' : ''),
       focus: postFocus,
     };

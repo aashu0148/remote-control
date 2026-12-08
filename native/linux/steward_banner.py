@@ -112,10 +112,7 @@ class StewardBanner(Gtk.Window):
         if state == "quit":
             Gtk.main_quit()
             return False
-        if state == "active" and human_active:
-            self.label.set_text("◐ Steward yielded (you are active)")
-            self.toggle_btn.set_label("Hand Back")
-        elif state == "active":
+        if state == "active":
             self.label.set_text("● Steward has control")
             self.toggle_btn.set_label("Pause")
         else:
@@ -140,9 +137,7 @@ class StewardBanner(Gtk.Window):
         threading.Thread(target=run, daemon=True).start()
 
     def on_toggle(self, _btn):
-        if self.current_state == "active" and self.human_active:
-            self._post("/internal/control/resume")
-        elif self.current_state == "active":
+        if self.current_state == "active":
             self._post("/internal/control/pause")
         else:
             self._post("/internal/control/resume")

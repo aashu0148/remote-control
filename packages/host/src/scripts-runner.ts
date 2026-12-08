@@ -12,7 +12,11 @@ export type OsScriptAction =
   | 'list-windows'
   | 'read-window'
   | 'focus-window'
+  | 'switch-window'
+  | 'hand-task'
   | 'relay-message'
+  | 'paste-media'
+  | 'recipe'
   | 'open-app'
   | 'close-app'
   | 'screenshot'
@@ -36,7 +40,11 @@ export type OsScriptAction =
 
 const MUTATING_ACTIONS = new Set<OsScriptAction>([
   'focus-window',
+  'switch-window',
+  'hand-task',
   'relay-message',
+  'paste-media',
+  'recipe',
   'open-app',
   'close-app',
   'mouse-click',
@@ -72,10 +80,11 @@ export class ScriptRunner {
     args: string[] = [],
     timeoutMs = 15000,
   ): Promise<string> {
-    // Allow read-only chrome inspection queries (windows/url/get) and read-only IDE inspections even while Paused
+    // Allow read-only chrome inspection queries (windows/url/get), read-only IDE inspections, and read-only recipe list/show/save even while Paused
     const isReadOnlyChrome = action === 'chrome' && ['windows', 'url', 'get', 'wait'].includes(args[0] ?? '');
     const isReadOnlyIde = action === 'ide-action' && ['inspect', 'read-reply'].includes(args[0] ?? '');
-    const isMutating = MUTATING_ACTIONS.has(action) && !isReadOnlyChrome && !isReadOnlyIde;
+    const isReadOnlyRecipe = action === 'recipe' && (args[0] ?? 'list') !== 'run';
+    const isMutating = MUTATING_ACTIONS.has(action) && !isReadOnlyChrome && !isReadOnlyIde && !isReadOnlyRecipe;
     let releaseSynthetic: (() => void) | null = null;
     if (isMutating) {
       this.control.assertCanAct();
