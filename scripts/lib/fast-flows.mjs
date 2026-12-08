@@ -1,0 +1,905 @@
+#!/usr/bin/env node
+/**
+ * Fast-path OS workflows & reusable recipe manager for Steward:
+ *   - switch-window <query-or-window-id>
+ *   - hand-task <target-query-or-window-id> <message> [--new-chat] [--panel <claude|codex|auto>] [--media <json-array>]
+ *   - recipe <list|save|run|show|delete> [args...]
+ *
+ * Invoked via `scripts/steward-os.sh <action> ...` so every mutating action automatically
+ * acquires a synthetic-activity lease and stays cross-platform.
+ */
+import { execFile, spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import {
+  extractChatContent,
+  messageAlreadyInChat,
+  messageNewlyAppearedInChat,
+} from '../macos/ide-adapters.mjs';
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const SCRIPTS_DIR = path.resolve(__dirname, '..');
+const OS_DISPATCHER = path.join(SCRIPTS_DIR, 'steward-os.sh');
+const STEWARD_HOME = path.resolve(process.env.STEWARD_HOME || path.join(os.homedir(), '.steward'));
+const RECIPES_DIR = path.join(STEWARD_HOME, 'recipes');
+
+const STOP_WORDS = new Set([
+  'the', 'a', 'an', 'my', 'this', 'that', 'window', 'windows', 'tab', 'app', 'application',
+  'ide', 'agent', 'chat', 'session', 'instance', 'panel', 'pane', 'please', 'pls', 'one',
+  'with', 'in', 'on', 'of', 'for', 'to', 'into', 'open', 'running', 'current', 'active',
+]);
+
+const IDE_QUICK_KINDS = new Set(['antigravity', 'vscode', 'conductor', 'cursor', 'claude', 'codex']);
+
+const APP_ALIASES = [
+  {
+    id: 'vscode',
+    patterns: [/\bvs\s*code\b/i, /\bvscode\b/i, /\bvisual\s+studio\s+code\b/i, /\bcode\b/i],
+    matches: (w) =>
+      w.agentKind === 'vscode' ||
+      String(w.app || '').toLowerCase() === 'code' ||
+      String(w.app || '').toLowerCase().includes('visual studio code') ||
+      String(w.bundleId || '').toLowerCase().includes('vscode'),
+  },
+  {
+    id: 'antigravity',
+    patterns: [/\bantigravity\b/i, /\bagy\b/i],
+    matches: (w) => w.agentKind === 'antigravity' || String(w.app || '').toLowerCase().includes('antigravity'),
+  },
+  {
+    id: 'cursor',
+    patterns: [/\bcursor\b/i],
+    matches: (w) => w.agentKind === 'cursor' || String(w.app || '').toLowerCase().includes('cursor'),
+  },
+  {
+    id: 'conductor',
+    patterns: [/\bconductor\b/i],
+    matches: (w) => w.agentKind === 'conductor' || String(w.app || '').toLowerCase().includes('conductor'),
+  },
+  {
+    id: 'claude',
+    patterns: [/\bclaude(?:\s+code)?\b/i],
+    matches: (w) =>
+      w.agentKind === 'claude' ||
+      String(w.app || '').toLowerCase().includes('claude') ||
+      String(w.title || '').toLowerCase().includes('claude'),
+  },
+  {
+    id: 'codex',
+    patterns: [/\bcodex\b/i],
+    matches: (w) =>
+      w.agentKind === 'codex' ||
+      String(w.app || '').toLowerCase().includes('codex') ||
+      String(w.title || '').toLowerCase().includes('codex'),
+  },
+  {
+    id: 'chatgpt',
+    patterns: [/\bchatgpt\b/i],
+    matches: (w) => w.agentKind === 'chatgpt' || String(w.app || '').toLowerCase().includes('chatgpt'),
+  },
+  {
+    id: 'chrome',
+    patterns: [/\bgoogle\s+chrome\b/i, /\bchrome\b/i],
+    matches: (w) => String(w.app || '').toLowerCase().includes('chrome'),
+  },
+  {
+    id: 'safari',
+    patterns: [/\bsafari\b/i],
+    matches: (w) => String(w.app || '').toLowerCase().includes('safari'),
+  },
+  {
+    id: 'arc',
+    patterns: [/\barc\b/i],
+    matches: (w) => String(w.app || '').toLowerCase() === 'arc',
+  },
+  {
+    id: 'terminal',
+    patterns: [/\bterminal\b/i, /\biterm2?\b/i, /\bghostty\b/i, /\bwarp\b/i, /\bkitty\b/i, /\balacritty\b/i],
+    matches: (w) => /\b(terminal|iterm|ghostty|warp|kitty|alacritty|wezterm)\b/i.test(String(w.app || '')),
+  },
+];
+
+function classifyKind(win) {
+  const app = String(win.app || '').toLowerCase();
+  const bundle = String(win.bundleId || '').toLowerCase();
+  if (app.includes('antigravity') || bundle.includes('antigravity')) return 'antigravity';
+  if (app === 'code' || app.includes('visual studio code') || bundle.includes('vscode')) return 'vscode';
+  if (app.includes('conductor') || bundle.includes('conductor')) return 'conductor';
+  if (app.includes('cursor') || bundle.includes('todesktop.230313mzl4w4u92')) return 'cursor';
+  if (app.includes('claude') || bundle.includes('anthropic.claude')) return 'claude';
+  if (app.includes('codex') || bundle.includes('openai.codex')) return 'codex';
+  if (app.includes('chatgpt') || bundle.includes('openai.chat')) return 'chatgpt';
+  if (/\b(terminal|iterm|ghostty|warp|kitty|alacritty|wezterm)\b/.test(app)) return 'terminal';
+  return 'other';
+}
+
+function normalizeStr(s) {
+  return String(s || '').toLowerCase().replace(/[_/\\]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function compactAlnum(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+export function resolveWindowFromList(windows, rawQuery) {
+  const query = String(rawQuery || '').trim();
+  if (!query || !Array.isArray(windows) || windows.length === 0) {
+    return { best: null, matches: [], ambiguous: false, panelHint: undefined };
+  }
+
+  let panelHint;
+  if (/\b(?:vs\s*code|vscode|visual\s+studio\s+code)\b/i.test(query)) {
+    if (/\bclaude(?:\s+code)?\b/i.test(query)) panelHint = 'claude';
+    else if (/\bcodex\b/i.test(query)) panelHint = 'codex';
+  }
+
+  const enriched = windows.map((w) => ({ ...w, agentKind: w.agentKind || classifyKind(w) }));
+  const exactId = enriched.find((w) => String(w.id || '').toLowerCase() === query.toLowerCase());
+  if (exactId) {
+    return { best: exactId, matches: [exactId], ambiguous: false, panelHint };
+  }
+
+  const matchedAliases = [];
+  let remainder = query;
+  for (const alias of APP_ALIASES) {
+    if ((alias.id === 'claude' || alias.id === 'codex') && panelHint === alias.id) {
+      for (const pat of alias.patterns) {
+        remainder = remainder.replace(new RegExp(pat.source, 'gi'), ' ');
+      }
+      continue;
+    }
+    if (alias.patterns.some((p) => p.test(remainder))) {
+      matchedAliases.push(alias);
+      for (const pat of alias.patterns) {
+        remainder = remainder.replace(new RegExp(pat.source, 'gi'), ' ');
+      }
+    }
+  }
+
+  const qualifierTokens = remainder
+    .toLowerCase()
+    .split(/[^a-z0-9-]+/)
+    .map((t) => t.replace(/^-+|-+$/g, ''))
+    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+
+  const scored = [];
+  for (const win of enriched) {
+    const hay = normalizeStr([win.app, win.title, win.documentPath || '', win.projectPath || ''].join(' '));
+    const hayCompact = compactAlnum([win.app, win.title, win.documentPath || '', win.projectPath || ''].join(' '));
+    const titleNorm = normalizeStr(win.title);
+
+    let score = 0;
+    const matchedAlias = matchedAliases.length > 0 && matchedAliases.some((a) => a.matches(win));
+    if (matchedAliases.length > 0) {
+      if (matchedAlias) score += 45;
+      else continue;
+    }
+    if (matchedAliases.length === 0 && String(win.app || '').toLowerCase() === query.toLowerCase()) {
+      score += 60;
+    }
+
+    let qualifierHits = 0;
+    for (const tok of qualifierTokens) {
+      const tokCompact = compactAlnum(tok);
+      const tokSpaced = tok.replace(/-/g, ' ');
+      if (hay.includes(tok) || hay.includes(tokSpaced) || (tokCompact.length >= 3 && hayCompact.includes(tokCompact))) {
+        qualifierHits += 1;
+        score += 30;
+        if (titleNorm.includes(tok) || titleNorm.includes(tokSpaced)) score += 10;
+      }
+    }
+
+    const matchedAllQualifiers = qualifierTokens.length === 0 || qualifierHits === qualifierTokens.length;
+    if (qualifierTokens.length > 0 && matchedAllQualifiers) score += 20;
+
+    if (score === 0) {
+      const qNorm = normalizeStr(query);
+      if (qNorm.length >= 3 && (hay.includes(qNorm) || hayCompact.includes(compactAlnum(qNorm)))) {
+        score = 25;
+      }
+    }
+
+    if (score > 0) scored.push({ win, score, matchedAllQualifiers });
+  }
+
+  if (scored.length === 0) {
+    return { best: null, matches: [], ambiguous: false, panelHint };
+  }
+
+  const fullMatches = qualifierTokens.length > 0 ? scored.filter((s) => s.matchedAllQualifiers) : scored;
+  const pool = fullMatches.length > 0 ? fullMatches : scored;
+
+  if (qualifierTokens.length > 0 && fullMatches.length === 0 && !scored.some((s) => s.score > 45)) {
+    return { best: null, matches: scored.map((s) => s.win), ambiguous: scored.length > 1, panelHint };
+  }
+
+  pool.sort((a, b) => b.score - a.score);
+  const topScore = pool[0].score;
+  const topCandidates = pool.filter((s) => topScore - s.score <= 10);
+  if (topCandidates.length === 1) {
+    return { best: topCandidates[0].win, matches: [topCandidates[0].win], ambiguous: false, panelHint };
+  }
+  return { best: null, matches: topCandidates.map((s) => s.win), ambiguous: true, panelHint };
+}
+
+function parseJsonLine(raw) {
+  const lines = String(raw || '').trim().split('\n').filter((l) => l.trim().startsWith('{') || l.trim().startsWith('['));
+  const target = lines.pop() || String(raw || '').trim();
+  return JSON.parse(target);
+}
+
+async function runPlatformScript(action, args = [], timeoutMs = 20000) {
+  const platformDir = process.platform === 'darwin' ? 'macos' : 'linux';
+  const scriptPath = path.join(SCRIPTS_DIR, platformDir, `${action}.sh`);
+  const { stdout } = await execFileAsync(scriptPath, args, {
+    timeout: timeoutMs,
+    maxBuffer: 4 * 1024 * 1024,
+    env: { ...process.env, STEWARD_HOME, STEWARD_SCRIPTS_DIR: SCRIPTS_DIR },
+  });
+  return stdout.trim();
+}
+
+async function listLiveWindows() {
+  const raw = await runPlatformScript('list-windows', [], 8000);
+  const parsed = parseJsonLine(raw);
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+function summarizeWin(w) {
+  return {
+    id: w.id,
+    app: w.app,
+    pid: w.pid,
+    title: w.title,
+    bundleId: w.bundleId || '',
+    agentKind: w.agentKind || classifyKind(w),
+  };
+}
+
+async function cmdSwitchWindow(args) {
+  const query = args.join(' ').trim();
+  if (!query) {
+    console.log(JSON.stringify({ ok: false, verified: false, error: 'Usage: switch-window <query-or-window-id>' }));
+    process.exit(1);
+  }
+  const windows = await listLiveWindows();
+  const resolved = resolveWindowFromList(windows, query);
+  if (!resolved.best) {
+    console.log(
+      JSON.stringify({
+        ok: false,
+        verified: false,
+        ambiguous: resolved.ambiguous,
+        query,
+        matches: resolved.matches.map(summarizeWin),
+        error: resolved.ambiguous
+          ? `Multiple windows match "${query}". Specify a window ID or more specific title.`
+          : `No open window matched "${query}".`,
+      }),
+    );
+    process.exit(1);
+  }
+
+  const win = resolved.best;
+  let focusOut = '';
+  let focusErr = null;
+  try {
+    focusOut = await runPlatformScript('focus-window', [String(win.pid), win.app, String(win.id), win.bundleId || ''], 10000);
+  } catch (err) {
+    focusOut = String(err.stdout || '').trim();
+    focusErr = String(err.stderr || err.message || 'focus-window failed').trim();
+  }
+
+  let focusJson = {};
+  try {
+    focusJson = focusOut ? parseJsonLine(focusOut) : {};
+  } catch {}
+
+  const ok = !focusErr && focusJson.verified !== false && focusJson.focused !== false;
+  console.log(
+    JSON.stringify({
+      ok,
+      verified: Boolean(ok),
+      window: summarizeWin(win),
+      focus: focusJson,
+      error: ok ? undefined : focusJson.reason || focusErr || `Failed to switch focus to ${win.app}`,
+    }),
+  );
+  process.exit(ok ? 0 : 1);
+}
+
+async function cmdHandTask(args) {
+  let newChat = false;
+  let panel = '';
+  let chatTitle = '';
+  let mediaJson = '';
+  const positional = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--new-chat') {
+      newChat = true;
+    } else if (a === '--panel' && i + 1 < args.length) {
+      panel = args[++i];
+    } else if (a === '--chat' && i + 1 < args.length) {
+      chatTitle = args[++i];
+    } else if (a === '--media' && i + 1 < args.length) {
+      mediaJson = args[++i];
+    } else {
+      positional.push(a);
+    }
+  }
+
+  const targetQuery = (positional[0] || '').trim();
+  const message = positional.slice(1).join(' ').trim();
+  let mediaPaths = [];
+  if (mediaJson) {
+    try {
+      const parsed = JSON.parse(mediaJson);
+      if (Array.isArray(parsed)) mediaPaths = parsed.filter((x) => typeof x === 'string' && x.trim());
+    } catch {}
+  }
+
+  if (!targetQuery || (!message && mediaPaths.length === 0)) {
+    console.log(
+      JSON.stringify({
+        ok: false,
+        verified: false,
+        delivered: false,
+        error: 'Usage: hand-task <target-query-or-window-id> <message> [--new-chat] [--panel <claude|codex|auto>] [--chat <title>] [--media <json-array>]',
+      }),
+    );
+    process.exit(1);
+  }
+
+  const windows = await listLiveWindows();
+  const resolved = resolveWindowFromList(windows, targetQuery);
+  if (!resolved.best) {
+    console.log(
+      JSON.stringify({
+        ok: false,
+        verified: false,
+        delivered: false,
+        ambiguous: resolved.ambiguous,
+        query: targetQuery,
+        matches: resolved.matches.map(summarizeWin),
+        error: resolved.ambiguous
+          ? `Multiple windows match "${targetQuery}". Specify a window ID or more specific title.`
+          : `No open window matched "${targetQuery}".`,
+      }),
+    );
+    process.exit(1);
+  }
+
+  const win = resolved.best;
+  const agentKind = win.agentKind || classifyKind(win);
+  const effectivePanel = panel || resolved.panelHint || '';
+  const supportsIde = process.platform === 'darwin' && IDE_QUICK_KINDS.has(agentKind);
+
+  let newChatOpened = false;
+  if (newChat && supportsIde) {
+    const extra = effectivePanel ? { panel: effectivePanel } : {};
+    let ncOut = '';
+    try {
+      ncOut = await runPlatformScript(
+        'ide-action',
+        ['new-chat', agentKind, String(win.pid), win.app, String(win.id), win.bundleId || '', JSON.stringify(extra)],
+        20000,
+      );
+      const ncJson = ncOut ? parseJsonLine(ncOut) : {};
+      if (ncJson.ok && ncJson.verified) {
+        newChatOpened = true;
+      } else {
+        console.log(
+          JSON.stringify({
+            ok: false,
+            verified: false,
+            delivered: false,
+            newChatOpened: false,
+            window: summarizeWin(win),
+            error: ncJson.error || `Failed to open new chat in ${win.app}`,
+          }),
+        );
+        process.exit(1);
+      }
+    } catch (err) {
+      let detail = String(err.stderr || err.message || 'new-chat failed').trim();
+      try {
+        const parsed = parseJsonLine(err.stdout || '');
+        if (parsed.error) detail = parsed.error;
+      } catch {}
+      console.log(
+        JSON.stringify({
+          ok: false,
+          verified: false,
+          delivered: false,
+          newChatOpened: false,
+          window: summarizeWin(win),
+          error: detail,
+        }),
+      );
+      process.exit(1);
+    }
+  }
+
+  if (supportsIde) {
+    const extra = { message };
+    if (effectivePanel) extra.panel = effectivePanel;
+    if (chatTitle) extra.chatTitle = chatTitle;
+    if (newChatOpened) extra.allowUntitledTab = true;
+    if (mediaPaths.length > 0) extra.mediaPaths = mediaPaths;
+    try {
+      const sendOut = await runPlatformScript(
+        'ide-action',
+        ['send-message', agentKind, String(win.pid), win.app, String(win.id), win.bundleId || '', JSON.stringify(extra)],
+        25000,
+      );
+      const sendJson = sendOut ? parseJsonLine(sendOut) : {};
+      const ok = Boolean(sendJson.ok && sendJson.verified && sendJson.delivered !== false);
+      console.log(
+        JSON.stringify({
+          ok,
+          verified: ok,
+          delivered: Boolean(sendJson.delivered ?? ok),
+          alreadyDelivered: sendJson.alreadyDelivered || undefined,
+          queued: sendJson.queued || undefined,
+          focusLostAfterSend: sendJson.focusLostAfterSend || undefined,
+          partialPaste: sendJson.partialPaste || undefined,
+          newChatOpened,
+          method: sendJson.method || 'ide-action:send-message',
+          selectedChat: sendJson.selectedChat || undefined,
+          switchedFromTab: sendJson.switchedFromTab || undefined,
+          availableChats: sendJson.availableChats || undefined,
+          reason: ok ? undefined : sendJson.reason || undefined,
+          window: summarizeWin(win),
+          detail: ok ? sendJson.detail || `Delivered task to ${win.app} (${win.title})` : undefined,
+          error: ok ? undefined : sendJson.error || 'Delivery verification failed',
+        }),
+      );
+      process.exit(ok ? 0 : 1);
+    } catch (err) {
+      let detail = String(err.stderr || err.message || 'send-message failed').trim();
+      let parsed = {};
+      try {
+        parsed = parseJsonLine(err.stdout || '');
+        if (parsed.error) detail = parsed.error;
+      } catch {}
+
+      // If send-message failed with an unexpected script error/timeout (not a known already-verified
+      // refusal/non-delivery reason), ALWAYS read the target chat back before reporting failure so
+      // callers don't blindly retry and duplicate a message that actually landed!
+      const alreadyVerifiedReasons = new Set([
+        'ambiguous_claude_tabs',
+        'requested_chat_not_found',
+        'tab_switch_failed',
+        'composer_not_found',
+        'stuck_in_composer',
+        'focus_lost_after_paste_in_composer',
+        'chat_unreadable_chrome_only',
+        'chat_unreadable_empty',
+        'message_not_seen_in_chat',
+        'missing_target_window',
+      ]);
+      if (message && (!parsed.reason || !alreadyVerifiedReasons.has(parsed.reason))) {
+        try {
+          const readExtra = effectivePanel ? { panel: effectivePanel } : {};
+          const readOut = await runPlatformScript(
+            'ide-action',
+            ['read-reply', agentKind, String(win.pid), win.app, String(win.id), win.bundleId || '', JSON.stringify(readExtra)],
+            10000,
+          );
+          const readJson = readOut ? parseJsonLine(readOut) : {};
+          const readChat = extractChatContent(readJson.replyText || '', null, { id: agentKind });
+          if (readJson.ok && readJson.verified && messageAlreadyInChat(readChat, message)) {
+            console.log(
+              JSON.stringify({
+                ok: true,
+                verified: true,
+                delivered: true,
+                recoveredAfterError: true,
+                newChatOpened,
+                method: 'post_error_chat_verified',
+                selectedChat: readJson.selectedChat || parsed.selectedChat || undefined,
+                window: summarizeWin(win),
+                detail: `Message confirmed in ${win.app}${readJson.selectedChat ? ` (chat: "${readJson.selectedChat}")` : ''} after script error — not retrying.`,
+              }),
+            );
+            process.exit(0);
+          }
+        } catch {
+          // Chat read also failed or did not contain message — report original error honestly
+        }
+      }
+
+      console.log(
+        JSON.stringify({
+          ok: false,
+          verified: false,
+          delivered: false,
+          partialPaste: parsed.partialPaste || undefined,
+          newChatOpened,
+          reason: parsed.reason || undefined,
+          selectedChat: parsed.selectedChat || undefined,
+          switchedFromTab: parsed.switchedFromTab || undefined,
+          availableChats: parsed.availableChats || undefined,
+          window: summarizeWin(win),
+          error: detail,
+        }),
+      );
+      process.exit(1);
+    }
+  }
+
+  // Fallback for terminals & non-IDE apps: idempotency check + relay-message + post-send verification
+  const readWindowText = async () => {
+    try {
+      const out = await runPlatformScript('read-window', [String(win.pid), win.app, String(win.id), '--no-ocr'], 8000);
+      const parsed = out ? parseJsonLine(out) : {};
+      return String(parsed.text || '');
+    } catch {
+      return '';
+    }
+  };
+
+  const beforeRaw = message ? await readWindowText() : '';
+  const beforeChat = { allNonChromeLines: beforeRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), allNonChromeText: beforeRaw, text: beforeRaw };
+  if (message && messageAlreadyInChat(beforeChat, message)) {
+    console.log(
+      JSON.stringify({
+        ok: true,
+        verified: true,
+        delivered: true,
+        alreadyDelivered: true,
+        newChatOpened,
+        method: 'already_in_chat',
+        window: summarizeWin(win),
+        detail: `Message is already present in ${win.app} (${win.title}) — skipped resend (already delivered).`,
+      }),
+    );
+    process.exit(0);
+  }
+
+  try {
+    const relayArgs = [String(win.pid), win.app, message, String(win.id), win.bundleId || ''];
+    if (mediaPaths.length > 0) relayArgs.push(JSON.stringify(mediaPaths));
+    const relayOut = await runPlatformScript('relay-message', relayArgs, 20000);
+    const relayJson = relayOut ? parseJsonLine(relayOut) : {};
+    if (relayJson.alreadyDelivered) {
+      console.log(
+        JSON.stringify({
+          ok: true,
+          verified: true,
+          delivered: true,
+          alreadyDelivered: true,
+          newChatOpened,
+          method: 'already_in_chat',
+          window: summarizeWin(win),
+          detail: `Message is already present in ${win.app} (${win.title}) — skipped resend (already delivered).`,
+        }),
+      );
+      process.exit(0);
+    }
+
+    const scriptOk = relayJson.sent !== false && !relayJson.refused;
+    let verifiedDelivery = scriptOk;
+    if (scriptOk && message) {
+      await new Promise((r) => setTimeout(r, 450));
+      const afterRaw = await readWindowText();
+      if (afterRaw.trim()) {
+        const afterChat = { allNonChromeLines: afterRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), allNonChromeText: afterRaw, text: afterRaw };
+        verifiedDelivery = messageNewlyAppearedInChat(beforeChat, afterChat, message);
+      } else {
+        verifiedDelivery = false;
+      }
+    }
+
+    console.log(
+      JSON.stringify({
+        ok: verifiedDelivery,
+        verified: verifiedDelivery,
+        delivered: verifiedDelivery,
+        newChatOpened,
+        method: 'relay-message',
+        reason: verifiedDelivery ? undefined : scriptOk ? 'message_not_seen_in_window' : relayJson.reason || 'relay_failed',
+        window: summarizeWin(win),
+        detail: verifiedDelivery ? `Delivered task to ${win.app} (${win.title})` : undefined,
+        error: verifiedDelivery
+          ? undefined
+          : scriptOk
+            ? `Relayed message to ${win.app}, but could not confirm it appeared in the window.`
+            : relayJson.error || 'relay-message failed',
+      }),
+    );
+    process.exit(verifiedDelivery ? 0 : 1);
+  } catch (err) {
+    let detail = String(err.stderr || err.message || 'relay-message failed').trim();
+    let parsed = {};
+    try {
+      parsed = parseJsonLine(err.stdout || '');
+      if (parsed.error) detail = parsed.error;
+    } catch {}
+
+    // Re-check target window before reporting failure in case input landed before error/timeout
+    if (message) {
+      await new Promise((r) => setTimeout(r, 350));
+      const afterRaw = await readWindowText();
+      const afterChat = { allNonChromeLines: afterRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), allNonChromeText: afterRaw, text: afterRaw };
+      if (messageNewlyAppearedInChat(beforeChat, afterChat, message)) {
+        console.log(
+          JSON.stringify({
+            ok: true,
+            verified: true,
+            delivered: true,
+            recoveredAfterError: true,
+            newChatOpened,
+            method: 'post_error_window_verified',
+            window: summarizeWin(win),
+            detail: `Message confirmed in ${win.app} (${win.title}) after relay error — not retrying.`,
+          }),
+        );
+        process.exit(0);
+      }
+    }
+
+    console.log(
+      JSON.stringify({
+        ok: false,
+        verified: false,
+        delivered: false,
+        newChatOpened,
+        reason: parsed.reason || undefined,
+        window: summarizeWin(win),
+        error: detail,
+      }),
+    );
+    process.exit(1);
+  }
+}
+
+// === Reusable Recipes CLI ===
+function sanitizeRecipeName(raw) {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60);
+}
+
+const UNSAFE_RECIPE_PATTERNS = [
+  /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--force\s+--recursive|-rf|-fr)\b/i,
+  /\bgit\s+push\b.*(--force|-f|--force-with-lease)\b/i,
+  /\b(sudo|defaults\s+write|pmset|diskutil|mkfs|dd\s+if=|shutdown|reboot)\b/i,
+  /\b(mail|sendmail|smtp)\b/i,
+];
+
+function readRecipeIndex() {
+  try {
+    const raw = fs.readFileSync(path.join(RECIPES_DIR, 'index.json'), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && parsed.recipes) return parsed;
+  } catch {}
+  return { recipes: {} };
+}
+
+function writeRecipeIndex(idx) {
+  fs.mkdirSync(RECIPES_DIR, { recursive: true });
+  fs.writeFileSync(path.join(RECIPES_DIR, 'index.json'), JSON.stringify(idx, null, 2) + '\n', 'utf8');
+}
+
+function parseHeader(content, field) {
+  const re = new RegExp(`^#\\s*${field}:\\s*(.+)$`, 'im');
+  return content.match(re)?.[1]?.trim();
+}
+
+function listRecipesSync() {
+  if (!fs.existsSync(RECIPES_DIR)) return [];
+  const idx = readRecipeIndex();
+  const out = [];
+  for (const name of fs.readdirSync(RECIPES_DIR)) {
+    if (!name.endsWith('.sh')) continue;
+    const slug = name.slice(0, -3);
+    const full = path.join(RECIPES_DIR, name);
+    const content = fs.readFileSync(full, 'utf8');
+    const meta = idx.recipes[slug] || {};
+    out.push({
+      name: slug,
+      description: meta.description || parseHeader(content, 'description') || `Recipe ${slug}`,
+      usage: meta.usage || parseHeader(content, 'usage') || `steward-os.sh recipe run ${slug}`,
+      useCount: meta.useCount || 0,
+      lastUsedAt: meta.lastUsedAt || null,
+      path: full,
+    });
+  }
+  return out.sort((a, b) => (b.useCount - a.useCount) || a.name.localeCompare(b.name));
+}
+
+async function cmdRecipe(args) {
+  const sub = args[0] || 'list';
+  const rest = args.slice(1);
+
+  if (sub === 'list') {
+    console.log(JSON.stringify({ ok: true, recipesDir: RECIPES_DIR, recipes: listRecipesSync() }, null, 2));
+    return;
+  }
+
+  if (sub === 'show') {
+    const slug = sanitizeRecipeName(rest[0]);
+    const filePath = path.join(RECIPES_DIR, `${slug}.sh`);
+    if (!slug || !fs.existsSync(filePath)) {
+      console.log(JSON.stringify({ ok: false, error: `Recipe "${rest[0] || ''}" not found.` }));
+      process.exit(1);
+    }
+    process.stdout.write(fs.readFileSync(filePath, 'utf8'));
+    return;
+  }
+
+  if (sub === 'delete' || sub === 'rm') {
+    const slug = sanitizeRecipeName(rest[0]);
+    const filePath = path.join(RECIPES_DIR, `${slug}.sh`);
+    if (!slug || !fs.existsSync(filePath)) {
+      console.log(JSON.stringify({ ok: false, error: `Recipe "${rest[0] || ''}" not found.` }));
+      process.exit(1);
+    }
+    fs.unlinkSync(filePath);
+    const idx = readRecipeIndex();
+    delete idx.recipes[slug];
+    writeRecipeIndex(idx);
+    console.log(JSON.stringify({ ok: true, deleted: slug }));
+    return;
+  }
+
+  if (sub === 'save') {
+    const rawName = rest[0] || '';
+    const description = (rest[1] || '').trim();
+    const slug = sanitizeRecipeName(rawName);
+    if (!slug || !description) {
+      console.log(
+        JSON.stringify({
+          ok: false,
+          error: 'Usage: recipe save <slug> "<description>" ["<usage>"] [--cmd "<bash body>" | --file <path> | stdin]',
+        }),
+      );
+      process.exit(1);
+    }
+
+    let usage = '';
+    let body = '';
+    let fileArg = '';
+    for (let i = 2; i < rest.length; i++) {
+      if (rest[i] === '--cmd' && i + 1 < rest.length) {
+        body = rest[++i];
+      } else if (rest[i] === '--file' && i + 1 < rest.length) {
+        fileArg = rest[++i];
+      } else if (!usage && !rest[i].startsWith('--')) {
+        usage = rest[i].trim();
+      }
+    }
+
+    if (fileArg) {
+      body = fs.readFileSync(fileArg, 'utf8');
+    } else if (!body && !process.stdin.isTTY) {
+      body = fs.readFileSync(0, 'utf8');
+    }
+
+    body = String(body || '').trim();
+    if (!body) {
+      console.log(JSON.stringify({ ok: false, error: 'Recipe body required via --cmd, --file, or stdin.' }));
+      process.exit(1);
+    }
+
+    for (const pat of UNSAFE_RECIPE_PATTERNS) {
+      if (pat.test(body)) {
+        console.log(JSON.stringify({ ok: false, error: `Refused saving unsafe recipe command matching ${pat}` }));
+        process.exit(1);
+      }
+    }
+
+    const effectiveUsage = usage || `steward-os.sh recipe run ${slug}`;
+    const scriptContent = body.startsWith('#!')
+      ? body + '\n'
+      : [
+          '#!/usr/bin/env bash',
+          `# name: ${slug}`,
+          `# description: ${description.replace(/\r?\n/g, ' ')}`,
+          `# usage: ${effectiveUsage.replace(/\r?\n/g, ' ')}`,
+          'set -euo pipefail',
+          'OS_SH="${STEWARD_SCRIPTS_DIR:?}/steward-os.sh"',
+          '',
+          body,
+          '',
+        ].join('\n');
+
+    fs.mkdirSync(RECIPES_DIR, { recursive: true });
+    const targetPath = path.join(RECIPES_DIR, `${slug}.sh`);
+    const tmpPath = `${targetPath}.tmp.${process.pid}`;
+    fs.writeFileSync(tmpPath, scriptContent, { mode: 0o755 });
+    try {
+      await execFileAsync('bash', ['-n', tmpPath], { timeout: 3000 });
+    } catch (err) {
+      try { fs.unlinkSync(tmpPath); } catch {}
+      console.log(JSON.stringify({ ok: false, error: `Bash syntax error: ${err.stderr || err.message}` }));
+      process.exit(1);
+    }
+    fs.renameSync(tmpPath, targetPath);
+    fs.chmodSync(targetPath, 0o755);
+
+    const nowIso = new Date().toISOString();
+    const idx = readRecipeIndex();
+    const prev = idx.recipes[slug];
+    idx.recipes[slug] = {
+      name: slug,
+      description,
+      usage: effectiveUsage,
+      createdAt: prev?.createdAt || nowIso,
+      updatedAt: nowIso,
+      lastUsedAt: prev?.lastUsedAt,
+      useCount: prev?.useCount || 0,
+    };
+    writeRecipeIndex(idx);
+
+    console.log(JSON.stringify({ ok: true, saved: slug, path: targetPath, usage: effectiveUsage }));
+    return;
+  }
+
+  if (sub === 'run') {
+    const slug = sanitizeRecipeName(rest[0]);
+    const runArgs = rest.slice(1);
+    const filePath = path.join(RECIPES_DIR, `${slug}.sh`);
+    if (!slug || !fs.existsSync(filePath)) {
+      console.log(JSON.stringify({ ok: false, error: `Recipe "${rest[0] || ''}" not found.` }));
+      process.exit(1);
+    }
+    const idx = readRecipeIndex();
+    if (idx.recipes[slug]) {
+      idx.recipes[slug].useCount = (idx.recipes[slug].useCount || 0) + 1;
+      idx.recipes[slug].lastUsedAt = new Date().toISOString();
+      writeRecipeIndex(idx);
+    }
+    const child = spawn('bash', [filePath, ...runArgs], {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        STEWARD_HOME,
+        STEWARD_SCRIPTS_DIR: SCRIPTS_DIR,
+        OS_SH: OS_DISPATCHER,
+      },
+    });
+    child.on('close', (code) => process.exit(code ?? 1));
+    child.on('error', (err) => {
+      console.error(err.message);
+      process.exit(1);
+    });
+    return;
+  }
+
+  console.log(JSON.stringify({ ok: false, error: `Unknown recipe subcommand: ${sub}. Use list|save|run|show|delete.` }));
+  process.exit(1);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {
+  const [cmd, ...rest] = process.argv.slice(2);
+  if (cmd === 'switch-window') {
+    cmdSwitchWindow(rest).catch((err) => {
+      console.log(JSON.stringify({ ok: false, verified: false, error: err instanceof Error ? err.message : String(err) }));
+      process.exit(1);
+    });
+  } else if (cmd === 'hand-task') {
+    cmdHandTask(rest).catch((err) => {
+      console.log(JSON.stringify({ ok: false, verified: false, delivered: false, error: err instanceof Error ? err.message : String(err) }));
+      process.exit(1);
+    });
+  } else if (cmd === 'recipe') {
+    cmdRecipe(rest).catch((err) => {
+      console.log(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      process.exit(1);
+    });
+  } else {
+    console.error('Usage: fast-flows.mjs <switch-window|hand-task|recipe> [args...]');
+    process.exit(1);
+  }
+}

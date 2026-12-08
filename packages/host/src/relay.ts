@@ -21,6 +21,9 @@ export type ScreenshotMode = 'none' | 'single' | 'before_after';
 
 export interface RelayResult {
   delivered: boolean;
+  alreadyDelivered?: boolean;
+  recoveredAfterError?: boolean;
+  reason?: string;
   windowId: string;
   app: string;
   message: string;
@@ -28,6 +31,115 @@ export interface RelayResult {
   screenshots?: ScreenshotPair;
   screenshotUrl?: string;
   modalHandled?: string;
+}
+
+function normalizeMatchText(s: string): string {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildTextProbes(message: string): string[] {
+  const normFull = normalizeMatchText(message);
+  if (!normFull) return [];
+  const probes: string[] = [];
+  const add = (candidate: string) => {
+    const clean = normalizeMatchText(candidate);
+    if (!clean) return;
+    if (normFull.length >= 12 && clean.length < 8) return;
+    if (!probes.includes(clean)) probes.push(clean);
+  };
+  if (normFull.length <= 80) {
+    add(normFull);
+  } else {
+    let head80 = normFull.slice(0, 80);
+    const sp80 = head80.lastIndexOf(' ');
+    if (sp80 >= 40) head80 = head80.slice(0, sp80);
+    add(head80);
+  }
+  if (normFull.length > 40) {
+    let head36 = normFull.slice(0, 36);
+    const sp36 = head36.lastIndexOf(' ');
+    if (sp36 >= 16) head36 = head36.slice(0, sp36);
+    add(head36);
+    const firstLine = String(message || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length >= 8);
+    if (firstLine) add(firstLine.slice(0, 80));
+    let tail = normFull.slice(-40);
+    const spTail = tail.indexOf(' ');
+    if (spTail > 0 && tail.length - spTail >= 16) tail = tail.slice(spTail + 1);
+    add(tail);
+  }
+  return probes;
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  if (!haystack || !needle) return 0;
+  let count = 0;
+  let idx = 0;
+  while ((idx = haystack.indexOf(needle, idx)) !== -1) {
+    count += 1;
+    idx += needle.length;
+  }
+  return count;
+}
+
+export function messageAlreadyInText(rawText: string | undefined, message: string): boolean {
+  const normFull = normalizeMatchText(message);
+  if (!normFull || !rawText) return false;
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return false;
+  const isShort = normFull.length < 24;
+  const recent = normalizeMatchText(lines.slice(isShort ? -4 : -40).join('\n'));
+  if (!recent) return false;
+  if (isShort) return recent.includes(normFull);
+
+  let head80 = normFull.slice(0, 80);
+  if (normFull.length > 80) {
+    const sp = head80.lastIndexOf(' ');
+    if (sp >= 40) head80 = head80.slice(0, sp);
+  }
+  if (recent.includes(head80)) return true;
+
+  const firstLine = normalizeMatchText(
+    message
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length >= 24) ?? '',
+  ).slice(0, 80);
+  if (firstLine.length >= 24 && recent.includes(firstLine)) return true;
+
+  let head48 = normFull.slice(0, 48);
+  if (normFull.length > 48) {
+    const sp = head48.lastIndexOf(' ');
+    if (sp >= 24) head48 = head48.slice(0, sp);
+  }
+  return head48.length >= 24 && recent.includes(head48);
+}
+
+export function messageNewlyAppearedInText(
+  beforeRaw: string | undefined,
+  afterRaw: string | undefined,
+  message: string,
+): boolean {
+  const probes = buildTextProbes(message);
+  if (probes.length === 0) return false;
+  const beforeNorm = normalizeMatchText(beforeRaw ?? '');
+  const afterNorm = normalizeMatchText(afterRaw ?? '');
+  if (!afterNorm) return false;
+  for (const probe of probes) {
+    const afterCount = countOccurrences(afterNorm, probe);
+    if (afterCount === 0) continue;
+    const beforeCount = countOccurrences(beforeNorm, probe);
+    if (afterCount > beforeCount) return true;
+  }
+  return false;
 }
 
 /**
@@ -52,10 +164,17 @@ export function detectScreenshotIntent(text: string): ScreenshotMode {
     return 'before_after';
   }
 
+  // Strip references to a user-provided/attached screenshot (e.g. "use this screenshot", "in my screenshot")
+  // so talking about an uploaded phone screenshot doesn't falsely trigger capturing the host desktop.
+  const withoutUserShotRef = trimmed.replace(
+    /\b(?:this|that|my|the\s+attached|attached|uploaded|shared)\s+(?:screenshots?|screen\s*shots?)\b/gi,
+    'attachment',
+  );
+
   // Explicit screenshot / screen-view request
   if (
     /\b(?:screenshots?|screen\s*shots?|screen\s*cap|capture\s+(?:the\s+|my\s+|a\s+)?(?:screen|window|desktop)|show\s+(?:me\s+)?(?:the\s+|my\s+)?(?:screen|desktop|window)|send\s+(?:me\s+)?(?:a\s+)?(?:pic|picture|image|snap|snapshot|screenshot)|let\s+me\s+see\s+(?:the\s+|my\s+)?(?:screen|window|desktop)|visual\s+(?:proof|check|confirmation))\b/i.test(
-      trimmed,
+      withoutUserShotRef,
     )
   ) {
     return 'single';
@@ -201,7 +320,7 @@ export class RelayEngine {
     } = {},
   ): Promise<WindowFocusResponse> {
     this.control.assertCanAct();
-    const win = await this.inventory.resolveWindow(windowId);
+    const win = await this.inventory.resolveWindow(windowId, { fresh: true });
     if (!win) {
       throw new Error(`Window ${windowId} not found (it may have been closed).`);
     }
@@ -344,6 +463,7 @@ export class RelayEngine {
       chatTitle?: string;
       chatIndex?: number;
       message?: string;
+      mediaPaths?: string[];
       captureScreenshot?: boolean;
       actor?: 'phone' | 'agent';
     },
@@ -353,7 +473,7 @@ export class RelayEngine {
       this.control.assertCanAct();
     }
 
-    const win = await this.inventory.resolveWindow(windowId);
+    const win = await this.inventory.resolveWindow(windowId, { fresh: !isReadOnly });
     if (!win) {
       throw new Error(`Window ${windowId} not found (it may have been closed).`);
     }
@@ -375,9 +495,16 @@ export class RelayEngine {
     if (params.chatTitle !== undefined) extra.chatTitle = params.chatTitle;
     if (params.chatIndex !== undefined) extra.chatIndex = params.chatIndex;
     if (params.message !== undefined) extra.message = params.message;
+    if (params.mediaPaths && params.mediaPaths.length > 0) extra.mediaPaths = params.mediaPaths;
+
+    const beforeSendOut =
+      params.action === 'send-message' && params.message?.trim()
+        ? await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null)
+        : null;
 
     let raw = '';
     let execErrMsg: string | undefined;
+    let parsedFromJson = false;
     try {
       raw = await this.runner.runOsScript(
         'ide-action',
@@ -394,6 +521,7 @@ export class RelayEngine {
     try {
       const jsonLine = raw.split('\n').filter((l) => l.trim().startsWith('{')).pop() ?? raw;
       parsed = JSON.parse(jsonLine) as IdeActionResult;
+      parsedFromJson = true;
     } catch {
       parsed = {
         ok: false,
@@ -413,6 +541,27 @@ export class RelayEngine {
 
     // Read updated window output (zero-OCR fast read)
     const output = await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null);
+
+    // If send-message crashed/timed out with no structured JSON response, verify against live window output
+    // before reporting failure so callers don't blindly retry and duplicate a message that landed!
+    if (
+      params.action === 'send-message' &&
+      !parsedFromJson &&
+      !parsed.ok &&
+      params.message?.trim() &&
+      output?.rawText &&
+      messageNewlyAppearedInText(beforeSendOut?.rawText, output.rawText, params.message.trim())
+    ) {
+      parsed = {
+        ...parsed,
+        ok: true,
+        verified: true,
+        delivered: true,
+        method: 'post_error_output_verified',
+        detail: `Confirmed message appeared in ${win.app} after script error — not retrying.`,
+        error: undefined,
+      };
+    }
 
     // Capture a fresh verified screenshot of THAT exact window so the phone immediately sees the result
     let screenshotUrl: string | undefined;
@@ -501,7 +650,7 @@ export class RelayEngine {
       await this.runner.runOsScript('focus-window', [String(targetWin.pid), targetWin.app, targetWin.id]).catch(() => undefined);
       // 1. Try precise Accessibility button press first (OK / Allow / Continue / Not Now / Later / Dismiss)
       const btnRaw = await this.runner
-        .runOsScript('click-button', [String(targetWin.pid), 'OK,Allow,Continue,Not Now,Later,Dismiss,Close'], 4000)
+        .runOsScript('click-button', [String(targetWin.pid), 'OK,Allow,Continue,Not Now,Later,Dismiss,Close', targetWin.id], 4000)
         .catch(() => '');
       let clickedMethod = '';
       try {
@@ -510,13 +659,17 @@ export class RelayEngine {
       } catch {
         // ignore
       }
-      // 2. Fallback to Escape hotkey + coordinate click if AX button wasn't exposed
+      // 2. Fallback to Escape hotkey + coordinate click if AX button wasn't exposed (target-guarded!)
       if (!clickedMethod) {
-        await this.runner.runOsScript('hotkey', ['escape']).catch(() => undefined);
+        await this.runner
+          .runOsScript('hotkey', ['escape', '--pid', String(targetWin.pid), '--window', targetWin.id])
+          .catch(() => undefined);
         await new Promise((r) => setTimeout(r, 150));
         const clickX = Math.round(targetWin.bounds.x + targetWin.bounds.width * 0.5);
         const clickY = Math.round(targetWin.bounds.y + targetWin.bounds.height * 0.55);
-        await this.runner.runOsScript('mouse-click', [String(clickX), String(clickY)]).catch(() => undefined);
+        await this.runner
+          .runOsScript('mouse-click', [String(clickX), String(clickY), '--pid', String(targetWin.pid), '--window', targetWin.id])
+          .catch(() => undefined);
         clickedMethod = `Escape/click at (${clickX}, ${clickY})`;
       }
       const afterShot = await this.takeScreenshot(targetWin.id).catch(() => null);
@@ -541,6 +694,43 @@ export class RelayEngine {
     return undefined;
   }
 
+  public async pasteMediaToWindow(
+    windowId: string,
+    filePath: string,
+    options: { actor?: 'phone' | 'agent' } = {},
+  ): Promise<{ pasted: boolean; windowId: string; app: string; filePath: string }> {
+    this.control.assertCanAct();
+    const win = await this.inventory.resolveWindow(windowId, { fresh: true });
+    if (!win) {
+      throw new Error(`Window ${windowId} not found in live inventory (stale or closed window ID).`);
+    }
+    const raw = await this.runner.runOsScript(
+      'paste-media',
+      [String(win.pid), win.app, filePath, win.id, win.bundleId ?? ''],
+      12000,
+    );
+    let pasted = false;
+    try {
+      const jsonLine = raw.split('\n').filter((l) => l.trim().startsWith('{')).pop() ?? raw;
+      const parsed = JSON.parse(jsonLine) as { pasted?: boolean; refused?: boolean; ok?: boolean };
+      pasted = parsed.pasted === true && parsed.refused !== true && parsed.ok !== false;
+    } catch {
+      pasted = false;
+    }
+    await this.store.logAudit({
+      actor: options.actor ?? 'phone',
+      action: 'paste_media',
+      target: `${win.app} — ${win.title}`,
+      summary: pasted
+        ? `Injected media "${path.basename(filePath)}" into ${win.app}`
+        : `Failed to inject media "${path.basename(filePath)}" into ${win.app}`,
+      details: { windowId: win.id, pid: win.pid, filePath, pasted },
+      outcome: pasted ? 'ok' : 'error',
+      controlState: this.control.getState(),
+    });
+    return { pasted, windowId: win.id, app: win.app, filePath };
+  }
+
   public async relayToWindow(
     windowId: string,
     message: string,
@@ -548,16 +738,20 @@ export class RelayEngine {
       liveViewActive?: boolean;
       actor?: 'phone' | 'agent' | 'watchdog' | 'scheduler';
       screenshotMode?: 'auto' | ScreenshotMode;
+      mediaPaths?: string[];
     } = {},
   ): Promise<RelayResult> {
     this.control.assertCanAct();
-    const win = this.inventory.getWindow(windowId);
+    const win = await this.inventory.resolveWindow(windowId, { fresh: true });
     if (!win) {
-      throw new Error(`Window ${windowId} not found in live inventory.`);
+      throw new Error(`Window ${windowId} not found in live inventory (stale or closed window ID).`);
     }
 
     const liveViewActive = Boolean(options.liveViewActive);
-    const { cleanMessage, screenshotMode: detectedMode } = cleanRelayMessage(message);
+    const mediaPaths = (options.mediaPaths ?? []).filter((p) => typeof p === 'string' && p.trim().length > 0);
+    const { cleanMessage, screenshotMode: detectedMode } = message.trim()
+      ? cleanRelayMessage(message)
+      : { cleanMessage: '', screenshotMode: 'none' as ScreenshotMode };
     const requestedMode: ScreenshotMode =
       options.screenshotMode && options.screenshotMode !== 'auto'
         ? options.screenshotMode
@@ -572,28 +766,101 @@ export class RelayEngine {
       beforeUrl = before?.url;
     }
 
-    const beforeOut = await this.inventory.readWindowOutput(win.id).catch(() => null);
+    const beforeOut = await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null);
+
+    // Pre-send idempotency check: if the message (or its first ~80 chars) is ALREADY in the target chat,
+    // skip resending and report already delivered!
+    if (cleanMessage && beforeOut?.rawText && messageAlreadyInText(beforeOut.rawText, cleanMessage)) {
+      await this.store.logAudit({
+        actor: options.actor ?? 'phone',
+        action: 'relay_message',
+        target: `${win.app} — ${win.title}`,
+        summary: `Skipped duplicate relay to ${win.app}: "${message.slice(0, 100)}" (already delivered)`,
+        details: { windowId: win.id, pid: win.pid, delivered: true, alreadyDelivered: true },
+        outcome: 'ok',
+        controlState: this.control.getState(),
+      });
+      return {
+        delivered: true,
+        alreadyDelivered: true,
+        windowId: win.id,
+        app: win.app,
+        message,
+        reply: beforeOut,
+      };
+    }
+
     const modalResult = await this.handleBlockingModalIfPresent(win.id);
     const modalHandled = modalResult?.note;
 
-    // Dispatch relay script (focus exact window -> focus-chat-input -> paste/type -> Enter)
-    await this.runner.runOsScript(
-      'relay-message',
-      [String(win.pid), win.app, cleanMessage, win.id, win.bundleId ?? ''],
-      12000,
-    );
+    // Dispatch relay script (focus exact window -> focus-chat-input -> paste media -> paste/type -> Enter)
+    const relayArgs = [String(win.pid), win.app, cleanMessage, win.id, win.bundleId ?? ''];
+    if (mediaPaths.length > 0) {
+      relayArgs.push(JSON.stringify(mediaPaths));
+    }
+
+    let relayRaw = '';
+    let relayErr: Error | null = null;
+    try {
+      relayRaw = await this.runner.runOsScript('relay-message', relayArgs, mediaPaths.length > 0 ? 18000 : 12000);
+    } catch (err) {
+      relayErr = err instanceof Error ? err : new Error(String(err));
+      const execErr = err as { stdout?: string };
+      relayRaw = (execErr.stdout ?? '').trim();
+    }
+
+    let relayJson: {
+      sent?: boolean;
+      delivered?: boolean;
+      alreadyDelivered?: boolean;
+      recoveredAfterFocusLoss?: boolean;
+      refused?: boolean;
+      reason?: string;
+      error?: string;
+    } = {};
+    if (relayRaw) {
+      try {
+        const line = relayRaw.split('\n').filter((l) => l.trim().startsWith('{')).pop() ?? relayRaw;
+        relayJson = JSON.parse(line) as typeof relayJson;
+      } catch {
+        // ignore unparseable stdout
+      }
+    }
 
     // Wait briefly for target app to accept input & reflect delivery
     await new Promise((r) => setTimeout(r, 450));
-    const afterOut = await this.inventory.readWindowOutput(win.id).catch(() => null);
+    let afterOut = await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null);
 
-    // Confirm delivery: output hash changed OR message snippet appears in text OR script reported sent
-    const snippet = cleanMessage.trim().slice(0, 24).toLowerCase();
-    const delivered =
-      !beforeOut ||
-      !afterOut ||
-      beforeOut.contentHash !== afterOut.contentHash ||
-      afterOut.rawText.toLowerCase().includes(snippet);
+    // Check ground-truth screen state even if relay-message threw/refused (in case focus was stolen AFTER Enter!)
+    let appearedInChat = Boolean(
+      cleanMessage && afterOut?.rawText && messageNewlyAppearedInText(beforeOut?.rawText, afterOut.rawText, cleanMessage),
+    );
+    if (!appearedInChat && cleanMessage && !relayErr && relayJson.sent !== false && !relayJson.alreadyDelivered) {
+      // One brief settle check for slow Electron rendering
+      await new Promise((r) => setTimeout(r, 450));
+      afterOut = await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => afterOut);
+      appearedInChat = Boolean(
+        afterOut?.rawText && messageNewlyAppearedInText(beforeOut?.rawText, afterOut.rawText, cleanMessage),
+      );
+    }
+
+    const alreadyDelivered = Boolean(relayJson.alreadyDelivered);
+    const recoveredAfterError = Boolean((relayErr || relayJson.sent === false || relayJson.refused) && appearedInChat) ||
+      Boolean(relayJson.recoveredAfterFocusLoss);
+
+    if ((relayErr || relayJson.sent === false || relayJson.refused) && !appearedInChat && !alreadyDelivered && !recoveredAfterError) {
+      throw new Error(relayJson.error || relayErr?.message || `Failed to relay message to ${win.app} (${win.id}).`);
+    }
+
+    // Strict verification: never mark delivered=true merely because beforeOut/afterOut is null or a chrome hash ticked!
+    const delivered = cleanMessage
+      ? alreadyDelivered || recoveredAfterError || appearedInChat
+      : mediaPaths.length > 0 && relayJson.sent !== false && !relayJson.refused;
+    const reason = delivered
+      ? undefined
+      : !afterOut?.rawText?.trim()
+        ? 'chat_unreadable_empty'
+        : 'message_not_seen_in_chat';
 
     let screenshots: ScreenshotPair | undefined;
     let screenshotUrl: string | undefined;
@@ -618,32 +885,50 @@ export class RelayEngine {
     const auditScreenshots: ScreenshotPair | undefined =
       screenshots ?? (screenshotUrl ? { afterUrl: screenshotUrl, capturedAt: new Date().toISOString() } : undefined);
 
+    const mediaSummary =
+      mediaPaths.length > 0
+        ? ` + ${mediaPaths.length} media (${mediaPaths.map((p) => path.basename(p)).join(', ')})`
+        : '';
+
+    const deliveryLabel = alreadyDelivered
+      ? 'already delivered'
+      : recoveredAfterError
+        ? 'confirmed after error'
+        : delivered
+          ? 'confirmed'
+          : 'unverified';
+
     await this.store.logAudit({
       actor: options.actor ?? 'phone',
       action: 'relay_message',
       target: `${win.app} — ${win.title}`,
-      summary: `Relayed message to ${win.app}: "${message.slice(0, 100)}" (${delivered ? 'confirmed' : 'sent'})`,
-      details: { windowId: win.id, pid: win.pid, delivered, modalHandled },
-      outcome: 'ok',
+      summary: `Relayed to ${win.app}: "${message.slice(0, 100)}"${mediaSummary} (${deliveryLabel})`,
+      details: { windowId: win.id, pid: win.pid, delivered, alreadyDelivered, recoveredAfterError, reason, modalHandled, mediaCount: mediaPaths.length },
+      outcome: delivered ? 'ok' : 'error',
       controlState: this.control.getState(),
       screenshots: auditScreenshots,
     });
 
     await this.store.logJournal({
-      request: `Relay to ${win.app}: ${message}`,
+      request: `Relay to ${win.app}: ${message}${mediaSummary}`,
       channel: `window:${win.id}`,
       intent: 'relay_message',
-      steps: ['focus-window', 'relay-message', 'verify-delivery'],
+      steps: mediaPaths.length > 0 ? ['focus-window', 'paste-media', 'relay-message', 'verify-delivery'] : ['focus-window', 'relay-message', 'verify-delivery'],
       skillsUsed: ['relay-message'],
-      outcome: 'ok',
-      summary: `Delivered message to ${win.app} (${win.title})`,
+      outcome: delivered ? 'ok' : 'error',
+      summary: delivered
+        ? `Delivered message${mediaSummary} to ${win.app} (${win.title})`
+        : `Sent message${mediaSummary} to ${win.app} (${win.title}) but delivery could not be verified (${reason})`,
       durationMs: 600,
     });
 
-    await this.store.appendWorkingMemory(`Relayed to ${win.app} (${win.title}): "${message.slice(0, 120)}"`);
+    await this.store.appendWorkingMemory(`Relayed to ${win.app} (${win.title}): "${message.slice(0, 120)}"${mediaSummary}`);
 
     return {
       delivered,
+      ...(alreadyDelivered ? { alreadyDelivered: true } : {}),
+      ...(recoveredAfterError ? { recoveredAfterError: true } : {}),
+      ...(reason ? { reason } : {}),
       windowId: win.id,
       app: win.app,
       message,
@@ -651,6 +936,56 @@ export class RelayEngine {
       screenshots,
       screenshotUrl,
       modalHandled,
+    };
+  }
+
+  /**
+   * Fast-path "hand task to agent X": focuses the target window, optionally starts a new chat
+   * via `ide-action new-chat`, and delivers the task message + optional media attachments.
+   */
+  public async handTaskToWindow(
+    windowId: string,
+    message: string,
+    options: {
+      newChat?: boolean;
+      panel?: string;
+      liveViewActive?: boolean;
+      actor?: 'phone' | 'agent' | 'watchdog' | 'scheduler';
+      screenshotMode?: 'auto' | ScreenshotMode;
+      mediaPaths?: string[];
+    } = {},
+  ): Promise<RelayResult & { newChatOpened: boolean; title: string }> {
+    this.control.assertCanAct();
+    const win = await this.inventory.resolveWindow(windowId, { fresh: true });
+    if (!win) {
+      throw new Error(`Window ${windowId} not found in live inventory (stale or closed window ID).`);
+    }
+
+    let newChatOpened = false;
+    if (options.newChat && isIdeQuickActionKind(win.agentKind)) {
+      const ncRes = await this.runIdeQuickAction(win.id, {
+        action: 'new-chat',
+        panel: options.panel,
+        captureScreenshot: false,
+        actor: options.actor === 'agent' ? 'agent' : 'phone',
+      });
+      if (!ncRes.ok || !ncRes.verified) {
+        throw new Error(ncRes.error || `Could not open a new chat in ${win.app}.`);
+      }
+      newChatOpened = true;
+    }
+
+    const relayRes = await this.relayToWindow(win.id, message, {
+      liveViewActive: options.liveViewActive,
+      actor: options.actor,
+      screenshotMode: options.screenshotMode,
+      mediaPaths: options.mediaPaths,
+    });
+
+    return {
+      ...relayRes,
+      newChatOpened,
+      title: win.title,
     };
   }
 

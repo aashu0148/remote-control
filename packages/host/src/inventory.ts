@@ -78,19 +78,27 @@ export class WindowInventory extends EventEmitter {
     return this.windows.find((w) => w.id === windowId);
   }
 
-  public async resolveWindow(windowId: string): Promise<WindowEntry | undefined> {
-    const cached = this.getWindow(windowId);
-    if (cached) return cached;
+  public async resolveWindow(
+    windowId: string,
+    options: { fresh?: boolean } = {},
+  ): Promise<WindowEntry | undefined> {
+    if (!options.fresh) {
+      const cached = this.getWindow(windowId);
+      if (cached) return cached;
+    }
     await this.refresh(false);
     return this.getWindow(windowId);
   }
 
-  public findWindowByApp(appQuery: string): WindowEntry | undefined {
+  public findWindowsByApp(appQuery: string): WindowEntry[] {
     const q = appQuery.toLowerCase();
-    return (
-      this.windows.find((w) => w.app.toLowerCase() === q) ??
-      this.windows.find((w) => w.app.toLowerCase().includes(q) || w.title.toLowerCase().includes(q))
-    );
+    const exact = this.windows.filter((w) => w.app.toLowerCase() === q);
+    if (exact.length > 0) return exact;
+    return this.windows.filter((w) => w.app.toLowerCase().includes(q) || w.title.toLowerCase().includes(q));
+  }
+
+  public findWindowByApp(appQuery: string): WindowEntry | undefined {
+    return this.findWindowsByApp(appQuery)[0];
   }
 
   public getCachedOutput(windowId: string): StructuredOutput | undefined {
@@ -136,13 +144,23 @@ export class WindowInventory extends EventEmitter {
     return this.screenBounds;
   }
 
-  private async tryReadClaudeTranscript(): Promise<string | null> {
+  private encodeClaudeProjectDirName(projectPath: string): string {
+    return path.resolve(projectPath).replace(/[^a-zA-Z0-9-]/g, '-');
+  }
+
+  private async tryReadClaudeTranscript(
+    projectPath?: string,
+    allowUnscopedFallback = true,
+  ): Promise<string | null> {
     try {
+      if (!projectPath && !allowUnscopedFallback) return null;
       const projectsDir = path.join(os.homedir(), '.claude', 'projects');
       const dirs = await fs.readdir(projectsDir, { withFileTypes: true });
+      const expectedDirName = projectPath ? this.encodeClaudeProjectDirName(projectPath).toLowerCase() : null;
       let newestFile: { path: string; mtime: number } | null = null;
       for (const d of dirs) {
         if (!d.isDirectory()) continue;
+        if (expectedDirName && d.name.toLowerCase() !== expectedDirName) continue;
         const sub = path.join(projectsDir, d.name);
         const files = await fs.readdir(sub).catch(() => []);
         for (const f of files) {
@@ -183,10 +201,49 @@ export class WindowInventory extends EventEmitter {
     }
   }
 
-  private async tryReadCodexTranscript(): Promise<string | null> {
+  private async codexSessionMatchesProject(filePath: string, projectPath: string): Promise<boolean> {
     try {
+      const fh = await fs.open(filePath, 'r');
+      try {
+        const buf = Buffer.alloc(8192);
+        const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+        const head = buf.subarray(0, bytesRead).toString('utf8');
+        const resolvedTarget = path.resolve(projectPath);
+        for (const line of head.split('\n').slice(0, 10)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const obj = JSON.parse(trimmed) as { cwd?: string; payload?: { cwd?: string } };
+            const cwd = obj.payload?.cwd ?? obj.cwd;
+            if (typeof cwd === 'string' && cwd.trim()) {
+              const resolvedCwd = path.resolve(cwd.trim());
+              return (
+                resolvedCwd === resolvedTarget ||
+                resolvedCwd.startsWith(resolvedTarget + path.sep) ||
+                resolvedTarget.startsWith(resolvedCwd + path.sep)
+              );
+            }
+          } catch {
+            // ignore malformed line
+          }
+        }
+      } finally {
+        await fh.close();
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  private async tryReadCodexTranscript(
+    projectPath?: string,
+    allowUnscopedFallback = true,
+  ): Promise<string | null> {
+    try {
+      if (!projectPath && !allowUnscopedFallback) return null;
       const sessionsRoot = path.join(os.homedir(), '.codex', 'sessions');
-      let newest: { path: string; mtime: number } | null = null;
+      const candidates: Array<{ path: string; mtime: number }> = [];
       const walk = async (dir: string, depth: number) => {
         if (depth > 4) return;
         const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
@@ -196,15 +253,30 @@ export class WindowInventory extends EventEmitter {
             await walk(full, depth + 1);
           } else if (e.name.endsWith('.jsonl')) {
             const st = await fs.stat(full).catch(() => null);
-            if (st && (!newest || st.mtimeMs > newest.mtime)) {
-              newest = { path: full, mtime: st.mtimeMs };
+            if (st) {
+              candidates.push({ path: full, mtime: st.mtimeMs });
             }
           }
         }
       };
       await walk(sessionsRoot, 0);
-      if (!newest || Date.now() - (newest as { path: string; mtime: number }).mtime > 30 * 60 * 1000) return null;
-      const raw = await fs.readFile((newest as { path: string; mtime: number }).path, 'utf8');
+      candidates.sort((a, b) => b.mtime - a.mtime);
+
+      let newest: { path: string; mtime: number } | null = null;
+      for (const c of candidates.slice(0, 20)) {
+        if (Date.now() - c.mtime > 30 * 60 * 1000) break;
+        if (projectPath) {
+          if (await this.codexSessionMatchesProject(c.path, projectPath)) {
+            newest = c;
+            break;
+          }
+        } else {
+          newest = c;
+          break;
+        }
+      }
+      if (!newest) return null;
+      const raw = await fs.readFile(newest.path, 'utf8');
       const lines = raw.trim().split('\n').slice(-25);
       const turns: string[] = [];
       for (const line of lines) {
@@ -237,16 +309,63 @@ export class WindowInventory extends EventEmitter {
   /**
    * Real Electron/Chromium CDP DOM text extraction over webSocketDebuggerUrl (W2),
    * reconstructing headings, lists, and fenced code blocks directly from the live DOM.
+   * For multi-window apps, strictly matches the target window's title/project so sibling windows never cross-read.
    */
-  public async tryReadElectronDom(appName: string, ports = [9222, 9223, 9229]): Promise<string | null> {
+  public async tryReadElectronDom(
+    appName: string,
+    portsOrOptions:
+      | number[]
+      | {
+          ports?: number[];
+          windowTitle?: string;
+          projectName?: string;
+          allowUnscopedFallback?: boolean;
+        } = [9222, 9223, 9229],
+  ): Promise<string | null> {
+    const opts = Array.isArray(portsOrOptions) ? { ports: portsOrOptions } : portsOrOptions;
+    const ports = opts.ports ?? [9222, 9223, 9229];
+    const allowUnscopedFallback = opts.allowUnscopedFallback ?? true;
+    const targetTitle = opts.windowTitle?.trim().toLowerCase() ?? '';
+    const targetProject = opts.projectName?.trim().toLowerCase() ?? '';
+
+    const matchTargetPage = (
+      targets: Array<{ title?: string; url?: string; webSocketDebuggerUrl?: string; type?: string }>,
+    ) => {
+      const pages = targets.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+      if (pages.length === 0) return undefined;
+
+      if (targetTitle) {
+        const exactTitle = pages.find((t) => (t.title ?? '').trim().toLowerCase() === targetTitle);
+        if (exactTitle) return exactTitle;
+        const containsTitle = pages.find((t) => {
+          const tt = (t.title ?? '').trim().toLowerCase();
+          return tt.length > 0 && (tt.includes(targetTitle) || targetTitle.includes(tt));
+        });
+        if (containsTitle) return containsTitle;
+      }
+
+      if (targetProject && targetProject.length >= 2) {
+        const byProject = pages.find((t) => (t.title ?? '').toLowerCase().includes(targetProject));
+        if (byProject) return byProject;
+      }
+
+      if (!allowUnscopedFallback) {
+        // Multi-window app: never blindly fall back to an arbitrary sibling page
+        return undefined;
+      }
+
+      return (
+        pages.find((t) => (t.title ?? '').toLowerCase().includes(appName.toLowerCase())) ??
+        (pages.length === 1 ? pages[0] : undefined)
+      );
+    };
+
     for (const port of ports) {
       try {
         const res = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(400) });
         if (!res.ok) continue;
         const targets = (await res.json()) as Array<{ title?: string; url?: string; webSocketDebuggerUrl?: string; type?: string }>;
-        const match =
-          targets.find((t) => t.type === 'page' && (t.title ?? '').toLowerCase().includes(appName.toLowerCase())) ??
-          targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+        const match = matchTargetPage(targets);
         if (!match?.webSocketDebuggerUrl) continue;
 
         const domMarkdown = await new Promise<string | null>((resolve) => {
@@ -319,40 +438,80 @@ export class WindowInventory extends EventEmitter {
     if (!win) return null;
 
     const allowOcr = options.allowOcr ?? true;
+    const hasSiblingSamePid =
+      win.pid > 0 && this.windows.filter((w) => w.pid === win.pid).length > 1;
+    const hasSiblingSameApp =
+      this.windows.filter((w) => w.app.toLowerCase() === win.app.toLowerCase()).length > 1;
+    const allowUnscopedFallback = !hasSiblingSamePid && !hasSiblingSameApp;
+
     let rawText = '';
     let source: ReaderSource = 'none';
     let dialogs: string[] = [];
+    let readError: string | undefined;
+
+    const parseReadPayload = (raw: string) => {
+      const jsonLine = raw.split('\n').filter((l) => l.trim().startsWith('{')).pop() ?? raw;
+      return JSON.parse(jsonLine) as {
+        source?: ReaderSource;
+        text?: string;
+        dialogs?: string[];
+        error?: string;
+        matchedWindow?: boolean;
+      };
+    };
 
     // Tier 1: Fast zero-screenshot Terminal buffer or Accessibility API read
     try {
       const out = await this.runner.runOsScript('read-window', [String(win.pid), win.app, win.id, '--no-ocr'], 8000);
       if (out) {
-        const parsed = JSON.parse(out) as { source?: ReaderSource; text?: string; dialogs?: string[] };
-        rawText = parsed.text ?? '';
-        source = parsed.source ?? 'none';
-        dialogs = parsed.dialogs ?? [];
+        const parsed = parseReadPayload(out);
+        if (parsed.error || parsed.matchedWindow === false) {
+          readError = parsed.error || 'window_not_matched';
+        } else {
+          rawText = parsed.text ?? '';
+          source = parsed.source ?? 'none';
+          dialogs = parsed.dialogs ?? [];
+        }
       }
-    } catch {
-      // Continue down hierarchy
+    } catch (err) {
+      const execErr = err as { stdout?: string; message?: string };
+      const errStdout = (execErr.stdout ?? '').trim();
+      if (errStdout) {
+        try {
+          const parsed = parseReadPayload(errStdout);
+          if (parsed.error) readError = parsed.error;
+        } catch {
+          // ignore
+        }
+      }
     }
 
+    const isHardWindowMismatch =
+      readError === 'window_not_found' ||
+      readError === 'window_pid_mismatch' ||
+      readError === 'invalid_window_id';
+
     // Tier 2: App DOM (Electron CDP) or Claude/Codex session transcript BEFORE OCR
-    if (rawText.trim().length < 20) {
+    if (!isHardWindowMismatch && rawText.trim().length < 20) {
       if (win.agentKind === 'claude') {
-        const transcript = await this.tryReadClaudeTranscript();
+        const transcript = await this.tryReadClaudeTranscript(win.projectPath, allowUnscopedFallback);
         if (transcript && transcript.length > rawText.length) {
           rawText = transcript;
           source = 'transcript';
         }
       } else if (win.agentKind === 'codex') {
-        const transcript = await this.tryReadCodexTranscript();
+        const transcript = await this.tryReadCodexTranscript(win.projectPath, allowUnscopedFallback);
         if (transcript && transcript.length > rawText.length) {
           rawText = transcript;
           source = 'transcript';
         }
       }
       if (rawText.trim().length < 20 && (win.agentKind === 'antigravity' || win.agentKind === 'cursor' || win.agentKind === 'vscode' || win.agentKind === 'codex' || win.agentKind === 'chatgpt')) {
-        const domText = await this.tryReadElectronDom(win.app);
+        const domText = await this.tryReadElectronDom(win.app, {
+          windowTitle: win.title,
+          projectName: win.projectName,
+          allowUnscopedFallback,
+        });
         if (domText && domText.length > rawText.length) {
           rawText = domText;
           source = 'dom';
@@ -361,14 +520,17 @@ export class WindowInventory extends EventEmitter {
     }
 
     // Tier 3: True last-resort Screenshot OCR fallback (only when explicitly allowed)
-    if (allowOcr && rawText.trim().length < 15) {
+    if (!isHardWindowMismatch && allowOcr && rawText.trim().length < 15) {
       try {
         const out = await this.runner.runOsScript('read-window', [String(win.pid), win.app, win.id], 12000);
         if (out) {
-          const parsed = JSON.parse(out) as { source?: ReaderSource; text?: string; dialogs?: string[] };
-          if ((parsed.text ?? '').trim().length > rawText.trim().length) {
+          const parsed = parseReadPayload(out);
+          if (!parsed.error && (parsed.text ?? '').trim().length > rawText.trim().length) {
             rawText = parsed.text ?? '';
             source = parsed.source ?? 'ocr';
+            readError = undefined;
+          } else if (parsed.error && !readError) {
+            readError = parsed.error;
           }
         }
       } catch {
@@ -394,16 +556,30 @@ export class WindowInventory extends EventEmitter {
       this.lastChangedByWin.set(win.id, now);
     }
 
+    const unreadableMessage =
+      readError === 'window_on_other_space'
+        ? `_Window ${win.id} is on another macOS Space and could not be read via Accessibility without switching Spaces._`
+        : readError
+          ? `_Could not match window ${win.id} (${readError})._`
+          : '_No readable text output captured yet. Tap Screenshot or View to inspect._';
+
+    const oneLineStatus =
+      !rawText.trim() && readError
+        ? readError === 'window_on_other_space'
+          ? 'On another Space (focus to read)'
+          : `Unreadable (${readError.replace(/_/g, ' ')})`
+        : analyzed.oneLineStatus;
+
     const structured: StructuredOutput = {
       windowId: win.id,
       app: win.app,
       title: win.title,
-      markdown: analyzed.markdown || '_No readable text output captured yet. Tap Screenshot or View to inspect._',
+      markdown: analyzed.markdown || unreadableMessage,
       rawText: augmentedText,
       source,
       capturedAt: new Date(now).toISOString(),
       status: analyzed.status,
-      oneLineStatus: analyzed.oneLineStatus,
+      oneLineStatus,
       waitingPrompt: analyzed.waitingPrompt,
       errorSummary: analyzed.errorSummary,
       contentHash: analyzed.contentHash,

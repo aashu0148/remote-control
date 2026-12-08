@@ -163,6 +163,474 @@ function isNoiseUiLabel(label, el) {
   return CHROME_IGNORE_PATTERNS.some((re) => re.test(trimmed));
 }
 
+const IDE_CHROME_LINE_PATTERNS = [
+  // Status bar items (cursor position, encoding, indentation, language mode, tools, git)
+  /^Ln\s+\d+,\s*Col\s+\d+(?:\s*\(.*\))?$/i,
+  /^(?:Spaces|Tab Size):\s*\d+$/i,
+  /^(?:UTF-8|UTF-16(?:\s*(?:LE|BE))?|ASCII|ISO-8859-\d+|CRLF|LF)(?:\s+with\s+BOM)?$/i,
+  /^(?:Plain Text|TypeScript|TypeScript JSX|JavaScript|JavaScript React|JSON|JSON with Comments|JSONC|Markdown|Shell Script|Python|Swift|CSS|SCSS|Less|HTML|YAML|TOML|Rust|Go|C\+\+|C|Java|SQL|GraphQL|Dockerfile|Makefile|Diff|Log)$/i,
+  /^(?:Prettier|ESLint|Biome|Copilot|GitLens|WakaTime|Live Share|Clangd|Pylance|Ruff|TypeScript Server|Remote|WSL|SSH|Dev Container|Launchpad|Feedback|Tweet Feedback)$/i,
+  /^\d+\s*(?:errors?|warnings?|problems?|infos?)(?:,\s*\d+\s*(?:errors?|warnings?|problems?|infos?))*$/i,
+  /^(?:0|no)\s+(?:errors?|warnings?|problems?)$/i,
+  /^\d+\s*[↓↑](?:\s*\d+\s*[↓↑])*$/,
+  /^\d+\s*(?:hrs?|hours?|mins?|minutes?|secs?|seconds?)(?:\s+\d+\s*(?:mins?|minutes?|secs?|seconds?))?$/i,
+  /^(?:main|master|develop|dev|staging|production|HEAD)\*?$/,
+  /^(?:feat|fix|chore|refactor|docs|test|ci|build|release|hotfix)\/[\w./-]+\*?$/i,
+  /^Port:\s*\d+$/i,
+  // VS Code sidebar, Explorer, panel headers, and built-in views
+  /^(?:EXPLORER|OPEN EDITORS|OUTLINE|TIMELINE|NPM SCRIPTS|SCRIPTS|SOURCE CONTROL|CHANGES|STAGED CHANGES|UNTRACKED|COMMITS|BRANCHES|REMOTES|STASHES|TAGS|WORKTREES|GRAPH|EXTENSIONS|INSTALLED|RECOMMENDED|POPULAR|SEARCH|RUN AND DEBUG|DEBUG CONSOLE|PORTS|PROBLEMS|OUTPUT|TERMINAL|TESTING|TEST RESULTS|NO FOLDER OPENED|PRIMARY SIDE BAR|SECONDARY SIDE BAR|ACTIVITY BAR|LAYOUT CONTROLS|EDITOR GROUPS|OPEN VIEW|COMMENTS|JUPYTER)$/i,
+  /^(?:Welcome|Get Started|Walkthroughs|Release Notes|Settings|Keyboard Shortcuts|Untitled(?:-\d+)?|Claude Code(?:\s*\(Untitled\))?|Codex|Chat|Agents|Visual Studio Code)$/i,
+  /^(?:Synchronize Changes|Checkout Branch(?:\/Tag)?\.{0,3}|Publish Branch|Stage Changes|Commit|Stash|Pull|Push|Fetch|Open Folder|Clone Repository)$/i,
+  // Empty chat composer placeholders & Claude/IDE footer controls
+  /^(?:Ask Claude|Ask Codex|Ask Copilot|Ask anything|Message Claude|Message input|Type a message|Send a message|Reply to Claude|How can I help(?:\s+you(?:\s+today)?)?|What can I help(?:\s+you\s+with)?|Start a new (?:conversation|session|chat|thread)|No messages yet)(?:\.{0,3}|\?)?$/i,
+  /^(?:Plan mode|Ask before edits|Edit automatically|Auto-accept edits|Bypass permissions|Default permissions|Accept edits on|Thinking|Extended thinking|Fast mode|Auto-compact|Permissions)$/i,
+  /^(?:Claude\s+)?(?:Sonnet|Opus|Haiku)\s*\d*(?:\.\d+)*(?:\s*\(.*\))?$/i,
+  /^\d+%\s*(?:context|left|used)?$/i,
+  /^(?:Press\s+)?(?:Shift\+Tab|Tab|Enter|Esc|Escape|⌘[A-Z]|Ctrl\+[A-Z]).{0,30}$/i,
+  // Explorer file tree rows (bare filenames with extensions or git status annotations)
+  /^\.?[A-Za-z0-9_@.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|txt|yml|yaml|toml|css|scss|sass|less|html|htm|svg|png|jpg|jpeg|webp|gif|sh|bash|zsh|py|rb|rs|go|java|kt|swift|c|cpp|cc|h|hpp|cs|php|lock|env|gitignore|npmrc|editorconfig|d\.ts|map|sql|prisma|graphql|gql|proto|xml|plist|xcodeproj|pbxproj|log|csv|ini|cfg|conf)$/i,
+  /^[^\s]+\s+(?:modified|untracked|added|deleted|ignored|staged|[MUAD])$/i,
+];
+
+const FILE_OR_BUILTIN_TAB_EXT_RE =
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|mdx|txt|yml|yaml|toml|css|scss|sass|less|html|htm|xml|svg|png|jpg|jpeg|webp|gif|sh|bash|zsh|py|rb|rs|go|java|kt|swift|c|cpp|cc|h|hpp|cs|php|sql|prisma|graphql|gql|proto|env|lock|log|csv|ini|cfg|conf|plist|gradle|cmake|tf|vue|svelte|astro)$/i;
+
+const EXTENSIONLESS_FILE_OR_BUILTIN_TAB_RE =
+  /^(?:Makefile|Dockerfile|LICENSE|README|CHANGELOG|Procfile|Gemfile|Rakefile|Vagrantfile|Brewfile|CMakeLists|Containerfile|\.[a-z0-9._-]+|Welcome|Get Started|Settings|User Settings|Workspace Settings|Keyboard Shortcuts|Release Notes|Extension:.*|Walkthrough:.*|Diff:.*|Search:.*|Output|Problems|Terminal|Debug Console|Ports|Comments|Jupyter)$/i;
+
+const UNTITLED_CLAUDE_TAB_RE =
+  /^(?:claude\s*code(?:\s*\(untitled\)|\s*[-—:]\s*untitled)?|claude(?:\s*\(untitled\))?|untitled(?:\s*-\s*\d+)?|new\s+(?:session|chat|conversation))$/i;
+
+function isBareExplorerToken(line) {
+  return /^[.@]?[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/.test(line) && !/\s/.test(line);
+}
+
+function normalizeForMatch(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function buildMessageProbes(message) {
+  const normFull = normalizeForMatch(message);
+  if (!normFull) return [];
+  const probes = [];
+  const addProbe = (candidate) => {
+    const clean = normalizeForMatch(candidate);
+    if (!clean) return;
+    if (normFull.length >= 12 && clean.length < 8) return;
+    if (!probes.includes(clean)) probes.push(clean);
+  };
+
+  if (normFull.length <= 80) {
+    addProbe(normFull);
+  } else {
+    // First ~80 chars (prefer word boundary) — primary idempotency & delivery fingerprint
+    let head80 = normFull.slice(0, 80);
+    const lastSpace80 = head80.lastIndexOf(' ');
+    if (lastSpace80 >= 40) head80 = head80.slice(0, lastSpace80);
+    addProbe(head80);
+  }
+
+  if (normFull.length > 40) {
+    // First ~36 chars (prefer word boundary) in case the UI wraps/truncates lines
+    let head36 = normFull.slice(0, 36);
+    const lastSpace36 = head36.lastIndexOf(' ');
+    if (lastSpace36 >= 16) head36 = head36.slice(0, lastSpace36);
+    addProbe(head36);
+
+    // First non-empty line (up to 80 chars)
+    const firstLine = String(message || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length >= 8);
+    if (firstLine) {
+      addProbe(firstLine.slice(0, 80));
+    }
+
+    // Tail slice in case leading formatting/prefixes were stripped by the chat UI
+    let tail = normFull.slice(-40);
+    const firstSpace = tail.indexOf(' ');
+    if (firstSpace > 0 && tail.length - firstSpace >= 16) tail = tail.slice(firstSpace + 1);
+    addProbe(tail);
+  }
+  return probes;
+}
+
+function countSubstringOccurrences(haystack, needle) {
+  if (!haystack || !needle) return 0;
+  let count = 0;
+  let idx = 0;
+  while ((idx = haystack.indexOf(needle, idx)) !== -1) {
+    count += 1;
+    idx += needle.length;
+  }
+  return count;
+}
+
+export function messageMatchesText(haystack, message) {
+  const normHay = normalizeForMatch(haystack);
+  if (!normHay) return false;
+  const probes = buildMessageProbes(message);
+  return probes.some((p) => normHay.includes(p));
+}
+
+/**
+ * Idempotency check: returns true if the message (or its first ~80 chars) is already present
+ * in the target chat transcript so retries never duplicate an already-delivered message.
+ * - For distinctive messages (>= 24 chars), checks the recent chat tail (last 40 non-chrome lines).
+ * - For short commands (< 24 chars, e.g. "run tests"), checks only the last 4 non-chrome lines
+ *   so an immediate retry doesn't duplicate while later turns can still repeat short commands.
+ */
+export function messageAlreadyInChat(chat, message) {
+  const normFull = normalizeForMatch(message);
+  if (!normFull) return false;
+  const lines = Array.isArray(chat?.allNonChromeLines)
+    ? chat.allNonChromeLines
+    : String(chat?.allNonChromeText || chat?.text || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+  if (lines.length === 0) return false;
+
+  const isShort = normFull.length < 24;
+  const recentText = normalizeForMatch(lines.slice(isShort ? -4 : -40).join('\n'));
+  if (!recentText) return false;
+
+  if (isShort) {
+    return recentText.includes(normFull);
+  }
+
+  // Primary check: full message (if <= 80 chars) or first ~80 chars (word-boundary trimmed)
+  let head80 = normFull.slice(0, 80);
+  if (normFull.length > 80) {
+    const sp = head80.lastIndexOf(' ');
+    if (sp >= 40) head80 = head80.slice(0, sp);
+  }
+  if (recentText.includes(head80)) return true;
+
+  // Secondary check: first non-empty line (if >= 24 chars) or first ~48 chars
+  const firstLine = normalizeForMatch(
+    String(message || '')
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length >= 24) || '',
+  ).slice(0, 80);
+  if (firstLine.length >= 24 && recentText.includes(firstLine)) return true;
+
+  let head48 = normFull.slice(0, 48);
+  if (normFull.length > 48) {
+    const sp = head48.lastIndexOf(' ');
+    if (sp >= 24) head48 = head48.slice(0, sp);
+  }
+  if (head48.length >= 24 && recentText.includes(head48)) return true;
+
+  return false;
+}
+
+export function messageNewlyAppearedInChat(beforeChat, afterChat, message) {
+  const probes = buildMessageProbes(message);
+  if (probes.length === 0) return false;
+  const beforeNorm = normalizeForMatch(beforeChat?.allNonChromeText || beforeChat?.text || '');
+  const afterNorm = normalizeForMatch(afterChat?.allNonChromeText || afterChat?.text || '');
+  if (!afterNorm) return false;
+
+  for (const probe of probes) {
+    const afterCount = countSubstringOccurrences(afterNorm, probe);
+    if (afterCount === 0) continue;
+    const beforeCount = countSubstringOccurrences(beforeNorm, probe);
+    if (afterCount > beforeCount) return true;
+  }
+  return false;
+}
+
+const QUEUED_INDICATOR_RE = /\b(?:\d+\s+queued|queued\s+(?:message|prompt|follow-?up)|message\s+queued|up\s+next\s*\(\d+\))\b|^queued$/i;
+
+function countQueuedIndicators(ui, readText) {
+  let count = 0;
+  for (const el of ui?.elements || []) {
+    const hay = elementAllText(el).join(' ');
+    if (QUEUED_INDICATOR_RE.test(hay)) count += 1;
+  }
+  for (const line of String(readText || '').split(/\r?\n/)) {
+    if (QUEUED_INDICATOR_RE.test(normalizeLabel(line))) count += 1;
+  }
+  return count;
+}
+
+function hasNewQueuedIndicator(beforeUi, beforeReadText, afterUi, afterReadText) {
+  return countQueuedIndicators(afterUi, afterReadText) > countQueuedIndicators(beforeUi, beforeReadText);
+}
+
+function hasNewNonChromeChatLines(beforeChat, afterChat) {
+  if (!afterChat?.hasChatContent) return false;
+  const beforeSet = new Set((beforeChat?.lines || []).map((l) => normalizeForMatch(l)));
+  const addedSubstantive = (afterChat.lines || []).filter((l) => {
+    const norm = normalizeForMatch(l);
+    return norm && !beforeSet.has(norm) && !isBareExplorerToken(l);
+  });
+  return addedSubstantive.length > 0;
+}
+
+function collectUiChromeTexts(ui, adapter) {
+  const chromeSet = new Set();
+  const addText = (raw) => {
+    const norm = normalizeForMatch(raw);
+    if (norm && norm.length <= 160) chromeSet.add(norm);
+  };
+
+  if (ui?.windowTitle) {
+    addText(ui.windowTitle);
+    for (const seg of String(ui.windowTitle).split(/\s+[—–-]\s+/)) {
+      addText(seg);
+    }
+  }
+
+  const els = ui?.elements || [];
+  const winW = ui?.windowWidth || 0;
+  const winH = ui?.windowHeight || 0;
+  const winX = ui?.windowX || 0;
+  const winY = ui?.windowY || 0;
+
+  for (const el of els) {
+    const rx = winW > 0 ? (el.x + (el.width || 0) * 0.5 - winX) / winW : 0.5;
+    const ry = winH > 0 ? (el.y + (el.height || 0) * 0.5 - winY) / winH : 0.5;
+    const domId = String(el.domId || '');
+    const isChromeDom =
+      /^(?:status\.|workbench\.parts\.(?:statusbar|activitybar|titlebar|sidebar|panel)|workbench\.view\.|eamodio\.|ms-|WakaTime|ritwickdey|google\.)/i.test(
+        domId,
+      );
+    const isTopOrBottomBar = winH > 120 && (ry < 0.08 || ry > 0.93);
+    const isVscodeLeftSidebar = adapter?.id === 'vscode' && winW > 300 && rx < 0.22 && el.role !== 'AXTextArea';
+    const isChromeRole =
+      el.role === 'AXTab' ||
+      el.subrole === 'AXTabButton' ||
+      el.role === 'AXButton' ||
+      el.role === 'AXMenuItem' ||
+      el.role === 'AXCheckBox' ||
+      el.role === 'AXPopUpButton' ||
+      el.role === 'AXDisclosureTriangle' ||
+      el.role === 'AXToolbar';
+
+    if (isChromeDom || isTopOrBottomBar || isVscodeLeftSidebar || isChromeRole) {
+      for (const s of [el.title, el.description, el.help, el.value]) {
+        if (s) addText(s);
+      }
+    }
+  }
+
+  return chromeSet;
+}
+
+function collectUiChatStaticLines(ui, adapter, excludeComposerValue = '') {
+  const els = ui?.elements || [];
+  if (els.length === 0) return [];
+  const winW = ui?.windowWidth || 0;
+  const winH = ui?.windowHeight || 0;
+  const winX = ui?.windowX || 0;
+  const winY = ui?.windowY || 0;
+  const composerNorm = normalizeForMatch(excludeComposerValue);
+  const out = [];
+
+  for (const el of els) {
+    if (el.role !== 'AXStaticText' && el.role !== 'AXHeading') continue;
+    const rx = winW > 0 ? (el.x + (el.width || 0) * 0.5 - winX) / winW : 0.5;
+    const ry = winH > 0 ? (el.y + (el.height || 0) * 0.5 - winY) / winH : 0.5;
+    if (winH > 120 && (ry < 0.08 || ry > 0.93)) continue;
+    if (adapter?.id === 'vscode' && winW > 300 && rx < 0.22) continue;
+    if (el.domId && /^(?:status\.|workbench\.parts\.(?:statusbar|activitybar|titlebar|sidebar)|workbench\.view\.|eamodio\.|ms-|WakaTime|ritwickdey)/i.test(el.domId)) {
+      continue;
+    }
+    const val = normalizeLabel(el.value || el.title || '');
+    if (!val) continue;
+    if (composerNorm && normalizeForMatch(val) === composerNorm) continue;
+    out.push(val);
+  }
+  return out;
+}
+
+function isChromeTextLine(line, uiChromeSet, composerLineSet) {
+  const trimmed = normalizeLabel(line);
+  if (!trimmed || trimmed.length < 2) return true;
+  if (/^[\uE000-\uF8FF\s\d•·✻⌘⌥⇧⌃⚠⊗✓✗✕×↓↑←→|/\-—–.,:;()[\]{}]+$/.test(trimmed)) return true;
+
+  const norm = trimmed.toLowerCase();
+  if (composerLineSet.has(norm)) return true;
+  if (uiChromeSet.has(norm)) return true;
+  if (trimmed.length <= 160) {
+    if (CHROME_IGNORE_PATTERNS.some((re) => re.test(trimmed))) return true;
+    if (IDE_CHROME_LINE_PATTERNS.some((re) => re.test(trimmed))) return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts real chat transcript text by filtering out IDE window chrome (titlebar, tabs,
+ * Explorer sidebar, status bar, toolbar buttons, empty composer placeholders, and unsent composer text).
+ */
+export function extractChatContent(rawText, ui = null, adapter = null, options = {}) {
+  const uiChromeSet = collectUiChromeTexts(ui, adapter);
+  const composerLineSet = new Set();
+  if (options.excludeComposerValue) {
+    const rawComp = String(options.excludeComposerValue);
+    const fullCompNorm = normalizeForMatch(rawComp);
+    if (fullCompNorm) composerLineSet.add(fullCompNorm);
+    for (const cl of rawComp.split(/\r?\n/)) {
+      const n = normalizeForMatch(cl);
+      if (n) composerLineSet.add(n);
+    }
+  }
+
+  const rawLines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  // Merge any non-chrome AXStaticText/AXHeading from the main chat area of inspectUI
+  const uiStaticLines = collectUiChatStaticLines(ui, adapter, options.excludeComposerValue || '');
+  const seenRawNorm = new Set(rawLines.map((l) => normalizeForMatch(l)));
+  const combinedLines = [...rawLines];
+  for (const l of uiStaticLines) {
+    const n = normalizeForMatch(l);
+    if (n && !seenRawNorm.has(n)) {
+      seenRawNorm.add(n);
+      combinedLines.push(l);
+    }
+  }
+
+  const allNonChromeLines = [];
+  for (const line of combinedLines) {
+    if (isChromeTextLine(line, uiChromeSet, composerLineSet)) continue;
+    allNonChromeLines.push(line);
+  }
+
+  // Substantive chat lines exclude bare single-token Explorer folder names when no real prose/code exists
+  const substantiveLines = allNonChromeLines.filter((l) => !isBareExplorerToken(l));
+  const hasChatContent = substantiveLines.some((l) => l.length >= 4);
+  const lines = hasChatContent ? allNonChromeLines : [];
+
+  return {
+    hasChatContent,
+    text: lines.join('\n'),
+    lines,
+    allNonChromeLines,
+    allNonChromeText: allNonChromeLines.join('\n'),
+    rawLineCount: combinedLines.length,
+    filteredLineCount: combinedLines.length - allNonChromeLines.length,
+  };
+}
+
+function cleanTabLabel(raw) {
+  return normalizeLabel(raw)
+    .replace(/(?:,\s*(?:tab|active|selected|preview|modified|dirty|pinned|editors?))+$/i, '')
+    .replace(/\s+\((?:modified|preview)\)$/i, '')
+    .trim();
+}
+
+export function isUntitledClaudeTabLabel(title) {
+  return UNTITLED_CLAUDE_TAB_RE.test(normalizeLabel(title));
+}
+
+/**
+ * Detects open Claude Code editor tabs inside a VS Code window from its Accessibility tree.
+ */
+export function detectVscodeClaudeTabs(ui, activePanel = 'claude') {
+  const els = ui?.elements || [];
+  if (els.length === 0) return [];
+  const winW = ui?.windowWidth || 0;
+  const winH = ui?.windowHeight || 0;
+  const winX = ui?.windowX || 0;
+  const winY = ui?.windowY || 0;
+
+  const activityBarNoise =
+    /^(?:explorer|search|source control|run and debug|extensions|testing|remote explorer|accounts|manage|additional views|chat|copilot)$/i;
+
+  const rawTabs = [];
+  const seenKeys = new Set();
+
+  for (const el of els) {
+    const isExplicitTab =
+      el.role === 'AXTab' ||
+      el.subrole === 'AXTabButton' ||
+      (el.role === 'AXGroup' && /,\s*tab\b/i.test(elementLabel(el)));
+    const ry = winH > 0 ? (el.y + (el.height || 0) * 0.5 - winY) / winH : 0.08;
+    const rx = winW > 0 ? (el.x + (el.width || 0) * 0.5 - winX) / winW : 0.5;
+    const isTopRadioTab =
+      el.role === 'AXRadioButton' &&
+      (winH <= 0 || (ry >= 0.02 && ry <= 0.2)) &&
+      (winW <= 0 || rx >= 0.05) &&
+      el.width >= 55 &&
+      el.height >= 16 &&
+      el.height <= 56;
+
+    if (!isExplicitTab && !isTopRadioTab) continue;
+    if (winH > 120 && (ry < 0.01 || ry > 0.24)) continue;
+    if (el.width < 48 || el.height < 14 || el.height > 60) continue;
+
+    const rawTitle = el.title || el.description || el.help || '';
+    const title = cleanTabLabel(rawTitle);
+    if (!title || title.length < 2) continue;
+    if (activityBarNoise.test(title)) continue;
+    if (FILE_OR_BUILTIN_TAB_EXT_RE.test(title) || EXTENSIONLESS_FILE_OR_BUILTIN_TAB_RE.test(title)) continue;
+
+    const hay = elementAllText(el).join(' ');
+    const untitled = isUntitledClaudeTabLabel(title);
+    const mentionsClaude = /\bclaude\b|\banthropic\b/i.test(hay);
+
+    // Exclude generic toolbar noise unless it's explicitly a Claude/Untitled tab
+    if (!untitled && !mentionsClaude && isNoiseUiLabel(title, el)) continue;
+
+    const key = `${title.toLowerCase()}@${Math.round(el.x)}@${Math.round(el.y)}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+
+    const active = Boolean(
+      el.selected === true ||
+        el.value === '1' ||
+        el.value === 1 ||
+        el.value === true ||
+        /\bactive\b/i.test(String(el.description || '')),
+    );
+
+    rawTabs.push({
+      title,
+      untitled,
+      mentionsClaude,
+      active,
+      x: el.x,
+      y: el.y,
+      width: el.width,
+      height: el.height,
+      el,
+    });
+  }
+
+  // Only treat non-Claude-named tabs (e.g. "Chapter 1 real stages") as Claude tabs when
+  // the window is targeting Claude panel or has at least one Claude tab / Claude UI signal.
+  const hasClaudeContext =
+    activePanel === 'claude' ||
+    rawTabs.some((t) => t.mentionsClaude || t.untitled) ||
+    /\bclaude\b/i.test(String(ui?.windowTitle || '')) ||
+    els.some((e) => /\b(new session|session history|claude code)\b/i.test(elementAllText(e).join(' ')));
+
+  const claudeTabs = hasClaudeContext ? rawTabs : rawTabs.filter((t) => t.mentionsClaude);
+
+  // If no tab explicitly reported selected/active, infer from windowTitle prefix ("<Tab Title> — <workspace>")
+  if (claudeTabs.length > 0 && !claudeTabs.some((t) => t.active) && ui?.windowTitle) {
+    const winPrefix = normalizeForMatch(String(ui.windowTitle).split(/\s+[—–-]\s+/)[0] || '').replace(/…$/, '');
+    if (winPrefix) {
+      const matched = claudeTabs.find((t) => {
+        const tn = normalizeForMatch(t.title);
+        return tn === winPrefix || tn.startsWith(winPrefix) || winPrefix.startsWith(tn);
+      });
+      if (matched) matched.active = true;
+    }
+  }
+
+  return claudeTabs;
+}
+
 function isInsideWindow(el, ui) {
   if (!ui?.windowWidth || !ui?.windowHeight) return true;
   const cx = el.x + el.width * 0.5;
@@ -708,33 +1176,157 @@ export function createMacDeps() {
         8000,
       );
     },
-    async mouseClick(x, y) {
-      await execFileAsync(path.join(scriptsMacDir, 'mouse-click.sh'), [String(Math.round(x)), String(Math.round(y))], {
-        timeout: 5000,
-      });
-      return { clicked: true, method: 'mouse_click', x, y };
-    },
-    async typeText(text, pressEnter = true) {
-      if (helperBin) {
-        const args = pressEnter ? ['type', text, '--enter'] : ['type', text];
-        await execFileAsync(helperBin, args, { timeout: 8000 });
-        return { typed: true };
+    async mouseClick(x, y, target) {
+      const pid = target?.pid;
+      const winId = target?.windowId;
+      if (!pid || !winId) {
+        return {
+          clicked: false,
+          refused: true,
+          reason: 'missing_target_window',
+          error: 'Refused mouse-click: target pid and windowId are required',
+        };
       }
-      await execFileAsync(
-        path.join(scriptsMacDir, 'type-text.sh'),
-        pressEnter ? [text, '--enter'] : [text],
-        { timeout: 8000 },
-      );
-      return { typed: true };
+      try {
+        const res = await runJson(
+          path.join(scriptsMacDir, 'mouse-click.sh'),
+          [String(Math.round(x)), String(Math.round(y)), '--pid', String(pid), '--window', String(winId)],
+          5000,
+        );
+        if (res && (res.refused === true || res.ok === false)) {
+          return { clicked: false, refused: true, reason: res.reason || 'click_refused', error: res.error, x, y };
+        }
+        return { clicked: true, method: 'mouse_click', x, y };
+      } catch (err) {
+        return {
+          clicked: false,
+          refused: true,
+          reason: 'click_failed',
+          error: err instanceof Error ? err.message : String(err),
+          x,
+          y,
+        };
+      }
     },
-    async hotkey(combo) {
-      await execFileAsync(path.join(scriptsMacDir, 'hotkey.sh'), [combo], { timeout: 5000 });
-      return { sent: true };
+    async typeText(text, pressEnter = true, target) {
+      const pid = target?.pid;
+      const winId = target?.windowId;
+      if (!pid || !winId) {
+        return {
+          typed: false,
+          refused: true,
+          reason: 'missing_target_window',
+          error: 'Refused type-text: target pid and windowId are required',
+        };
+      }
+      const cmd = helperBin || path.join(scriptsMacDir, 'type-text.sh');
+      const args = helperBin
+        ? ['type', '--pid', String(pid), '--window', String(winId), ...(pressEnter ? ['--enter'] : []), '--', text]
+        : ['--pid', String(pid), '--window', String(winId), ...(pressEnter ? ['--enter'] : []), '--', text];
+      try {
+        const res = await runJson(cmd, args, 8000);
+        if (res && (res.refused === true || res.ok === false)) {
+          return { typed: false, refused: true, reason: res.reason || 'type_refused', error: res.error };
+        }
+        return { typed: true };
+      } catch (err) {
+        return {
+          typed: false,
+          refused: true,
+          reason: 'type_failed',
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    async hotkey(combo, target) {
+      const pid = target?.pid;
+      const winId = target?.windowId;
+      if (!pid || !winId) {
+        return {
+          sent: false,
+          refused: true,
+          reason: 'missing_target_window',
+          error: 'Refused hotkey: target pid and windowId are required',
+        };
+      }
+      try {
+        const res = await runJson(
+          path.join(scriptsMacDir, 'hotkey.sh'),
+          ['--pid', String(pid), '--window', String(winId), '--', combo],
+          5000,
+        );
+        if (res && (res.refused === true || res.ok === false || res.sent === false)) {
+          return { sent: false, refused: true, reason: res.reason || 'hotkey_refused', error: res.error };
+        }
+        return { sent: true };
+      } catch (err) {
+        return {
+          sent: false,
+          refused: true,
+          reason: 'hotkey_failed',
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    async pasteMedia(filePath, target) {
+      const pid = target?.pid;
+      const winId = target?.windowId;
+      if (!pid || !winId) {
+        return {
+          pasted: false,
+          refused: true,
+          reason: 'missing_target_window',
+          error: 'Refused paste-media: target pid and windowId are required',
+          path: filePath,
+        };
+      }
+      if (!helperBin) {
+        return {
+          pasted: false,
+          refused: true,
+          reason: 'helper_missing',
+          error: 'steward-helper binary not compiled; refusing blind paste fallback',
+          path: filePath,
+        };
+      }
+      try {
+        const res = await runJson(
+          helperBin,
+          ['paste-media', '--pid', String(pid), '--window', String(winId), '--', filePath],
+          10000,
+        );
+        if (res && (res.refused === true || res.ok === false || res.pasted === false)) {
+          return {
+            pasted: false,
+            refused: res.refused !== false,
+            reason: res.reason || 'paste_refused',
+            error: res.error,
+            path: filePath,
+          };
+        }
+        return res;
+      } catch (err) {
+        return {
+          pasted: false,
+          refused: true,
+          reason: 'paste_failed',
+          error: err instanceof Error ? err.message : String(err),
+          path: filePath,
+        };
+      }
     },
     async readText(pid, app, windowId) {
       if (helperBin) {
         const ax = await runJson(helperBin, ['read-ax', String(pid), windowId || ''], 8000);
-        return { source: 'accessibility', text: ax.text || '', focusedTitle: ax.focusedTitle || '', trusted: ax.trusted !== false };
+        return {
+          source: ax.error ? 'none' : 'accessibility',
+          text: ax.text || '',
+          focusedTitle: ax.focusedTitle || '',
+          windowId: ax.windowId || windowId || undefined,
+          matchedWindow: ax.matchedWindow,
+          trusted: ax.trusted !== false,
+          error: ax.error || undefined,
+        };
       }
       return runJson(path.join(scriptsMacDir, 'read-window.sh'), [String(pid), app, windowId || '', '--no-ocr'], 8000);
     },
@@ -742,26 +1334,51 @@ export function createMacDeps() {
 }
 
 async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
+  const target = { pid, windowId };
   // Fast path: match directly against the already-inspected live AX tree of THIS exact window
   // and click its exact center via CGEvent (instant & reliable on React/Radix/Base-UI Electron buttons!).
   if (cachedUi?.elements?.length) {
     for (const spec of specs) {
       const hits = findMatchingElement(cachedUi, spec);
       if (hits.length > 0) {
-        const target = spec.preferLast ? hits[hits.length - 1] : hits[0];
-        if (typeof target.x === 'number' && typeof target.y === 'number' && target.width > 0 && target.height > 0) {
-          const cx = target.x + target.width * 0.5;
-          const cy = target.y + target.height * 0.5;
+        const targetEl = spec.preferLast ? hits[hits.length - 1] : hits[0];
+        if (typeof targetEl.x === 'number' && typeof targetEl.y === 'number' && targetEl.width > 0 && targetEl.height > 0) {
+          const cx = targetEl.x + targetEl.width * 0.5;
+          const cy = targetEl.y + targetEl.height * 0.5;
           // Prefer AX element click if mocked/non-coordinate test overrides clickElement, otherwise direct click
           if (deps.preferClickElement) {
             const axRes = await deps.clickElement(pid, windowId, spec).catch(() => ({ clicked: false }));
             if (axRes?.clicked) return axRes;
           }
-          const mRes = await deps.mouseClick(cx, cy).catch(() => ({ clicked: false }));
+          if (typeof deps.verifyFocus === 'function') {
+            const fv = await deps.verifyFocus(pid, windowId).catch(() => ({ focused: false, verified: false, reason: 'verify_focus_failed' }));
+            if (fv?.verified === false || fv?.focused === false || fv?.onCurrentSpace === false) {
+              return {
+                clicked: false,
+                refused: true,
+                reason: fv?.reason || 'focus_lost_before_click',
+                focus: fv,
+              };
+            }
+          }
+          const mRes = await deps.mouseClick(cx, cy, target).catch((err) => ({
+            clicked: false,
+            refused: true,
+            reason: 'click_failed',
+            error: err instanceof Error ? err.message : String(err),
+          }));
+          if (mRes?.refused) {
+            return {
+              clicked: false,
+              refused: true,
+              reason: mRes.reason || 'click_refused',
+              error: mRes.error,
+            };
+          }
           if (mRes?.clicked) {
             return {
               clicked: true,
-              label: elementLabel(target),
+              label: elementLabel(targetEl),
               method: 'ax_bounds_click',
               x: cx,
               y: cy,
@@ -774,6 +1391,13 @@ async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
 
   for (const spec of specs) {
     const res = await deps.clickElement(pid, windowId, spec).catch(() => ({ clicked: false }));
+    if (res?.method === 'refused') {
+      return {
+        clicked: false,
+        refused: true,
+        reason: res.reason || 'click_refused',
+      };
+    }
     if (res?.clicked) return res;
   }
   return { clicked: false };
@@ -784,7 +1408,22 @@ async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
  */
 export async function runIdeAction(params, injectedDeps) {
   const deps = injectedDeps || createMacDeps();
-  const { action, agentKind, pid, app, windowId, bundleId = '', panel: requestedPanel = 'auto', chatTitle = '', chatIndex, message = '' } = params;
+  const {
+    action,
+    agentKind,
+    pid,
+    app,
+    windowId,
+    bundleId = '',
+    panel: requestedPanel = 'auto',
+    chatTitle = '',
+    chatIndex,
+    message = '',
+    mediaPaths = [],
+    allowUntitledTab = false,
+    newChat = false,
+  } = params;
+  const allowUntitled = Boolean(allowUntitledTab || newChat);
 
   const adapter = resolveAdapter(agentKind, app, bundleId);
   if (!adapter) {
@@ -801,18 +1440,73 @@ export async function runIdeAction(params, injectedDeps) {
 
   // Read-only reply fetch does NOT need to steal focus unless needed
   if (action === 'read-reply') {
-    const read = await deps.readText(pid, app, windowId).catch(() => ({ text: '', trusted: false }));
-    const ui = await deps.inspectUI(pid, windowId, false).catch(() => ({ trusted: false, elements: [] }));
-    const activeTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(ui) : '';
+    const read = await deps.readText(pid, app, windowId).catch((err) => ({
+      text: '',
+      trusted: false,
+      error: err instanceof Error ? err.message : 'read_failed',
+    }));
+    const ui = await deps.inspectUI(pid, windowId, true).catch((err) => ({
+      trusted: false,
+      elements: [],
+      error: err instanceof Error ? err.message : 'inspect_failed',
+    }));
+    const windowMismatchErr =
+      (read?.error && read.matchedWindow === false ? read.error : null) ||
+      (ui?.error && ui.matchedWindow === false ? ui.error : null) ||
+      (read?.error && !read.text ? read.error : null);
+    if (windowMismatchErr) {
+      return {
+        ok: false,
+        verified: false,
+        action,
+        adapter: adapter.id,
+        windowId,
+        app,
+        replyText: '',
+        reason: windowMismatchErr,
+        error: `Could not read ${app} (${windowId || `pid ${pid}`}): ${windowMismatchErr}`,
+      };
+    }
+    const activePanel = adapter.detectPanel ? adapter.detectPanel(ui, requestedPanel) : undefined;
+    const claudeTabs = adapter.id === 'vscode' ? detectVscodeClaudeTabs(ui, activePanel) : [];
+    const activeTab = claudeTabs.find((t) => t.active) || null;
+    const activeTitle = activeTab?.title || (adapter.getActiveChatTitle ? adapter.getActiveChatTitle(ui) : '');
+    const composer = findChatComposerElement(ui, adapter.composerLabels);
+    const chat = extractChatContent(read.text || '', ui, adapter, {
+      excludeComposerValue: composer?.value,
+    });
+
+    if (!chat.hasChatContent) {
+      const hasRawChrome = Boolean((read.text || '').trim());
+      return {
+        ok: false,
+        verified: false,
+        action,
+        adapter: adapter.id,
+        panel: activePanel,
+        windowId,
+        app,
+        selectedChat: activeTitle || undefined,
+        ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
+        replyText: '',
+        reason: hasRawChrome ? 'chrome_only_no_chat_content' : 'no_chat_content',
+        error: hasRawChrome
+          ? `Could not read chat content from ${app} (${windowId || `pid ${pid}`}): Accessibility returned only window chrome (sidebar/status bar/toolbar) with no visible chat messages.`
+          : `Could not read chat content from ${app} (${windowId || `pid ${pid}`}): no visible chat messages found.`,
+      };
+    }
+
     return {
       ok: true,
-      verified: Boolean(read.text || ui.trusted),
+      verified: true,
       action,
       adapter: adapter.id,
+      panel: activePanel,
       windowId,
       app,
       selectedChat: activeTitle || undefined,
-      replyText: read.text || '',
+      ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
+      replyText: chat.text,
       detail: activeTitle ? `Active chat: ${activeTitle}` : 'Read latest window output',
     };
   }
@@ -838,6 +1532,18 @@ export async function runIdeAction(params, injectedDeps) {
 
   // Step 2: Inspect live Accessibility tree of THAT exact window
   let beforeUi = await deps.inspectUI(pid, windowId, true).catch(() => ({ trusted: false, elements: [] }));
+  if (beforeUi.error || beforeUi.matchedWindow === false) {
+    return {
+      ok: false,
+      verified: false,
+      action,
+      adapter: adapter.id,
+      windowId,
+      app,
+      focus,
+      error: `Could not inspect ${adapter.displayName} (${windowId || `pid ${pid}`}): ${beforeUi.error || 'window_not_matched'}.`,
+    };
+  }
   if (beforeUi.trusted === false) {
     return {
       ok: false,
@@ -855,6 +1561,41 @@ export async function runIdeAction(params, injectedDeps) {
   const newChatSpecs = adapter.newChatSpecsFor ? adapter.newChatSpecsFor(activePanel) : adapter.newChatSpecs;
   const historySpecs = adapter.historySpecsFor ? adapter.historySpecsFor(activePanel) : adapter.historySpecs;
   const ensurePanelSpecs = adapter.ensurePanelSpecsFor ? adapter.ensurePanelSpecsFor(activePanel) : adapter.ensurePanelSpecs || [];
+  const inputTarget = { pid, windowId };
+
+  const makeRefusal = (stepLabel, detail, focusInfo = focus) => ({
+    ok: false,
+    verified: false,
+    refused: true,
+    ...(action === 'send-message' ? { delivered: false } : {}),
+    action,
+    adapter: adapter.id,
+    panel: activePanel,
+    windowId,
+    app,
+    focus: focusInfo,
+    error: detail || `Refused ${stepLabel}: target ${app} (${windowId || `pid ${pid}`}) is not frontmost and visible on screen.`,
+  });
+
+  const assertFocusBeforeInput = async (stepLabel) => {
+    if (typeof deps.verifyFocus !== 'function') return null;
+    const fv = await deps.verifyFocus(pid, windowId).catch((err) => ({
+      focused: false,
+      verified: false,
+      onCurrentSpace: false,
+      reason: err instanceof Error ? err.message : 'verify_focus_failed',
+    }));
+    if (fv?.verified === false || fv?.focused === false || fv?.onCurrentSpace === false) {
+      const reason = fv?.reason || (fv?.onCurrentSpace === false ? 'window_on_other_space' : 'focus_lost');
+      const frontDesc = fv?.frontmostApp ? ` (frontmost is ${fv.frontmostApp})` : '';
+      return makeRefusal(
+        stepLabel,
+        `Refused ${stepLabel}: focus left ${app} (${windowId || `pid ${pid}`}) before input (${reason})${frontDesc}.`,
+        fv,
+      );
+    }
+    return null;
+  };
 
   // If the AI chat panel is collapsed/hidden, try opening it first inside this exact window.
   // Never toggle the panel closed if an open sidebar/history view (e.g. Close Sidebar / Conversations) is already visible!
@@ -880,8 +1621,20 @@ export async function runIdeAction(params, injectedDeps) {
     const beforeTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(beforeUi) : '';
     const beforeRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
     const beforeComposer = findChatComposerElement(beforeUi, adapter.composerLabels);
+    const beforeChat = extractChatContent(beforeRead.text || '', beforeUi, adapter, {
+      excludeComposerValue: beforeComposer?.value,
+    });
+    const beforeTabs = adapter.id === 'vscode' ? detectVscodeClaudeTabs(beforeUi, activePanel) : [];
+    const beforeActiveTab = beforeTabs.find((t) => t.active) || null;
 
     let clickRes = await tryClickSpecs(deps, pid, windowId, newChatSpecs, beforeUi);
+    if (clickRes.refused) {
+      return makeRefusal(
+        'clicking New Chat',
+        clickRes.error || `Refused clicking New Chat: target ${app} lost focus (${clickRes.reason || 'focus_lost'}).`,
+        clickRes.focus || focus,
+      );
+    }
     if (!clickRes.clicked) {
       return {
         ok: false,
@@ -905,32 +1658,55 @@ export async function runIdeAction(params, injectedDeps) {
 
     const checkNewChatVerified = () => {
       const focusOk = postFocus?.verified !== false && postFocus?.focused !== false;
+      const afterChat = extractChatContent(afterRead.text || '', afterUi, adapter, {
+        excludeComposerValue: afterComposer?.value,
+      });
+      const afterTabs = adapter.id === 'vscode' ? detectVscodeClaudeTabs(afterUi, activePanel) : [];
+      const afterActiveTab = afterTabs.find((t) => t.active) || null;
+      const newTabOpened = Boolean(
+        adapter.id === 'vscode' &&
+          (afterTabs.length > beforeTabs.length ||
+            (afterActiveTab?.untitled && !beforeActiveTab?.untitled)),
+      );
+
       const hadNamedChat = Boolean(
         beforeTitle && !/^(new\s+(chat|session|conversation|thread)|claude code|codex|cursor|conductor)$/i.test(beforeTitle),
       );
       const titleChanged = Boolean(beforeTitle && afterTitle !== beforeTitle);
-      const beforeLen = (beforeRead.text || '').trim().length;
-      const afterLen = (afterRead.text || '').trim().length;
-      // Only treat text change as clearing a chat when it substantially changed (not merely closing a small popover!)
+      const beforeLen = beforeChat.text.trim().length;
+      const afterLen = afterChat.text.trim().length;
+      // Only treat text change as clearing a chat when real chat content (excluding chrome!) substantially cleared
       const chatClearedOrReplaced = beforeLen > 120 && (afterLen < beforeLen * 0.5 || afterLen < 80);
-      const textChanged = Boolean(beforeRead.text && afterRead.text !== beforeRead.text);
+      const textChanged = Boolean(beforeChat.hasChatContent && afterChat.text !== beforeChat.text);
       const composerReady = Boolean(afterComposer && (!afterComposer.value || afterComposer.value.trim() === ''));
       const composerChanged = Boolean(beforeComposer?.value && afterComposer && afterComposer.value !== beforeComposer.value);
 
+      // Ground-truth: if the screen genuinely transitioned to a new chat (title/tab/transcript cleared),
+      // do not falsely report failure just because another app grabbed focus after the click!
       if (hadNamedChat) {
-        // Strict: if a named conversation was open, it MUST no longer show that exact same chat title (or its transcript cleared)!
-        return { focusOk, verified: focusOk && (titleChanged || chatClearedOrReplaced), titleChanged };
+        return { focusOk, verified: titleChanged || chatClearedOrReplaced || newTabOpened, titleChanged };
       }
       if (beforeLen > 80) {
-        return { focusOk, verified: focusOk && (titleChanged || textChanged || composerChanged), titleChanged };
+        return { focusOk, verified: titleChanged || textChanged || composerChanged || newTabOpened, titleChanged };
       }
-      return { focusOk, verified: focusOk && (titleChanged || textChanged || composerChanged || composerReady), titleChanged };
+      return {
+        focusOk,
+        verified: newTabOpened || titleChanged || textChanged || composerChanged || (focusOk && composerReady),
+        titleChanged,
+      };
     };
 
     let check = checkNewChatVerified();
     // If a popover/history dropdown was open, the first click only dismissed the popover — click New Chat once more!
     if (!check.verified && check.focusOk) {
       const retryClick = await tryClickSpecs(deps, pid, windowId, newChatSpecs, afterUi);
+      if (retryClick.refused) {
+        return makeRefusal(
+          'retrying New Chat',
+          retryClick.error || `Refused retrying New Chat: target ${app} lost focus (${retryClick.reason || 'focus_lost'}).`,
+          retryClick.focus || postFocus,
+        );
+      }
       if (retryClick.clicked) {
         clickRes = retryClick;
         await deps.sleep(550);
@@ -1184,12 +1960,14 @@ export async function runIdeAction(params, injectedDeps) {
         if (axRes?.clicked) return axRes;
       }
       if (targetItem && typeof targetItem.x === 'number' && typeof targetItem.y === 'number') {
+        const focusRefusal = await assertFocusBeforeInput('clicking chat row');
+        if (focusRefusal) return { clicked: false, refused: true, refusalResponse: focusRefusal };
         // Click slightly toward the left side of the row text (avoiding right-side hover Archive/More buttons!)
         const safeX =
           targetItem.width && targetItem.width > 120
             ? Math.round(targetItem.x - targetItem.width * 0.22)
             : targetItem.x;
-        const mRes = await deps.mouseClick(safeX, targetItem.y);
+        const mRes = await deps.mouseClick(safeX, targetItem.y, inputTarget);
         return { ...mRes, label: targetItem.title };
       }
       if (wantedTitle) {
@@ -1207,6 +1985,13 @@ export async function runIdeAction(params, injectedDeps) {
     // for popover buttons (e.g. VS Code Claude session list), mouseClick at row coords works instantly.
     const preferAxFirst = targetItem?.role === 'AXLink';
     clickRes = await clickTargetChat(preferAxFirst);
+
+    if (clickRes?.refused) {
+      return (
+        clickRes.refusalResponse ||
+        makeRefusal('switching chat', clickRes.error || `Refused clicking chat: focus left ${app}.`)
+      );
+    }
 
     if (!clickRes.clicked) {
       return {
@@ -1267,12 +2052,21 @@ export async function runIdeAction(params, injectedDeps) {
         (e) => e.role === 'AXButton' && /^close sidebar$/i.test(elementLabel(e)),
       );
       if (closeSidebarBtn) {
-        await deps.mouseClick(closeSidebarBtn.x + closeSidebarBtn.width * 0.5, closeSidebarBtn.y + closeSidebarBtn.height * 0.5).catch(() => undefined);
-        await deps.sleep(350);
-        afterUi = await deps.inspectUI(pid, windowId, true).catch(() => afterUi);
-        afterTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(afterUi) : '';
-        afterRead = await deps.readText(pid, app, windowId).catch(() => afterRead);
-        sw = checkSwitched();
+        const sidebarRefusal = await assertFocusBeforeInput('closing sidebar');
+        if (!sidebarRefusal) {
+          await deps
+            .mouseClick(
+              closeSidebarBtn.x + closeSidebarBtn.width * 0.5,
+              closeSidebarBtn.y + closeSidebarBtn.height * 0.5,
+              inputTarget,
+            )
+            .catch(() => undefined);
+          await deps.sleep(350);
+          afterUi = await deps.inspectUI(pid, windowId, true).catch(() => afterUi);
+          afterTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(afterUi) : '';
+          afterRead = await deps.readText(pid, app, windowId).catch(() => afterRead);
+          sw = checkSwitched();
+        }
       }
     }
 
@@ -1311,7 +2105,10 @@ export async function runIdeAction(params, injectedDeps) {
   // === ACTION: SEND MESSAGE ===
   if (action === 'send-message') {
     const cleanMsg = String(message || '').trim();
-    if (!cleanMsg) {
+    const validMediaPaths = Array.isArray(mediaPaths)
+      ? mediaPaths.filter((p) => typeof p === 'string' && p.trim().length > 0 && fs.existsSync(p.trim())).map((p) => p.trim())
+      : [];
+    if (!cleanMsg && validMediaPaths.length === 0) {
       return {
         ok: false,
         verified: false,
@@ -1321,76 +2118,452 @@ export async function runIdeAction(params, injectedDeps) {
         windowId,
         app,
         focus,
-        error: 'Message text is required.',
+        error: 'Message text or media attachment is required.',
       };
     }
 
-    const beforeRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
+    let beforeRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
+    let initialComposer = findChatComposerElement(beforeUi, adapter.composerLabels);
+    let beforeChat = extractChatContent(beforeRead.text || '', beforeUi, adapter, {
+      excludeComposerValue: initialComposer?.value,
+    });
+
+    // Multi-tab Claude routing in VS Code: never silently paste into an empty Untitled tab when real chat tabs exist.
+    let claudeTabs = adapter.id === 'vscode' ? detectVscodeClaudeTabs(beforeUi, activePanel) : [];
+    let activeTab = claudeTabs.find((t) => t.active) || null;
+    let switchedFromTab = '';
+    const requestedChatTitle = normalizeLabel(chatTitle);
+
+    const activateClaudeTab = async (targetTab) => {
+      const preTabRefusal = await assertFocusBeforeInput(`switching to Claude tab "${targetTab.title}"`);
+      if (preTabRefusal) return { switched: false, refusal: preTabRefusal };
+      // Click safely on the left side of the tab title (avoiding the right-side close '×' button)
+      const safeTabX = targetTab.x + Math.min(targetTab.width * 0.35, Math.max(16, targetTab.width - 34));
+      const safeTabY = targetTab.y + targetTab.height * 0.5;
+      const tabClickRes = await deps.mouseClick(safeTabX, safeTabY, inputTarget);
+      if (tabClickRes?.refused || tabClickRes?.clicked === false) {
+        return {
+          switched: false,
+          refusal: makeRefusal(
+            `switching to Claude tab "${targetTab.title}"`,
+            tabClickRes?.error || `Refused clicking Claude tab "${targetTab.title}" in ${app}.`,
+          ),
+        };
+      }
+      await deps.sleep(350);
+      const refreshedUi = await deps.inspectUI(pid, windowId, true).catch(() => beforeUi);
+      const refreshedTabs = detectVscodeClaudeTabs(refreshedUi, activePanel);
+      const refreshedActive = refreshedTabs.find((t) => t.active) || null;
+      const targetNorm = normalizeForMatch(targetTab.title);
+      const headerTitle = normalizeForMatch(adapter.getActiveChatTitle ? adapter.getActiveChatTitle(refreshedUi) : '');
+      const winPrefix = normalizeForMatch(String(refreshedUi?.windowTitle || '').split(/\s+[—–-]\s+/)[0] || '').replace(
+        /…$/,
+        '',
+      );
+      const matchesTarget = (candidate) =>
+        Boolean(candidate) && (candidate === targetNorm || candidate.includes(targetNorm) || targetNorm.includes(candidate));
+      const switched = Boolean(
+        (refreshedActive && matchesTarget(normalizeForMatch(refreshedActive.title))) ||
+          matchesTarget(headerTitle) ||
+          matchesTarget(winPrefix),
+      );
+      if (switched) {
+        beforeUi = refreshedUi;
+        beforeRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
+        initialComposer = findChatComposerElement(beforeUi, adapter.composerLabels);
+        beforeChat = extractChatContent(beforeRead.text || '', beforeUi, adapter, {
+          excludeComposerValue: initialComposer?.value,
+        });
+        claudeTabs = refreshedTabs;
+        activeTab = refreshedActive || targetTab;
+      }
+      return { switched, refreshedTabs };
+    };
+
+    if (adapter.id === 'vscode' && claudeTabs.length > 0) {
+      if (requestedChatTitle) {
+        const reqLower = requestedChatTitle.toLowerCase();
+        const matchedTab =
+          claudeTabs.find((t) => t.title.toLowerCase() === reqLower) ||
+          claudeTabs.find((t) => t.title.toLowerCase().includes(reqLower) || reqLower.includes(t.title.toLowerCase()));
+        if (!matchedTab) {
+          return {
+            ok: false,
+            verified: false,
+            delivered: false,
+            action,
+            adapter: adapter.id,
+            panel: activePanel,
+            windowId,
+            app,
+            reason: 'requested_chat_not_found',
+            selectedChat: activeTab?.title || undefined,
+            availableChats: claudeTabs.map((t) => t.title),
+            focus,
+            error: `Could not find requested Claude tab "${requestedChatTitle}" in ${app}. Open Claude tabs: ${claudeTabs.map((t) => `"${t.title}"`).join(', ')}.`,
+          };
+        }
+        if (!matchedTab.active) {
+          const prevTitle = activeTab?.title || '';
+          const tabRes = await activateClaudeTab(matchedTab);
+          if (tabRes.refusal) return tabRes.refusal;
+          if (!tabRes.switched) {
+            return {
+              ok: false,
+              verified: false,
+              delivered: false,
+              action,
+              adapter: adapter.id,
+              panel: activePanel,
+              windowId,
+              app,
+              reason: 'tab_switch_failed',
+              selectedChat: prevTitle || undefined,
+              availableChats: claudeTabs.map((t) => t.title),
+              focus,
+              error: `Clicked Claude tab "${matchedTab.title}" in ${app}, but could not verify that it became active.`,
+            };
+          }
+          switchedFromTab = prevTitle;
+        }
+      } else if (!allowUntitled && activeTab?.untitled && !beforeChat.hasChatContent) {
+        const namedTabs = claudeTabs.filter((t) => !t.untitled);
+        if (namedTabs.length === 1) {
+          const prevTitle = activeTab.title;
+          const tabRes = await activateClaudeTab(namedTabs[0]);
+          if (tabRes.refusal) return tabRes.refusal;
+          if (!tabRes.switched) {
+            return {
+              ok: false,
+              verified: false,
+              delivered: false,
+              action,
+              adapter: adapter.id,
+              panel: activePanel,
+              windowId,
+              app,
+              reason: 'tab_switch_failed',
+              selectedChat: prevTitle,
+              availableChats: claudeTabs.map((t) => t.title),
+              focus,
+              error: `Active tab in ${app} is an empty Untitled tab ("${prevTitle}"). Tried switching to "${namedTabs[0].title}" but could not verify the switch; refused to paste into the empty Untitled tab.`,
+            };
+          }
+          switchedFromTab = prevTitle;
+        } else if (namedTabs.length > 1) {
+          return {
+            ok: false,
+            verified: false,
+            delivered: false,
+            action,
+            adapter: adapter.id,
+            panel: activePanel,
+            windowId,
+            app,
+            reason: 'ambiguous_claude_tabs',
+            selectedChat: activeTab.title,
+            availableChats: claudeTabs.map((t) => t.title),
+            focus,
+            error: `Active tab in ${app} is an empty Untitled tab ("${activeTab.title}"), and multiple named Claude tabs are open (${namedTabs.map((t) => `"${t.title}"`).join(', ')}). Refused to silently paste into the empty Untitled tab — pass --chat "<title>" to pick a tab or --new-chat to use the Untitled tab.`,
+          };
+        }
+      }
+    }
+
+    const selectedChatLabel =
+      activeTab?.title ||
+      (adapter.getActiveChatTitle ? adapter.getActiveChatTitle(beforeUi) : '') ||
+      (adapter.id === 'vscode' && beforeUi?.windowTitle
+        ? String(beforeUi.windowTitle).split(/\s+[—–-]\s+/)[0].trim()
+        : '');
+
+    const chatDetailSuffix = selectedChatLabel
+      ? ` (chat: "${selectedChatLabel}"${switchedFromTab ? `, switched from "${switchedFromTab}"` : ''})`
+      : '';
+
+    // Idempotency guard: if the message (or its first ~80 chars) is ALREADY in the target chat,
+    // do NOT resend — report already delivered!
+    if (cleanMsg && messageAlreadyInChat(beforeChat, cleanMsg)) {
+      return {
+        ok: true,
+        verified: true,
+        action,
+        adapter: adapter.id,
+        panel: activePanel,
+        windowId,
+        app,
+        delivered: true,
+        alreadyDelivered: true,
+        selectedChat: selectedChatLabel || undefined,
+        ...(switchedFromTab ? { switchedFromTab } : {}),
+        ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
+        method: 'already_in_chat',
+        replyText: beforeChat.text || '',
+        detail: `Message is already present in ${adapter.displayName}${chatDetailSuffix} — skipped resend (already delivered).`,
+        focus,
+      };
+    }
+
     const composer = findChatComposerElement(beforeUi, adapter.composerLabels);
     if (!composer) {
       return {
         ok: false,
         verified: false,
+        delivered: false,
         action,
         adapter: adapter.id,
         panel: activePanel,
         windowId,
         app,
+        reason: 'composer_not_found',
+        selectedChat: selectedChatLabel || undefined,
+        ...(switchedFromTab ? { switchedFromTab } : {}),
+        ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
         focus,
         error: `Could not locate ${adapter.displayName}'s chat input box inside "${beforeUi.windowTitle || app}".`,
       };
     }
 
-    // Focus the exact chat composer (never the code editor!)
+    // Focus the exact chat composer (never the code editor!) — re-check focus right before clicking!
+    const preClickRefusal = await assertFocusBeforeInput('clicking chat composer');
+    if (preClickRefusal) return preClickRefusal;
+
     const cx = composer.x + composer.width * 0.5;
     const cy = composer.y + composer.height * 0.5;
-    await deps.mouseClick(cx, cy);
+    const composerClickRes = await deps.mouseClick(cx, cy, inputTarget);
+    if (composerClickRes?.refused || composerClickRes?.clicked === false) {
+      return makeRefusal(
+        'clicking chat composer',
+        composerClickRes?.error || `Refused clicking chat composer in ${app} (${composerClickRes?.reason || 'focus_lost'}).`,
+      );
+    }
     await deps.sleep(140);
 
-    // Paste & press Enter
-    await deps.typeText(cleanMsg, true);
+    // Inject attached media files via target-guarded native clipboard paste before typing text
+    let pastedMediaCount = 0;
+    if (validMediaPaths.length > 0 && typeof deps.pasteMedia === 'function') {
+      for (const mp of validMediaPaths) {
+        const prePasteRefusal = await assertFocusBeforeInput('pasting media');
+        if (prePasteRefusal) return prePasteRefusal;
+        const pasteRes = await deps.pasteMedia(mp, inputTarget).catch((err) => ({
+          pasted: false,
+          refused: true,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+        if (pasteRes?.refused) {
+          return makeRefusal(
+            'pasting media',
+            pasteRes.error || `Refused pasting media into ${app} (${pasteRes.reason || 'focus_lost'}).`,
+          );
+        }
+        if (pasteRes?.pasted) pastedMediaCount += 1;
+        await deps.sleep(350);
+      }
+    }
+
+    // Anti-double-paste check: inspect whether the exact message (or a partial prefix from an interrupted
+    // previous attempt) is already sitting in the composer.
+    const existingComposerVal = normalizeForMatch(composer.value || '');
+    const normCleanMsg = normalizeForMatch(cleanMsg);
+    const alreadyInComposer = Boolean(cleanMsg && existingComposerVal && messageMatchesText(composer.value, cleanMsg));
+    const partialPrefixInComposer = Boolean(
+      cleanMsg &&
+        !alreadyInComposer &&
+        existingComposerVal.length >= 12 &&
+        normCleanMsg.startsWith(existingComposerVal) &&
+        existingComposerVal.length < normCleanMsg.length,
+    );
+
+    let sawMessageInComposer = alreadyInComposer;
+    let reusedComposerDraft = false;
+    let inputError = null;
+
+    // Paste text & press Enter (or submit existing composer draft / media-only) — re-check focus right before input!
+    if (cleanMsg) {
+      if (alreadyInComposer) {
+        // Message was already pasted in an earlier interrupted attempt — submit without pasting a duplicate!
+        reusedComposerDraft = true;
+        const preKeyRefusal = await assertFocusBeforeInput('submitting existing composer draft');
+        if (preKeyRefusal) return preKeyRefusal;
+        if (typeof deps.hotkey === 'function') {
+          const keyRes = await deps.hotkey('return', inputTarget).catch((err) => ({
+            sent: false,
+            refused: true,
+            reason: 'hotkey_failed',
+            error: err instanceof Error ? err.message : String(err),
+          }));
+          if (keyRes?.refused || keyRes?.sent === false) {
+            inputError = {
+              refused: Boolean(keyRes?.refused),
+              reason: keyRes?.reason || 'hotkey_failed',
+              error: keyRes?.error || `Refused pressing Return in ${app} (${keyRes?.reason || 'focus_lost'}).`,
+            };
+          }
+        }
+      } else {
+        const preTypeRefusal = await assertFocusBeforeInput('typing message');
+        if (preTypeRefusal) return preTypeRefusal;
+        // If a partial paste from an interrupted send is sitting in the composer, select all first so we replace it cleanly
+        if (partialPrefixInComposer && typeof deps.hotkey === 'function') {
+          await deps.hotkey('cmd+a', inputTarget).catch(() => undefined);
+          await deps.sleep(80);
+        }
+        const typeRes = await deps.typeText(cleanMsg, true, inputTarget).catch((err) => ({
+          typed: false,
+          refused: true,
+          reason: 'type_failed',
+          error: err instanceof Error ? err.message : String(err),
+        }));
+        if (typeRes?.refused || typeRes?.typed === false) {
+          // Do NOT blindly report failure yet — focus may have been stolen AFTER Cmd+V or AFTER Enter!
+          // Record the error and fall through to ground-truth screen inspection below.
+          inputError = {
+            refused: Boolean(typeRes?.refused),
+            reason: typeRes?.reason || 'type_failed',
+            error: typeRes?.error || `Typing message into ${app} reported failure (${typeRes?.reason || 'focus_lost'}).`,
+          };
+        }
+      }
+    } else if (pastedMediaCount > 0) {
+      if (typeof deps.hotkey === 'function') {
+        const preKeyRefusal = await assertFocusBeforeInput('pressing Return');
+        if (preKeyRefusal) return preKeyRefusal;
+        const keyRes = await deps.hotkey('return', inputTarget).catch((err) => ({
+          sent: false,
+          refused: true,
+          reason: 'hotkey_failed',
+          error: err instanceof Error ? err.message : String(err),
+        }));
+        if (keyRes?.refused || keyRes?.sent === false) {
+          inputError = {
+            refused: Boolean(keyRes?.refused),
+            reason: keyRes?.reason || 'hotkey_failed',
+            error: keyRes?.error || `Refused pressing Return in ${app} (${keyRes?.reason || 'focus_lost'}).`,
+          };
+        }
+      }
+    }
     await deps.sleep(450);
 
-    // Check if the message is still sitting unsent inside the composer — if so, click the app's Send button!
+    // Read ground-truth screen state BEFORE deciding whether to click Send button (prevents double-submit!)
     let afterUi = await deps.inspectUI(pid, windowId, true).catch(() => ({ elements: [] }));
     let afterComposer = findChatComposerElement(afterUi, adapter.composerLabels);
-    const snippet = cleanMsg.slice(0, 24).toLowerCase();
-    const stillInComposer = Boolean(
-      afterComposer?.value && afterComposer.value.toLowerCase().includes(snippet),
-    );
+    let postFocus = await deps.verifyFocus(pid, windowId).catch(() => focus);
+    let afterRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
+
+    const evaluateDelivery = () => {
+      const focusStillGood = postFocus?.verified !== false && postFocus?.focused !== false;
+      const composerStillHasMessage = Boolean(
+        cleanMsg && afterComposer?.value && messageMatchesText(afterComposer.value, cleanMsg),
+      );
+      const afterChat = extractChatContent(afterRead.text || '', afterUi, adapter, {
+        excludeComposerValue: afterComposer?.value,
+      });
+      const seenInChat = Boolean(
+        cleanMsg && !composerStillHasMessage && messageNewlyAppearedInChat(beforeChat, afterChat, cleanMsg),
+      );
+      const composerEmptiedAfterSend = Boolean(
+        sawMessageInComposer &&
+          afterComposer &&
+          !composerStillHasMessage &&
+          normalizeLabel(afterComposer.value || '').length === 0,
+      );
+      const newUserMessageAppeared = hasNewNonChromeChatLines(beforeChat, afterChat);
+      const queuedIndicatorAppeared = hasNewQueuedIndicator(
+        beforeUi,
+        beforeRead.text || '',
+        afterUi,
+        afterRead.text || '',
+      );
+      // Ground-truth delivery: if the sent message actually appeared in the target chat (or composer
+      // clearly emptied after send AND a new user message / queued indicator appeared), it WAS delivered —
+      // even if another app grabbed focus after Enter!
+      const delivered = cleanMsg
+        ? !composerStillHasMessage &&
+          (seenInChat ||
+            (composerEmptiedAfterSend && (newUserMessageAppeared || queuedIndicatorAppeared)) ||
+            (queuedIndicatorAppeared && focusStillGood))
+        : focusStillGood && pastedMediaCount > 0 && (newUserMessageAppeared || queuedIndicatorAppeared || Boolean(sendButtonUsed));
+      return {
+        focusStillGood,
+        composerStillHasMessage,
+        afterChat,
+        seenInChat,
+        composerEmptiedAfterSend,
+        newUserMessageAppeared,
+        queuedIndicatorAppeared,
+        delivered,
+      };
+    };
+
     let sendButtonUsed = '';
-    if (stillInComposer && adapter.sendButtonSpecs?.length) {
+    let evalRes = evaluateDelivery();
+    if (evalRes.composerStillHasMessage) {
+      sawMessageInComposer = true;
+    }
+
+    // Only click the Send button if the message is STILL sitting unsent in the composer AND has NOT
+    // already appeared in the chat (prevents double-Enter / double-Send!).
+    if (
+      !evalRes.delivered &&
+      evalRes.focusStillGood &&
+      (evalRes.composerStillHasMessage || (!cleanMsg && pastedMediaCount > 0)) &&
+      adapter.sendButtonSpecs?.length
+    ) {
       const sendClick = await tryClickSpecs(deps, pid, windowId, adapter.sendButtonSpecs, afterUi);
       if (sendClick.clicked) {
         sendButtonUsed = sendClick.label || 'Send message';
         await deps.sleep(450);
+        postFocus = await deps.verifyFocus(pid, windowId).catch(() => postFocus);
         afterUi = await deps.inspectUI(pid, windowId, true).catch(() => afterUi);
         afterComposer = findChatComposerElement(afterUi, adapter.composerLabels);
+        afterRead = await deps.readText(pid, app, windowId).catch(() => afterRead);
+        evalRes = evaluateDelivery();
       }
     }
 
-    const postFocus = await deps.verifyFocus(pid, windowId).catch(() => focus);
-    const afterRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
-    const focusStillGood = postFocus?.verified !== false && postFocus?.focused !== false;
+    // Allow brief settle checks for slow Electron rendering or queued messages when not stuck in composer
+    const settleWaits = evalRes.focusStillGood && !inputError ? [450, 650] : [350];
+    for (const waitMs of settleWaits) {
+      if (evalRes.delivered || evalRes.composerStillHasMessage) break;
+      await deps.sleep(waitMs);
+      postFocus = await deps.verifyFocus(pid, windowId).catch(() => postFocus);
+      afterUi = await deps.inspectUI(pid, windowId, true).catch(() => afterUi);
+      afterComposer = findChatComposerElement(afterUi, adapter.composerLabels);
+      afterRead = await deps.readText(pid, app, windowId).catch(() => afterRead);
+      evalRes = evaluateDelivery();
+    }
 
-    const composerStillHasMessage = Boolean(
-      afterComposer?.value && afterComposer.value.toLowerCase().includes(snippet),
-    );
-    const appearedInTranscript = Boolean(afterRead.text && afterRead.text.toLowerCase().includes(snippet));
-    const textChanged = Boolean(afterRead.text && afterRead.text !== beforeRead.text);
-    const stopButtonVisible = (afterUi.elements || []).some((e) => {
-      if (e.role !== 'AXButton') return false;
-      const hay = elementAllText(e).join(' ');
-      return (adapter.stopButtonLabels || []).some((lbl) => hay.includes(lbl));
-    });
-    const composerCleared = Boolean(afterComposer && (!afterComposer.value || !composerStillHasMessage));
+    if (!evalRes.delivered) {
+      let reason = 'message_not_seen_in_chat';
+      let errorMsg = `Sent text was not seen in ${adapter.displayName}'s chat transcript after paste+Enter (composer remained empty; input may not have landed in the chat).`;
+      let partialPaste = false;
+      let refused = false;
 
-    const delivered =
-      focusStillGood &&
-      !composerStillHasMessage &&
-      (appearedInTranscript || textChanged || stopButtonVisible || composerCleared);
+      if (evalRes.composerStillHasMessage && (inputError || !evalRes.focusStillGood)) {
+        reason = 'focus_lost_after_paste_in_composer';
+        partialPaste = true;
+        refused = Boolean(inputError?.refused);
+        errorMsg = `Message was pasted into ${adapter.displayName}'s composer, but focus left ${app} before it could be submitted (text is still sitting unsent in the composer).`;
+      } else if (evalRes.composerStillHasMessage) {
+        reason = 'stuck_in_composer';
+        partialPaste = true;
+        errorMsg = `Typed message into ${adapter.displayName}, but it stayed in the input box and was not submitted.`;
+      } else if (inputError) {
+        reason = inputError.reason || 'input_failed';
+        refused = Boolean(inputError.refused);
+        errorMsg = `${inputError.error} (Verified chat after error: message was not seen in the chat.)`;
+      } else if (!evalRes.afterChat.hasChatContent) {
+        const hasRawChrome = Boolean((afterRead.text || '').trim());
+        reason = hasRawChrome ? 'chat_unreadable_chrome_only' : 'chat_unreadable_empty';
+        errorMsg = hasRawChrome
+          ? `Could not verify delivery to ${adapter.displayName}: Accessibility returned only window chrome (no readable chat content), and the sent text was not seen in the chat.`
+          : `Could not verify delivery to ${adapter.displayName}: no readable chat content was found after sending, and the sent text was not seen in the chat.`;
+      } else if (!evalRes.focusStillGood) {
+        reason = postFocus?.reason || 'focus_lost';
+        errorMsg = `Window focus left ${app} and the message was not seen in the chat.`;
+      }
 
-    if (!delivered) {
       return {
         ok: false,
         verified: false,
@@ -1400,14 +2573,23 @@ export async function runIdeAction(params, injectedDeps) {
         windowId,
         app,
         delivered: false,
+        ...(refused ? { refused: true } : {}),
+        ...(partialPaste ? { partialPaste: true } : {}),
+        reason,
+        selectedChat: selectedChatLabel || undefined,
+        ...(switchedFromTab ? { switchedFromTab } : {}),
+        ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
         focus: postFocus,
-        error: composerStillHasMessage
-          ? `Typed message into ${adapter.displayName}, but it stayed in the input box and was not submitted.`
-          : !focusStillGood
-            ? `Window focus left ${app} before the message could be delivered.`
-            : `Could not verify that the message was delivered to ${adapter.displayName}.`,
+        error: errorMsg,
       };
     }
+
+    const focusLostAfterSend = !evalRes.focusStillGood || Boolean(inputError);
+    const method = reusedComposerDraft
+      ? (sendButtonUsed ? 'composer_draft_send_button' : 'composer_draft_enter')
+      : pastedMediaCount > 0
+        ? (sendButtonUsed ? 'composer_media_paste_and_send_button' : 'composer_media_paste_and_enter')
+        : (sendButtonUsed ? 'composer_paste_and_send_button' : 'composer_paste_and_enter');
 
     return {
       ok: true,
@@ -1418,10 +2600,22 @@ export async function runIdeAction(params, injectedDeps) {
       windowId,
       app,
       delivered: true,
+      ...(evalRes.queuedIndicatorAppeared && !evalRes.seenInChat ? { queued: true } : {}),
+      ...(focusLostAfterSend ? { focusLostAfterSend: true } : {}),
+      selectedChat: selectedChatLabel || undefined,
+      ...(switchedFromTab ? { switchedFromTab } : {}),
+      ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
       buttonClicked: sendButtonUsed || undefined,
-      method: sendButtonUsed ? 'composer_paste_and_send_button' : 'composer_paste_and_enter',
-      replyText: afterRead.text || '',
-      detail: `Delivered message to ${adapter.displayName}`,
+      method,
+      replyText: evalRes.afterChat.text || afterRead.text || '',
+      detail:
+        (pastedMediaCount > 0
+          ? `Delivered ${pastedMediaCount} media file${pastedMediaCount === 1 ? '' : 's'}${cleanMsg ? ' and message' : ''} to ${adapter.displayName}`
+          : evalRes.queuedIndicatorAppeared && !evalRes.seenInChat
+            ? `Queued message in ${adapter.displayName}`
+            : `Delivered message to ${adapter.displayName}`) +
+        chatDetailSuffix +
+        (focusLostAfterSend ? ' (confirmed in chat despite focus drift after send)' : ''),
       focus: postFocus,
     };
   }
