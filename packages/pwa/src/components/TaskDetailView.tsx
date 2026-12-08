@@ -32,6 +32,7 @@ import type {
   ConfirmationRequest,
   ControlStatus,
   MediaAttachment,
+  PendingRecheckRequest,
   QueuedChatItem,
   SuggestedAction,
   TaskActivityEntry,
@@ -66,6 +67,7 @@ interface Props {
   onQueueChanged: (queue: QueuedChatItem[]) => void;
   onResumeControl: () => void;
   onResolveConfirmation: (id: string, approve: boolean) => void;
+  onRecheckPending?: (req?: PendingRecheckRequest) => void;
   onBack: () => void;
   onDiscussInChat: (task: AgentTask) => void;
   onOpenWindow: (windowId: string) => void;
@@ -153,6 +155,7 @@ export const TaskDetailView: React.FC<Props> = ({
   onQueueChanged,
   onResumeControl,
   onResolveConfirmation,
+  onRecheckPending,
   onBack,
   onOpenWindow,
   onPreviewImage,
@@ -353,6 +356,17 @@ export const TaskDetailView: React.FC<Props> = ({
     () => messages.some((m) => m.interactivePrompt && !m.interactivePrompt.answered),
     [messages],
   );
+
+  const pendingRecheckNeeded =
+    task.status === 'waiting_user' ||
+    task.status === 'blocked' ||
+    hasUnansweredPromptInThread ||
+    confirmations.some((c) => c.status === 'pending');
+
+  useEffect(() => {
+    if (!onRecheckPending || !pendingRecheckNeeded) return;
+    onRecheckPending({ scope: 'all', taskIds: [task.id], channels: [channel] });
+  }, [onRecheckPending, pendingRecheckNeeded, task.id, channel]);
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -657,9 +671,11 @@ export const TaskDetailView: React.FC<Props> = ({
             </h2>
             <div className="flex items-center gap-1.5 text-[12px] text-slate-500 dark:text-[#9ba3b4] mt-0.5">
               <span className={`w-2 h-2 rounded-full shrink-0 ${meta.dot}`} />
-              <span className="truncate">{meta.label}</span>
+              <span className="font-semibold text-slate-600 dark:text-[#b4bccb] tabular-nums shrink-0">{task.shortId}</span>
               <span>·</span>
-              <span className="tabular-nums shrink-0">{task.progress}%</span>
+              <span className="truncate" data-task-detail-status={task.status}>{meta.label}</span>
+              <span>·</span>
+              <span className="tabular-nums shrink-0 font-semibold" data-task-detail-progress={task.progress}>{task.progress}%</span>
             </div>
           </div>
 
@@ -725,8 +741,16 @@ export const TaskDetailView: React.FC<Props> = ({
       {workspaceTab === 'thread' ? (
         <div className="flex-1 min-h-0 flex flex-col">
           <VoiceRecordingPill voice={voice} />
-          {/* Minimal 1-Line Context Strip (only when waiting on another task or bound to a window) */}
-          {task.waitingOnTaskShortId ? (
+          {/* Minimal 1-Line Context Strip (live status / completion / bound window) */}
+          {task.status === 'completed' ? (
+            <div className="shrink-0 px-4 py-2.5 bg-emerald-50/90 border-b border-emerald-200/80 dark:bg-emerald-500/[0.1] dark:border-emerald-500/25 flex items-center gap-2 text-[13px] text-emerald-900 dark:text-emerald-200">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span className="truncate flex-1">
+                <span className="font-semibold">Completed · 100%</span>
+                {task.lastSummary ? ` — ${task.lastSummary}` : ''}
+              </span>
+            </div>
+          ) : task.waitingOnTaskShortId ? (
             <div className="shrink-0 px-4 py-2.5 bg-amber-50/90 border-b border-amber-300/70 dark:bg-amber-500/[0.09] dark:border-amber-500/25 flex items-center gap-2.5 text-[13px]">
               <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
               <div className="min-w-0 flex-1 text-amber-900 dark:text-amber-200 leading-snug">
@@ -749,7 +773,7 @@ export const TaskDetailView: React.FC<Props> = ({
             <div className="shrink-0 px-4 min-h-[44px] border-b border-slate-200/70 dark:border-white/[0.06] flex items-center justify-between gap-2 text-[12.5px] text-slate-500 dark:text-[#9ba3b4]">
               <span className="truncate tabular-nums">
                 {boundWindow.app}
-                {task.schedule.nextCheckAt && task.status !== 'completed'
+                {task.schedule.nextCheckAt
                   ? ` · Next ${relativeTimeUntil(task.schedule.nextCheckAt)}`
                   : ''}
               </span>
@@ -1194,6 +1218,12 @@ export const TaskDetailView: React.FC<Props> = ({
                 style={{ width: `${Math.max(4, task.progress)}%` }}
               />
             </div>
+
+            {task.lastSummary && (
+              <div className="text-[13px] text-slate-600 dark:text-[#9ba3b4] leading-snug">
+                {task.lastSummary}
+              </div>
+            )}
 
             {task.nextPlannedAction && task.status !== 'completed' && (
               <div className="rounded-xl bg-[#f5f6f8] dark:bg-[#181c26] px-3 py-2.5 text-[13px] text-slate-700 dark:text-[#9ba3b4]">

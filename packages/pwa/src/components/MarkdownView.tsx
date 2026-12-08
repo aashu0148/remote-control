@@ -5,6 +5,7 @@ import remarkGfm from 'remark-gfm';
 
 interface Props {
   content: string;
+  variant?: 'default' | 'user';
 }
 
 const CodePre: React.FC<React.HTMLAttributes<HTMLPreElement>> = ({ children, ...rest }) => {
@@ -29,7 +30,7 @@ const CodePre: React.FC<React.HTMLAttributes<HTMLPreElement>> = ({ children, ...
   };
 
   return (
-    <div className="relative group my-2.5">
+    <div className="relative group my-2.5 min-w-0 max-w-full">
       <button
         type="button"
         onClick={handleCopy}
@@ -55,17 +56,35 @@ const CodePre: React.FC<React.HTMLAttributes<HTMLPreElement>> = ({ children, ...
   );
 };
 
-export const MarkdownView: React.FC<Props> = ({ content }) => {
+const MarkdownLink: React.FC<React.AnchorHTMLAttributes<HTMLAnchorElement>> = ({
+  children,
+  href,
+  ...rest
+}) => (
+  <a
+    {...rest}
+    href={href}
+    target="_blank"
+    rel="noopener noreferrer"
+    className="break-words"
+  >
+    {children}
+  </a>
+);
+
+export const MarkdownView: React.FC<Props> = React.memo(({ content, variant = 'default' }) => {
   return (
-    <div className="steward-md">
+    <div className={`steward-md${variant === 'user' ? ' steward-md-user' : ''}`}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
           pre: CodePre,
+          a: MarkdownLink,
         }}
       >
         {content}
       </ReactMarkdown>
     </div>
   );
-};
+});
+MarkdownView.displayName = 'MarkdownView';

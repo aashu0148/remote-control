@@ -37,7 +37,7 @@ function elementLabel(el) {
 }
 
 function elementAllText(el) {
-  return [el.title, el.description, el.help, el.value, el.domId]
+  return [el.title, el.description, el.help, el.value, el.identifier, el.domId]
     .map((s) => normalizeLabel(s).toLowerCase())
     .filter(Boolean);
 }
@@ -210,6 +210,196 @@ function normalizeForMatch(s) {
     .toLowerCase()
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+// === Outgoing Agent Prompt Safety Net (mirrors packages/shared/src/prompt-sanitizer.ts) ===
+const ROUTING_KNOWN_AGENT_SRC =
+  '(?:antigravity(?:\\s+ide)?|agy|claude(?:\\s+code)?|codex|cursor|conductor|chatgpt|windsurf|copilot|vs\\s*code|vscode|visual\\s+studio\\s+code|terminal|iterm2?|ghostty|warp)';
+
+const ROUTING_QUALIFIER_STOP =
+  '(?!not\\b|never\\b|don\'?t\\b|about\\b|why\\b|how\\b|what\\b|when\\b|where\\b|whether\\b|if\\b|that\\b|to\\b|and\\b|or\\b|in\\b|on\\b|for\\b)';
+
+const ROUTING_AGENT_TARGET_SRC =
+  `(?:it|them` +
+  `|(?:the\\s+)?(?:coding\\s+)?(?:agent|ai|assistant|ide|window|chat|session|tab|terminal|bot)` +
+  `|(?:the\\s+)?${ROUTING_KNOWN_AGENT_SRC}(?:\\s+(?:window|chat|session|tab|panel|pane|agent|ide))?(?:\\s+${ROUTING_QUALIFIER_STOP}[A-Za-z0-9._-]{2,32}){0,2}?` +
+  `|(?:the\\s+)?(?:[A-Za-z0-9._-]{2,40}\\s+){1,2}(?:repo|repository|project|window|agent|chat|tab))`;
+
+const ROUTING_OPT_NEW_CHAT_SRC =
+  '(?:\\s+(?:in\\s+)?(?:a\\s+)?(?:new|fresh)\\s+(?:chat|session|thread|conversation))?';
+
+const ROUTING_LEADING_PATTERNS = [
+  /^(?:please\s+)?(?:start\s+(?:a\s+)?)?(?:new|fresh)\s+(?:task|thing|item|chat|session|thread|conversation|work|job|fix)\s+(?:in|for|on)\s+(?:the\s+)?[A-Za-z0-9._/@~ -]{1,60}?\b(?:repo|repository|project|codebase|workspace|window|chat|session|thread)\b(?:\s*\([^)\n]{1,180}\))?\s*(?:[:.\-—–]+\s*|\n+)/i,
+  /^(?:please\s+)?(?:start\s+(?:a\s+)?)?(?:new|fresh)\s+(?:task|thing|item|chat|session|thread|conversation|work|job|fix)\s+(?:in|for|on)\s+(?:the\s+)?[A-Za-z0-9._-]{1,40}\s*\(\s*(?:(?:this|current)\s+(?:repo|repository|project)\s*,?\s*)?(?:\/[^\s)\n]+|~\/[^\s)\n]+|[A-Za-z0-9._-]+\s+(?:repo|repository|project))\s*\)\s*(?:[:.\-—–]+\s*|\n+)/i,
+  new RegExp(
+    `^(?:please\\s+)?(?:start|open)\\s+(?:a\\s+)?(?:new|fresh)\\s+(?:chat|session|thread|conversation|task|thing)(?:\\s+(?:in|on|for)\\s+${ROUTING_AGENT_TARGET_SRC})?(?:\\s+and\\s+(?:(?:please\\s+)?(?:tell|ask|have|send|pass|give)\\s+(?:it|them|the\\s+(?:coding\\s+)?agent)\\s+(?:to\\s+)?)?|\\s*[:.\\-—–]+\\s*|\\s*\\n+)`,
+    'i',
+  ),
+  new RegExp(
+    `^(?:please\\s+)?in\\s+(?:a\\s+)?(?:new|fresh)\\s+(?:chat|session|thread|conversation)(?:\\s+(?:in|on|for)\\s+${ROUTING_AGENT_TARGET_SRC})?\\s*(?:[,:.\\-—–]+\\s*|\\n+)`,
+    'i',
+  ),
+  new RegExp(
+    `^(?:please\\s+)?(?:new|fresh)\\s+(?:chat|session|thread|task)(?:\\s+(?:in|on|for)\\s+${ROUTING_AGENT_TARGET_SRC})?\\s*(?:[:.\\-—–]+\\s*|\\n+)`,
+    'i',
+  ),
+  /^(?:new\s+(?:job|task|message|request|instruction)\s+)?(?:from\s+(?:the\s+)?(?:user|owner)\s*)?\(?\s*(?:relayed\s+)?via\s+steward\b[^)\n.]*\)?\s*(?:[:.\-—–]+\s*|\n+)/i,
+  new RegExp(
+    `^(?:please\\s+)?(?:tell|ask)\\s+${ROUTING_AGENT_TARGET_SRC}${ROUTING_OPT_NEW_CHAT_SRC}\\s+(?:to\\s+|[:\\-—–]+\\s*|\\n+)`,
+    'i',
+  ),
+  new RegExp(
+    `^(?:please\\s+)?have\\s+(?:it|them|the\\s+(?:coding\\s+)?agent|${ROUTING_KNOWN_AGENT_SRC})${ROUTING_OPT_NEW_CHAT_SRC}\\s+`,
+    'i',
+  ),
+  new RegExp(
+    `^(?:please\\s+)?(?:(?:here\\s+(?:are|is|'s)\\s+(?:the\\s+|some\\s+)?(?:items|tasks|fixes|list|notes)\\s+(?:to\\s+)?)?(?:hand(?:\\s+off)?|pass|send|forward|relay|route|give)\\s+(?:(?:this|these|the)\\s+(?:task|items|list|fixes|notes|instructions|message|following)\\s+|(?:this|these|it|them)\\s+)?(?:over\\s+)?to\\s+)${ROUTING_AGENT_TARGET_SRC}${ROUTING_OPT_NEW_CHAT_SRC}\\s*(?:[:\\-—–]+\\s*|\\n+)`,
+    'i',
+  ),
+  /^(?:in|for)\s+(?:this|the\s+current)\s+(?:repo|repository|project|codebase)(?:\s*\([^)\n]{1,180}\))?\s*(?:[,:.\-—–]+\s*|\n+)/i,
+];
+
+const ROUTING_IN_NAMED_REPO_RE =
+  /^(?:in|for)\s+(?:the\s+)?([A-Za-z0-9._-]{2,50})\s+(?:repo|repository|project|codebase)(?:\s*\(([^)\n]{1,180})\))?\s*(?:[,:.\-—–]+\s*|\n+)/i;
+
+function escapeRoutingRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeRoutingToken(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+function collectTargetRepoTokens(options) {
+  const names = new Set();
+  const paths = new Set();
+  if (options?.targetProjectPath) {
+    const cleanPath = String(options.targetProjectPath).trim().replace(/\/+$/, '');
+    if (cleanPath) {
+      paths.add(cleanPath);
+      const base = cleanPath.split('/').pop();
+      if (base && base.length >= 2) names.add(base);
+    }
+  }
+  if (options?.targetProjectName) {
+    const cleanName = String(options.targetProjectName).trim();
+    if (cleanName.length >= 2) names.add(cleanName);
+  }
+  if (options?.targetWindowTitle) {
+    const parts = String(options.targetWindowTitle)
+      .split(/\s+[—–-]\s+/)
+      .map((p) => p.trim())
+      .filter((p) => p.length >= 2 && p.length <= 50);
+    for (const part of parts) {
+      if (!/^(?:antigravity|antigravity ide|code|visual studio code|cursor|claude|claude code|codex|conductor|terminal)$/i.test(part)) {
+        names.add(part);
+      }
+    }
+  }
+  return { names: Array.from(names), paths: Array.from(paths) };
+}
+
+function matchesTargetRepo(candidateName, candidateParen, target) {
+  if (target.names.length === 0 && target.paths.length === 0) return false;
+  const candNorm = candidateName ? normalizeRoutingToken(candidateName) : '';
+  if (candNorm.length >= 2) {
+    for (const n of target.names) {
+      if (normalizeRoutingToken(n) === candNorm) return true;
+    }
+  }
+  if (candidateParen) {
+    const parenLower = String(candidateParen).toLowerCase();
+    for (const p of target.paths) {
+      if (parenLower.includes(p.toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
+function stripRedundantFirstLineParen(text, target, stripped) {
+  const nlIdx = text.indexOf('\n');
+  const firstLine = nlIdx === -1 ? text : text.slice(0, nlIdx);
+  const rest = nlIdx === -1 ? '' : text.slice(nlIdx);
+  let updated = firstLine;
+
+  const thisRepoParenRe =
+    /\s*\(\s*(?:this|current)\s+(?:repo|repository|project)(?:\s*[,:]\s*(?:\/[^\s)\n]+|~\/[^\s)\n]+))?\s*\)/i;
+  const mThis = updated.match(thisRepoParenRe);
+  if (mThis && mThis[0]) {
+    const candidate = updated.replace(thisRepoParenRe, '').replace(/\s+([:.,;!?])/g, '$1').trim();
+    if (candidate) {
+      stripped.push(mThis[0].trim());
+      updated = candidate;
+    }
+  }
+
+  if (target.names.length > 0 || target.paths.length > 0) {
+    const parenParts = [];
+    for (const p of target.paths) parenParts.push(escapeRoutingRegex(p));
+    for (const n of target.names) {
+      const esc = escapeRoutingRegex(n);
+      parenParts.push(`(?:the\\s+)?${esc}\\s+(?:repo|repository|project)`);
+    }
+    if (parenParts.length > 0) {
+      const targetParenRe = new RegExp(`\\s*\\(\\s*(?:${parenParts.join('|')})\\s*\\)`, 'i');
+      const mTarget = updated.match(targetParenRe);
+      if (mTarget && mTarget[0]) {
+        const candidate = updated.replace(targetParenRe, '').replace(/\s+([:.,;!?])/g, '$1').trim();
+        if (candidate) {
+          stripped.push(mTarget[0].trim());
+          updated = candidate;
+        }
+      }
+    }
+  }
+
+  return updated + rest;
+}
+
+export function stripRoutingPreamble(raw, options) {
+  const original = String(raw ?? '').trim();
+  if (!original) return { text: '', stripped: [] };
+
+  const target = collectTargetRepoTokens(options);
+  const stripped = [];
+  let current = original;
+
+  for (let pass = 0; pass < 4; pass++) {
+    let matched = false;
+    for (const re of ROUTING_LEADING_PATTERNS) {
+      const m = current.match(re);
+      if (m && m[0]) {
+        const remainder = current.slice(m[0].length).trimStart();
+        if (remainder.length > 0) {
+          stripped.push(m[0].trim());
+          current = remainder;
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (matched) continue;
+
+    const namedRepoMatch = current.match(ROUTING_IN_NAMED_REPO_RE);
+    if (
+      namedRepoMatch &&
+      namedRepoMatch[0] &&
+      matchesTargetRepo(namedRepoMatch[1], namedRepoMatch[2], target)
+    ) {
+      const remainder = current.slice(namedRepoMatch[0].length).trimStart();
+      if (remainder.length > 0) {
+        stripped.push(namedRepoMatch[0].trim());
+        current = remainder;
+        continue;
+      }
+    }
+    break;
+  }
+
+  current = stripRedundantFirstLineParen(current, target, stripped);
+  const finalText = current.trim();
+  if (!finalText) return { text: original, stripped: [] };
+  return { text: finalText, stripped };
 }
 
 export function buildMessageProbes(message) {
@@ -959,29 +1149,238 @@ export function extractChatItems(beforeUi, afterUi, options = {}) {
   };
 }
 
-function findMatchingElement(ui, spec) {
-  const els = ui?.elements || [];
-  const roles = spec.roles ? new Set(spec.roles.map((r) => r.toLowerCase())) : null;
-  const exact = (spec.exactLabels || []).map((s) => s.toLowerCase());
-  const contains = (spec.containsLabels || []).map((s) => s.toLowerCase());
-  const excludes = (spec.excludeLabels || []).map((s) => s.toLowerCase());
+const ALLOWED_CLICK_SPEC_KEYS = new Set([
+  'role',
+  'roles',
+  'subrole',
+  'subroles',
+  'title',
+  'titles',
+  'titleContains',
+  'description',
+  'descriptions',
+  'descriptionContains',
+  'help',
+  'helpContains',
+  'label',
+  'labels',
+  'labelContains',
+  'exactLabels',
+  'containsLabels',
+  'excludeLabels',
+  'identifier',
+  'identifiers',
+  'domId',
+  'domIds',
+  'minXRatio',
+  'maxXRatio',
+  'minYRatio',
+  'maxYRatio',
+  'region',
+  'preferLast',
+  'index',
+  'forceMouseClick',
+  'doubleClick',
+]);
+
+function toStringList(v) {
+  if (v === undefined || v === null) return [];
+  if (Array.isArray(v)) return v.map((s) => String(s));
+  if (typeof v === 'string') return [v];
+  return [];
+}
+
+function hasUsableElementFrame(el, ui) {
+  if (!el || el.hidden === true) return false;
+  if (
+    typeof el.x !== 'number' ||
+    typeof el.y !== 'number' ||
+    typeof el.width !== 'number' ||
+    typeof el.height !== 'number'
+  ) {
+    return false;
+  }
+  if (!Number.isFinite(el.x) || !Number.isFinite(el.y) || !Number.isFinite(el.width) || !Number.isFinite(el.height)) {
+    return false;
+  }
+  if (el.width < 4 || el.height < 4) return false;
+  if (ui?.windowWidth > 1 && ui?.windowHeight > 1) {
+    const cx = el.x + el.width * 0.5;
+    const cy = el.y + el.height * 0.5;
+    const margin = 16;
+    if (
+      cx < ui.windowX - margin ||
+      cx > ui.windowX + ui.windowWidth + margin ||
+      cy < ui.windowY - margin ||
+      cy > ui.windowY + ui.windowHeight + margin
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function findMatchingElement(ui, spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return [];
+  for (const key of Object.keys(spec)) {
+    if (!ALLOWED_CLICK_SPEC_KEYS.has(key)) return [];
+  }
+
+  const normList = (...vals) =>
+    vals
+      .flatMap((v) => toStringList(v))
+      .map((s) => normalizeForMatch(s))
+      .filter(Boolean);
+  const lowerTrimList = (...vals) =>
+    vals
+      .flatMap((v) => toStringList(v))
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+
+  // Reject explicitly provided empty filter fields so typos don't degrade into match-all
+  const explicitChecks = [
+    spec.role,
+    spec.roles,
+    spec.subrole,
+    spec.subroles,
+    spec.title,
+    spec.titles,
+    spec.titleContains,
+    spec.description,
+    spec.descriptions,
+    spec.descriptionContains,
+    spec.help,
+    spec.helpContains,
+    spec.label,
+    spec.labels,
+    spec.labelContains,
+    spec.exactLabels,
+    spec.containsLabels,
+    spec.identifier,
+    spec.identifiers,
+    spec.domId,
+    spec.domIds,
+  ];
+  for (const raw of explicitChecks) {
+    if (raw !== undefined && normList(raw).length === 0) return [];
+  }
+
+  const rolesList = lowerTrimList(spec.role, spec.roles);
+  const roles = rolesList.length > 0 ? new Set(rolesList) : null;
+  const subrolesList = lowerTrimList(spec.subrole, spec.subroles);
+  const subroles = subrolesList.length > 0 ? new Set(subrolesList) : null;
+  const titles = normList(spec.title, spec.titles);
+  const titleContains = normList(spec.titleContains);
+  const descriptions = normList(spec.description, spec.descriptions);
+  const descriptionContains = normList(spec.descriptionContains);
+  const helps = normList(spec.help);
+  const helpContains = normList(spec.helpContains);
+  const exact = normList(spec.label, spec.labels, spec.exactLabels);
+  const contains = normList(spec.labelContains, spec.containsLabels);
+  const excludes = normList(spec.excludeLabels);
+  const identifiersList = lowerTrimList(spec.identifier, spec.identifiers, spec.domId, spec.domIds);
+  const identifiers = identifiersList.length > 0 ? new Set(identifiersList) : null;
+
+  const hasPositiveCriteria = Boolean(
+    roles ||
+      subroles ||
+      titles.length ||
+      titleContains.length ||
+      descriptions.length ||
+      descriptionContains.length ||
+      helps.length ||
+      helpContains.length ||
+      exact.length ||
+      contains.length ||
+      identifiers,
+  );
+  if (!hasPositiveCriteria) return [];
+
   const region =
     spec.region ||
     (spec.minXRatio !== undefined || spec.maxXRatio !== undefined || spec.minYRatio !== undefined || spec.maxYRatio !== undefined
       ? { minX: spec.minXRatio, maxX: spec.maxXRatio, minY: spec.minYRatio, maxY: spec.maxYRatio }
       : null);
 
-  const hits = [];
-  for (const el of els) {
-    if (roles && !roles.has(String(el.role || '').toLowerCase())) continue;
-    if (region && !inRatioRegion(el, ui, region)) continue;
-    const texts = elementAllText(el);
-    if (excludes.length > 0 && texts.some((t) => excludes.some((ex) => t.includes(ex)))) continue;
-    if (exact.length > 0 && !texts.some((t) => exact.includes(t))) continue;
-    if (contains.length > 0 && !texts.some((t) => contains.some((c) => t.includes(c)))) continue;
-    hits.push(el);
+  const els = ui?.elements || [];
+  const scoredHits = [];
+  for (let idx = 0; idx < els.length; idx++) {
+    const el = els[idx];
+    const roleLower = String(el.role || '').trim().toLowerCase();
+    if (roleLower === 'axapplication') continue;
+    if (roleLower === 'axwindow' && !(roles && roles.has('axwindow'))) continue;
+    if (roles && !roles.has(roleLower)) continue;
+    if (subroles && !subroles.has(String(el.subrole || '').trim().toLowerCase())) continue;
+
+    const usableFrame = hasUsableElementFrame(el, ui);
+    if (region && (!usableFrame || !inRatioRegion(el, ui, region))) continue;
+
+    const titleNorm = normalizeForMatch(el.title || '');
+    const descNorm = normalizeForMatch(el.description || '');
+    const helpNorm = normalizeForMatch(el.help || '');
+    const valNorm = normalizeForMatch(el.value || '');
+    const idNorm = String(el.identifier || '').trim().toLowerCase();
+    const domIdNorm = String(el.domId || '').trim().toLowerCase();
+
+    const excludeFields = [titleNorm, descNorm, helpNorm, valNorm, idNorm, domIdNorm].filter(Boolean);
+    if (excludes.length > 0 && excludeFields.some((t) => excludes.some((ex) => t.includes(ex)))) continue;
+
+    const idFields = [idNorm, domIdNorm].filter(Boolean);
+    const nameFields = [titleNorm, descNorm, helpNorm].filter(Boolean);
+    const descFields = [descNorm, helpNorm].filter(Boolean);
+    const helpFields = [helpNorm].filter(Boolean);
+    const labelFields = [titleNorm, descNorm, helpNorm, valNorm].filter(Boolean);
+
+    if (identifiers && !idFields.some((id) => identifiers.has(id))) continue;
+    if (titles.length > 0 && !nameFields.some((f) => titles.includes(f))) continue;
+    if (titleContains.length > 0 && !nameFields.some((f) => titleContains.some((c) => f.includes(c)))) continue;
+    if (descriptions.length > 0 && !descFields.some((f) => descriptions.includes(f))) continue;
+    if (descriptionContains.length > 0 && !descFields.some((f) => descriptionContains.some((c) => f.includes(c)))) continue;
+    if (helps.length > 0 && !helpFields.some((f) => helps.includes(f))) continue;
+    if (helpContains.length > 0 && !helpFields.some((f) => helpContains.some((c) => f.includes(c)))) continue;
+    if (exact.length > 0 && !labelFields.some((f) => exact.includes(f))) continue;
+    if (contains.length > 0 && !labelFields.some((f) => contains.some((c) => f.includes(c)))) continue;
+
+    let quality = 0;
+    if (identifiers) quality += 40;
+    if (titles.length > 0) quality += titles.includes(titleNorm) || titles.includes(descNorm) ? 30 : 20;
+    if (titleContains.length > 0) {
+      quality +=
+        titleContains.includes(titleNorm) || titleContains.includes(descNorm)
+          ? 28
+          : titleContains.some((c) => titleNorm.includes(c) || descNorm.includes(c))
+            ? 18
+            : 10;
+    }
+    if (descriptions.length > 0) quality += descriptions.includes(descNorm) ? 30 : 20;
+    if (descriptionContains.length > 0) quality += descriptionContains.some((c) => descNorm.includes(c)) ? 28 : 16;
+    if (exact.length > 0) quality += exact.includes(titleNorm) || exact.includes(descNorm) ? 30 : 15;
+    if (contains.length > 0) {
+      quality +=
+        contains.includes(titleNorm) || contains.includes(descNorm)
+          ? 28
+          : contains.some((c) => titleNorm.includes(c) || descNorm.includes(c))
+            ? 18
+            : 10;
+    }
+
+    scoredHits.push({
+      el,
+      idx,
+      usableFrame,
+      enabled: el.enabled !== false,
+      quality,
+    });
   }
-  return hits;
+
+  scoredHits.sort((a, b) => {
+    if (a.usableFrame !== b.usableFrame) return a.usableFrame ? -1 : 1;
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+    if (a.quality !== b.quality) return b.quality - a.quality;
+    return a.idx - b.idx;
+  });
+
+  return scoredHits.map((h) => h.el);
 }
 
 function findChatComposerElement(ui, preferredLabels = []) {
@@ -1552,21 +1951,22 @@ async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
   // and click its exact center via CGEvent (instant & reliable on React/Radix/Base-UI Electron buttons!).
   if (cachedUi?.elements?.length) {
     for (const spec of specs) {
-      const hits = findMatchingElement(cachedUi, spec);
+      const hits = findMatchingElement(cachedUi, spec).filter((el) => hasUsableElementFrame(el, cachedUi));
       if (hits.length > 0) {
         const targetEl = spec.preferLast ? hits[hits.length - 1] : hits[0];
-        if (typeof targetEl.x === 'number' && typeof targetEl.y === 'number' && targetEl.width > 0 && targetEl.height > 0) {
+        if (hasUsableElementFrame(targetEl, cachedUi)) {
           const cx = targetEl.x + targetEl.width * 0.5;
           const cy = targetEl.y + targetEl.height * 0.5;
           // Prefer AX element click if mocked/non-coordinate test overrides clickElement, otherwise direct click
           if (deps.preferClickElement) {
-            const axRes = await deps.clickElement(pid, windowId, spec).catch(() => ({ clicked: false }));
+            const axRes = await deps.clickElement(pid, windowId, spec).catch(() => ({ ok: false, clicked: false }));
             if (axRes?.clicked) return axRes;
           }
           if (typeof deps.verifyFocus === 'function') {
             const fv = await deps.verifyFocus(pid, windowId).catch(() => ({ focused: false, verified: false, reason: 'verify_focus_failed' }));
             if (fv?.verified === false || fv?.focused === false || fv?.onCurrentSpace === false) {
               return {
+                ok: false,
                 clicked: false,
                 refused: true,
                 reason: fv?.reason || 'focus_lost_before_click',
@@ -1575,6 +1975,7 @@ async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
             }
           }
           const mRes = await deps.mouseClick(cx, cy, target).catch((err) => ({
+            ok: false,
             clicked: false,
             refused: true,
             reason: 'click_failed',
@@ -1582,6 +1983,7 @@ async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
           }));
           if (mRes?.refused) {
             return {
+              ok: false,
               clicked: false,
               refused: true,
               reason: mRes.reason || 'click_refused',
@@ -1590,8 +1992,10 @@ async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
           }
           if (mRes?.clicked) {
             return {
+              ok: true,
               clicked: true,
               label: elementLabel(targetEl),
+              role: targetEl.role,
               method: 'ax_bounds_click',
               x: cx,
               y: cy,
@@ -1603,17 +2007,19 @@ async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
   }
 
   for (const spec of specs) {
-    const res = await deps.clickElement(pid, windowId, spec).catch(() => ({ clicked: false }));
+    const res = await deps.clickElement(pid, windowId, spec).catch(() => ({ ok: false, clicked: false }));
     if (res?.method === 'refused') {
       return {
+        ok: false,
         clicked: false,
         refused: true,
         reason: res.reason || 'click_refused',
+        error: res.error,
       };
     }
     if (res?.clicked) return res;
   }
-  return { clicked: false };
+  return { ok: false, clicked: false };
 }
 
 /**
@@ -2329,7 +2735,12 @@ export async function runIdeAction(params, injectedDeps) {
 
   // === ACTION: SEND MESSAGE ===
   if (action === 'send-message') {
-    const cleanMsg = String(message || '').trim();
+    const rawCleanMsg = String(message || '').trim();
+    const cleanMsg = rawCleanMsg
+      ? stripRoutingPreamble(rawCleanMsg, {
+          targetWindowTitle: beforeUi?.windowTitle || '',
+        }).text
+      : '';
     const validMediaPaths = Array.isArray(mediaPaths)
       ? mediaPaths.filter((p) => typeof p === 'string' && p.trim().length > 0 && fs.existsSync(p.trim())).map((p) => p.trim())
       : [];

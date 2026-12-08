@@ -14,7 +14,14 @@ import {
   X,
 } from 'lucide-react';
 import { api, relativeTime } from '../api';
-import type { AgentTask, ConfirmationRequest, ControlStatus, WindowEntry } from '../types';
+import { findManagedTaskForWindow } from '../taskSync';
+import type {
+  AgentTask,
+  ConfirmationRequest,
+  ControlStatus,
+  PendingRecheckRequest,
+  WindowEntry,
+} from '../types';
 import { BottomSheet } from './BottomSheet';
 import { TaskPromptActionsSheet, formatStalePromptAge } from './TaskPromptActionsSheet';
 
@@ -30,6 +37,7 @@ interface Props {
   onRefresh: () => void;
   refreshing: boolean;
   onResolveConfirmation: (id: string, approve: boolean) => void;
+  onRecheckPending?: (req?: PendingRecheckRequest) => void;
   onPreviewImage: (url: string, caption: string) => void;
   onNotify: (title: string, body: string) => void;
 }
@@ -72,6 +80,98 @@ function sortPriority(w: WindowEntry): number {
   return 5;
 }
 
+const GlanceWindowRow = React.memo<{
+  win: WindowEntry;
+  boundTask: AgentTask | null;
+  onSelectWindow: (win: WindowEntry) => void;
+}>(({ win, boundTask, onSelectWindow }) => {
+  const isError = win.status === 'error';
+  const isWaiting = win.status === 'waiting_for_input' || win.needsAttention;
+  const subtitleContext = win.projectName || (win.title && win.title !== win.app ? win.title : null);
+
+  let statusLine = win.oneLineStatus || '';
+  if (!statusLine && boundTask) {
+    statusLine = `${boundTask.shortId} · ${boundTask.title} · ${boundTask.progress}%`;
+  } else if (!statusLine) {
+    statusLine =
+      win.status === 'working'
+        ? 'Working'
+        : win.status === 'waiting_for_input'
+          ? 'Waiting for your reply'
+          : win.status === 'error'
+            ? 'Needs attention'
+            : 'Idle';
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelectWindow(win)}
+      className="w-full min-h-[64px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-100/80 dark:active:bg-[#1a1f2b] transition"
+    >
+      <div className="relative w-10 h-10 rounded-xl bg-[#f5f6f8] dark:bg-[#181c26] flex items-center justify-center shrink-0">
+        {windowIcon(win)}
+        <span
+          className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-[#12151c] ${statusDotClass(win.status)}`}
+        />
+      </div>
+
+      <div className="min-w-0 flex-1">
+        <div className="flex items-baseline justify-between gap-2">
+          <div className="min-w-0 truncate text-[15px] font-semibold text-slate-950 dark:text-[#f4f6fa]">
+            {win.app}
+            {subtitleContext && (
+              <span className="font-normal text-slate-500 dark:text-[#687182]"> · {subtitleContext}</span>
+            )}
+          </div>
+          <span className="text-[12px] text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
+            {relativeTime(win.lastChangedAt)}
+          </span>
+        </div>
+        <div
+          className={`text-[13px] mt-0.5 truncate leading-snug ${
+            isError
+              ? 'text-rose-600 dark:text-rose-400 font-medium'
+              : isWaiting
+                ? 'text-amber-700 dark:text-amber-400 font-medium'
+                : 'text-slate-600 dark:text-[#9ba3b4]'
+          }`}
+        >
+          {statusLine}
+        </div>
+        {boundTask && (
+          <div
+            data-glance-task={boundTask.shortId}
+            data-glance-task-status={boundTask.status}
+            data-glance-task-progress={boundTask.progress}
+            className="mt-1 flex items-center gap-1.5 text-[12px] tabular-nums min-w-0"
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                boundTask.isChecking
+                  ? 'bg-emerald-500 live-pulse-dot'
+                  : boundTask.status === 'completed'
+                    ? 'bg-emerald-500'
+                    : boundTask.status === 'waiting_user' || boundTask.status === 'blocked'
+                      ? 'bg-amber-500'
+                      : 'bg-emerald-500'
+              }`}
+            />
+            <span className="font-semibold text-emerald-700 dark:text-emerald-400 shrink-0">
+              {boundTask.shortId} · {boundTask.status === 'completed' ? 'Done' : boundTask.isChecking ? 'Checking…' : `${boundTask.progress}%`}
+            </span>
+            <span className="text-slate-500 dark:text-[#9ba3b4] truncate">
+              {boundTask.lastSummary || boundTask.title}
+            </span>
+          </div>
+        )}
+      </div>
+
+      <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365] shrink-0" />
+    </button>
+  );
+});
+
 export const GlanceView: React.FC<Props> = ({
   windows,
   confirmations,
@@ -84,6 +184,7 @@ export const GlanceView: React.FC<Props> = ({
   onRefresh,
   refreshing,
   onResolveConfirmation,
+  onRecheckPending,
   onNotify,
 }) => {
   const [showBackground, setShowBackground] = useState(false);
@@ -111,16 +212,14 @@ export const GlanceView: React.FC<Props> = ({
     [activeTasks],
   );
 
-  const tasksByWindowId = useMemo(() => {
-    const map = new Map<string, AgentTask[]>();
-    for (const t of activeTasks) {
-      if (!t.windowId) continue;
-      const list = map.get(t.windowId) ?? [];
-      list.push(t);
-      map.set(t.windowId, list);
+  const taskByWindowId = useMemo(() => {
+    const map = new Map<string, AgentTask>();
+    for (const w of windows) {
+      const match = findManagedTaskForWindow(tasks, w);
+      if (match) map.set(w.id, match);
     }
     return map;
-  }, [activeTasks]);
+  }, [tasks, windows]);
 
   const sortedWindows = useMemo(() => {
     return [...windows].sort((a, b) => {
@@ -183,6 +282,21 @@ export const GlanceView: React.FC<Props> = ({
 
   const totalNeedsYou = pendingConfirmations.length + attentionTasks.length;
 
+  const pendingRecheckKey = useMemo(() => {
+    const confIds = pendingConfirmations.map((c) => c.id).join(',');
+    const taskIds = attentionTasks.map((t) => t.id).join(',');
+    const winIds = windows
+      .filter((w) => w.needsAttention || w.status === 'waiting_for_input' || w.status === 'error')
+      .map((w) => w.id)
+      .join(',');
+    return `${confIds}|${taskIds}|${winIds}`;
+  }, [pendingConfirmations, attentionTasks, windows]);
+
+  useEffect(() => {
+    if (!onRecheckPending || pendingRecheckKey === '||') return;
+    onRecheckPending({ scope: 'all' });
+  }, [onRecheckPending, pendingRecheckKey]);
+
   const handleQuickAnswerTask = async (task: AgentTask, optId: string, label: string) => {
     setBusyTaskId(task.id);
     try {
@@ -217,69 +331,14 @@ export const GlanceView: React.FC<Props> = ({
     }
   };
 
-  const renderWindowRow = (win: WindowEntry) => {
-    const isError = win.status === 'error';
-    const isWaiting = win.status === 'waiting_for_input' || win.needsAttention;
-    const boundTask = tasksByWindowId.get(win.id)?.[0];
-    const subtitleContext = win.projectName || (win.title && win.title !== win.app ? win.title : null);
-
-    let statusLine = win.oneLineStatus || '';
-    if (!statusLine && boundTask) {
-      statusLine = `${boundTask.title} · ${boundTask.progress}%`;
-    } else if (!statusLine) {
-      statusLine =
-        win.status === 'working'
-          ? 'Working'
-          : win.status === 'waiting_for_input'
-            ? 'Waiting for your reply'
-            : win.status === 'error'
-              ? 'Needs attention'
-              : 'Idle';
-    }
-
-    return (
-      <button
-        key={win.id}
-        type="button"
-        onClick={() => onSelectWindow(win)}
-        className="w-full min-h-[64px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-100/80 dark:active:bg-[#1a1f2b] transition"
-      >
-        <div className="relative w-10 h-10 rounded-xl bg-[#f5f6f8] dark:bg-[#181c26] flex items-center justify-center shrink-0">
-          {windowIcon(win)}
-          <span
-            className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-[#12151c] ${statusDotClass(win.status)}`}
-          />
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <div className="flex items-baseline justify-between gap-2">
-            <div className="min-w-0 truncate text-[15px] font-semibold text-slate-950 dark:text-[#f4f6fa]">
-              {win.app}
-              {subtitleContext && (
-                <span className="font-normal text-slate-500 dark:text-[#687182]"> · {subtitleContext}</span>
-              )}
-            </div>
-            <span className="text-[12px] text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
-              {relativeTime(win.lastChangedAt)}
-            </span>
-          </div>
-          <div
-            className={`text-[13px] mt-0.5 truncate leading-snug ${
-              isError
-                ? 'text-rose-600 dark:text-rose-400 font-medium'
-                : isWaiting
-                  ? 'text-amber-700 dark:text-amber-400 font-medium'
-                  : 'text-slate-600 dark:text-[#9ba3b4]'
-            }`}
-          >
-            {statusLine}
-          </div>
-        </div>
-
-        <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365] shrink-0" />
-      </button>
-    );
-  };
+  const renderWindowRow = (win: WindowEntry) => (
+    <GlanceWindowRow
+      key={win.id}
+      win={win}
+      boundTask={taskByWindowId.get(win.id) ?? null}
+      onSelectWindow={onSelectWindow}
+    />
+  );
 
   return (
     <div className="flex-1 min-h-0 scroll-y-touch px-4 pt-2 pb-6 space-y-5">

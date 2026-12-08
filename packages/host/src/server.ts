@@ -46,6 +46,7 @@ import {
   type KeepAwakeBackend,
 } from './keep-awake.js';
 import { isInlineSafeMime, MAX_MEDIA_BYTES, MediaStore } from './media.js';
+import { PendingRecheckEngine, type PendingRecheckRequest } from './pending-recheck.js';
 import { PushNotificationManager } from './push.js';
 import {
   autoMineRecipesFromLogs,
@@ -75,6 +76,7 @@ export interface StewardHostOptions {
   streamBackendFactory?: CaptureBackendFactory;
   keepAwakeBackend?: KeepAwakeBackend;
   sttBinPath?: string | null;
+  pendingRecheckCooldownMs?: number;
 }
 
 export interface StewardHostRuntime {
@@ -98,6 +100,7 @@ export interface StewardHostRuntime {
   recipeHealth: RecipeHealthManager;
   scheduler: StewardScheduler;
   tasks: TaskOrchestrator;
+  pendingRecheck: PendingRecheckEngine;
   push: PushNotificationManager;
   vncProxy: VncProxyManager;
   screenStream: ScreenStreamManager;
@@ -444,8 +447,26 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   const tasks = new TaskOrchestrator(paths, control, inventory, relay, store, {
     executeTaskCheck: (ctx) => agent.runAutonomousTaskCheck(ctx),
-    onTasksChanged: (all) => broadcast({ type: 'tasks', payload: all }),
-    onTaskUpdated: (task) => broadcast({ type: 'task_updated', payload: task }),
+    onTasksDelta: (delta) => {
+      if (delta.deletedIds.length === 0 && delta.updated.length === 1) {
+        broadcast({ type: 'task_updated', payload: delta.updated[0] });
+      } else if (delta.updated.length > 0 || delta.deletedIds.length > 0) {
+        broadcast({ type: 'tasks_delta', payload: delta });
+      }
+      // When any task completes autonomously or via chat, resolve stale unanswered prompts in its thread
+      for (const t of delta.updated) {
+        if (t.status !== 'completed') continue;
+        const taskCh = `task:${t.id}`;
+        for (const m of agent.getChatHistory(taskCh)) {
+          if (m.interactivePrompt && !m.interactivePrompt.answered) {
+            const patched = agent.markInteractivePromptAnswered(m.id, {
+              customAnswer: t.lastSummary || 'Task completed',
+            });
+            if (patched) broadcast({ type: 'chat_message', payload: patched });
+          }
+        }
+      }
+    },
     onChatMessage: (msg) => {
       agent.appendMessage(msg);
       broadcast({ type: 'chat_message', payload: msg });
@@ -551,6 +572,9 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     listTasks: () => tasks.list(),
     getTasksSummary: (highlightRefs) => tasks.buildSystemPromptSummary(highlightRefs),
     applyTaskDirectives: (directives) => tasks.applyDirectives(directives),
+    applyTaskCheckResult: (taskId, dir, md) => tasks.applyCheckResultFromChat(taskId, dir, md),
+    syncTaskFromChatTurn: (taskId, info) => tasks.syncFromChatTurn(taskId, info),
+    onWindowRelayed: (winId, msg, opts) => tasks.onWindowRelayed(winId, msg, opts),
     listSchedules: () => scheduler.list(),
     registerHostMedia: (rawPath, caption) =>
       media.registerHostFile(rawPath, { caption, allowedRoots: config.projectRoots }),
@@ -558,6 +582,22 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       recipeHealth.scheduleRepairInBackground(slug, { recentFallbackCommands: fallbackCommands }),
     onSweepBrokenRecipes: (fallbackCommands) => recipeHealth.scheduleSweepInBackground(fallbackCommands),
   }, debugLog);
+
+  const pendingRecheck = new PendingRecheckEngine(
+    {
+      paths,
+      control,
+      inventory,
+      tasks,
+      agent,
+      store,
+      getProjectRoots: () => config.projectRoots,
+      onMessageUpdated: (msg) => broadcast({ type: 'chat_message', payload: msg }),
+    },
+    {
+      cooldownMs: options.pendingRecheckCooldownMs,
+    },
+  );
 
   // Automatically spot repeated steward-os.sh call sequences in existing traces/audit logs on startup
   // and persist them as 1-call recipes so Saved Fast Recipes is populated right away.
@@ -626,6 +666,12 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   inventory.on('update', (wins) => {
     broadcast({ type: 'windows', payload: wins });
+  });
+
+  inventory.on('output', ({ window, output, contentChanged }) => {
+    if (contentChanged || output.status === 'working') {
+      tasks.onWindowOutputObserved(window, output, 'inventory');
+    }
   });
 
   inventory.on('transition', (tr) => {
@@ -1623,6 +1669,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       agent.appendMessage(stewardReply);
       broadcast({ type: 'chat_message', payload: stewardReply });
 
+      tasks.onWindowRelayed(id, trimmedMessage);
+
       // J5.3: watch target window asynchronously and stream the agent's reply once it responds
       const wantsScreenshot = shotIntent === 'single';
       relay.watchForAgentReply(id, result.reply?.contentHash, wantsScreenshot, (output, shotUrl) => {
@@ -1636,6 +1684,10 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         };
         agent.appendMessage(agentFollowup);
         broadcast({ type: 'chat_message', payload: agentFollowup });
+        const liveWin = inventory.getWindow(id);
+        if (liveWin) {
+          tasks.onWindowOutputObserved(liveWin, output, 'watch_reply');
+        }
       });
 
       res.json(result);
@@ -1747,6 +1799,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         agent.appendMessage(confirmMsg);
         broadcast({ type: 'chat_message', payload: confirmMsg });
 
+        tasks.onWindowRelayed(id, (body.message ?? '').trim());
+
         relay.watchForAgentReply(id, result.output?.contentHash, false, (output) => {
           const agentFollowup: ChatMessage = {
             id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
@@ -1757,6 +1811,10 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
           };
           agent.appendMessage(agentFollowup);
           broadcast({ type: 'chat_message', payload: agentFollowup });
+          const liveWin = inventory.getWindow(id);
+          if (liveWin) {
+            tasks.onWindowOutputObserved(liveWin, output, 'watch_reply');
+          }
         });
       }
 
@@ -2414,6 +2472,34 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       controlState: control.getState(),
     });
     res.json(resolved);
+  });
+
+  // === Fast, Zero-LLM Live State Recheck for Pending Nudges (Tasks, Confirmations, Chat Prompts) ===
+  app.post('/api/pending/recheck', requireAuth, async (req, res) => {
+    const body = (req.body ?? {}) as Partial<PendingRecheckRequest>;
+    const validScopes = new Set(['all', 'tasks', 'confirmations', 'prompts']);
+    const scope =
+      typeof body.scope === 'string' && validScopes.has(body.scope)
+        ? (body.scope as PendingRecheckRequest['scope'])
+        : 'all';
+    const taskIds = Array.isArray(body.taskIds)
+      ? body.taskIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : undefined;
+    const channels = Array.isArray(body.channels)
+      ? body.channels.filter((ch): ch is string => typeof ch === 'string' && ch.trim().length > 0)
+      : undefined;
+    try {
+      const result = await pendingRecheck.recheck({
+        scope,
+        taskIds,
+        channels,
+        force: body.force === true,
+      });
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Pending recheck failed' });
+    }
   });
 
   // === Autonomous Tasks & Multi-Window Orchestration ===
@@ -3176,6 +3262,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     recipeHealth,
     scheduler,
     tasks,
+    pendingRecheck,
     push,
     vncProxy,
     screenStream,

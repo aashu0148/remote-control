@@ -25,6 +25,7 @@ import type {
   ConfirmationRequest,
   ControlStatus,
   MediaAttachment,
+  PendingRecheckRequest,
   QueuedChatItem,
   SuggestedAction,
 } from '../types';
@@ -61,6 +62,7 @@ interface Props {
   onQueueChanged: (queue: QueuedChatItem[]) => void;
   onResumeControl: () => void;
   onResolveConfirmation: (id: string, approve: boolean) => void;
+  onRecheckPending?: (req?: PendingRecheckRequest) => void;
   onPreviewImage: (url: string, caption: string) => void;
   voiceEnabled?: boolean;
 }
@@ -103,6 +105,7 @@ export const GeneralChat: React.FC<Props> = ({
   onQueueChanged,
   onResumeControl,
   onResolveConfirmation,
+  onRecheckPending,
   onPreviewImage,
   voiceEnabled = false,
 }) => {
@@ -157,6 +160,23 @@ export const GeneralChat: React.FC<Props> = ({
   const busy = submitting || isRunning || awaitingReplySince !== null;
   const hasComposerContent = draft.trim().length > 0 || media.readyIds.length > 0;
   const showStopInComposer = isRunning && !hasComposerContent;
+
+  const pendingChatKey = useMemo(() => {
+    const promptIds = messages
+      .filter((m) => m.interactivePrompt && !m.interactivePrompt.answered)
+      .map((m) => m.id)
+      .join(',');
+    const confIds = confirmations
+      .filter((c) => c.status === 'pending')
+      .map((c) => c.id)
+      .join(',');
+    return `${promptIds}|${confIds}`;
+  }, [messages, confirmations]);
+
+  useEffect(() => {
+    if (!onRecheckPending || pendingChatKey === '|') return;
+    onRecheckPending({ scope: 'all', channels: ['general'] });
+  }, [onRecheckPending, pendingChatKey]);
 
   useEffect(() => {
     if (isRunning && awaitingReplySince !== null) {
@@ -528,7 +548,7 @@ export const GeneralChat: React.FC<Props> = ({
                 )}
 
                 {m.taskUpdates && m.taskUpdates.length > 0 && (
-                  <TaskUpdatesBlock updates={m.taskUpdates} onOpenTask={onOpenTask} />
+                  <TaskUpdatesBlock updates={m.taskUpdates} liveTasks={tasks} onOpenTask={onOpenTask} />
                 )}
 
                 {m.interactivePrompt && (

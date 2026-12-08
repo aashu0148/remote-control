@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { relativeTimeUntil } from '../api';
 import type {
+  AgentTask,
   InteractivePrompt,
   ProactiveAlert,
   SuggestedAction,
@@ -54,7 +55,13 @@ export const InteractiveQuestionCard: React.FC<QuestionCardProps> = ({
             {prompt.question}
           </div>
           <div className="text-[12.5px] text-emerald-700 dark:text-emerald-300 mt-0.5 leading-snug">
-            Selected: <span className="font-medium">{summary}</span>
+            {labels.length > 0 ? (
+              <>
+                Selected: <span className="font-medium">{summary}</span>
+              </>
+            ) : (
+              <span className="font-medium">{summary}</span>
+            )}
           </div>
         </div>
       </div>
@@ -359,6 +366,7 @@ export const SuggestedActionsBar: React.FC<SuggestedActionsProps> = ({
 
 interface TaskUpdatesProps {
   updates: TaskUpdateSummary[];
+  liveTasks?: AgentTask[];
   onOpenTask: (taskId: string) => void;
 }
 
@@ -381,12 +389,29 @@ function actionLabel(action: TaskUpdateSummary['action']): string {
   }
 }
 
-export const TaskUpdatesBlock: React.FC<TaskUpdatesProps> = ({ updates, onOpenTask }) => {
+export const TaskUpdatesBlock: React.FC<TaskUpdatesProps> = ({ updates, liveTasks, onOpenTask }) => {
   if (!updates.length) return null;
+  const liveById = liveTasks ? new Map(liveTasks.map((t) => [t.id, t])) : null;
   return (
     <div className="mt-3 space-y-2">
       {updates.map((u) => {
         const isDeleted = u.action === 'deleted';
+        const live = !isDeleted && liveById ? liveById.get(u.taskId) : undefined;
+        const progress = live ? live.progress : u.progress;
+        const statusText = live
+          ? live.status === 'completed'
+            ? 'Completed'
+            : live.isChecking
+              ? 'Checking…'
+              : live.status === 'paused'
+                ? 'Paused'
+                : live.status === 'waiting_user'
+                  ? 'Waiting on You'
+                  : live.status === 'blocked'
+                    ? 'Blocked'
+                    : actionLabel(u.action)
+          : actionLabel(u.action);
+        const nextCheckAt = live ? live.schedule.nextCheckAt : u.nextCheckAt;
         return (
           <button
             key={`${u.taskId}_${u.action}`}
@@ -396,12 +421,17 @@ export const TaskUpdatesBlock: React.FC<TaskUpdatesProps> = ({ updates, onOpenTa
             className="w-full min-h-[56px] rounded-2xl bg-white border border-slate-200/70 active:bg-slate-50 dark:bg-[#12151c] dark:border-white/[0.07] dark:active:bg-[#181c26] px-3.5 py-3 text-left transition disabled:opacity-65 flex items-center justify-between gap-3"
           >
             <div className="min-w-0 flex-1">
-              <div className="text-[14px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
-                {u.title}
+              <div className="flex items-center gap-1.5 min-w-0">
+                <span className="text-[12px] font-semibold text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
+                  {u.shortId}
+                </span>
+                <span className="text-[14px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
+                  {live?.title ?? u.title}
+                </span>
               </div>
               <div className="text-[12.5px] text-slate-500 dark:text-[#9ba3b4] mt-0.5 truncate tabular-nums">
-                {actionLabel(u.action)} · {u.progress}%
-                {u.nextCheckAt ? ` · Next ${relativeTimeUntil(u.nextCheckAt)}` : ''}
+                {statusText} · {progress}%
+                {nextCheckAt && live?.status !== 'completed' ? ` · Next ${relativeTimeUntil(nextCheckAt)}` : ''}
               </div>
             </div>
             {!isDeleted && <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365] shrink-0" />}

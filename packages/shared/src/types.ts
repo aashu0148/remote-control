@@ -178,12 +178,64 @@ export const WindowEntrySchema = z.object({
 });
 export type WindowEntry = z.infer<typeof WindowEntrySchema>;
 
+export const ConversationBlockSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('markdown'),
+    content: z.string(),
+  }),
+  z.object({
+    kind: z.literal('code'),
+    label: z.string(),
+    language: z.string().optional(),
+    code: z.string(),
+    lineCount: z.number().int().min(1),
+    defaultCollapsed: z.boolean().default(true),
+  }),
+  z.object({
+    kind: z.literal('tool'),
+    toolName: z.string(),
+    label: z.string(),
+    input: z.string().optional(),
+    output: z.string().optional(),
+    summary: z.string().optional(),
+    defaultCollapsed: z.boolean().default(true),
+  }),
+  z.object({
+    kind: z.literal('status'),
+    label: z.string(),
+    detail: z.string().optional(),
+    duration: z.string().optional(),
+  }),
+]);
+export type ConversationBlock = z.infer<typeof ConversationBlockSchema>;
+
+export const ConversationMessageSchema = z.object({
+  id: z.string(),
+  role: z.enum(['user', 'assistant', 'terminal', 'system']),
+  speaker: z.string().optional(),
+  timestamp: z.string().optional(),
+  duration: z.string().optional(),
+  blocks: z.array(ConversationBlockSchema),
+});
+export type ConversationMessage = z.infer<typeof ConversationMessageSchema>;
+
+export const WindowConversationSchema = z.object({
+  mode: z.enum(['chat', 'terminal', 'document']),
+  chatTitle: z.string().optional(),
+  messages: z.array(ConversationMessageSchema),
+  cleanText: z.string(),
+  strippedChromeLines: z.number().int().nonnegative().default(0),
+});
+export type WindowConversation = z.infer<typeof WindowConversationSchema>;
+
 export const StructuredOutputSchema = z.object({
   windowId: z.string(),
   app: z.string(),
   title: z.string(),
   markdown: z.string(),
   rawText: z.string(),
+  cleanText: z.string().optional(),
+  conversation: WindowConversationSchema.optional(),
   source: ReaderSourceSchema,
   capturedAt: z.string(),
   status: WindowStatusSchema,
@@ -775,6 +827,12 @@ export const StewardConfigSchema = z.object({
 });
 export type StewardConfig = z.infer<typeof StewardConfigSchema>;
 
+export const TaskDeltaSchema = z.object({
+  updated: z.array(AgentTaskSchema).default([]),
+  deletedIds: z.array(z.string()).default([]),
+});
+export type TaskDelta = z.infer<typeof TaskDeltaSchema>;
+
 export const WsEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('snapshot'), payload: z.object({
     control: ControlStatusSchema,
@@ -804,6 +862,7 @@ export const WsEventSchema = z.discriminatedUnion('type', [
   }),
   z.object({ type: z.literal('tasks'), payload: z.array(AgentTaskSchema) }),
   z.object({ type: z.literal('task_updated'), payload: AgentTaskSchema }),
+  z.object({ type: z.literal('tasks_delta'), payload: TaskDeltaSchema }),
   z.object({ type: z.literal('schedules'), payload: z.array(ScheduleItemSchema) }),
   z.object({ type: z.literal('audit_entry'), payload: AuditEntrySchema }),
   z.object({ type: z.literal('confirmation'), payload: ConfirmationRequestSchema }),

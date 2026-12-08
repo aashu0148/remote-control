@@ -4,6 +4,11 @@ import EventEmitter from 'node:events';
 import fs from 'node:fs/promises';
 import { promisify } from 'node:util';
 import {
+  analyzeTaskChatOutcome,
+  computeTaskProgress,
+  extractConciseTaskSummary,
+  matchCompletedMilestonesInText,
+  seedMilestonesFromCriteria,
   type AgentTask,
   type ChatMessage,
   type InteractivePrompt,
@@ -12,6 +17,7 @@ import {
   type TaskActionDirective,
   type TaskActivityEntry,
   type TaskCheckResultDirective,
+  type TaskDelta,
   type TaskMilestone,
   type TaskPriority,
   type TaskSchedule,
@@ -77,6 +83,7 @@ export interface TaskOrchestratorCallbacks {
   executeTaskCheck: (ctx: TaskCheckContext) => Promise<TaskCheckExecutionResult>;
   onTasksChanged?: (tasks: AgentTask[]) => void;
   onTaskUpdated?: (task: AgentTask) => void;
+  onTasksDelta?: (delta: TaskDelta) => void;
   onChatMessage?: (msg: ChatMessage) => void;
   onNotify?: (
     kind: 'task_progress' | 'task_blocked' | 'task_waiting' | 'task_completed',
@@ -84,6 +91,12 @@ export interface TaskOrchestratorCallbacks {
     body: string,
     meta?: { windowId?: string; taskId?: string },
   ) => void;
+}
+
+export interface TaskOrchestratorOptions {
+  deltaBatchMs?: number;
+  windowCooldownMs?: number;
+  windowDebounceMs?: number;
 }
 
 export interface CreateTaskInput {
@@ -114,9 +127,12 @@ export interface UpdateTaskInput {
   instructions?: string;
   acceptanceCriteria?: string[];
   milestones?: Array<{ id?: string; title: string; done?: boolean }>;
+  completedMilestones?: string[];
+  addMilestones?: string[];
   priority?: TaskPriority;
   progress?: number;
   status?: TaskStatus;
+  lastSummary?: string;
   windowId?: string | null;
   windowApp?: string | null;
   windowTitle?: string | null;
@@ -172,6 +188,7 @@ export class TaskOrchestrator extends EventEmitter {
   private nextSeq = 1;
   private timer: NodeJS.Timeout | null = null;
   private readonly checkingTaskIds = new Set<string>();
+  private readonly pendingRecheckAfterCurrent = new Set<string>();
   private readonly activeWindowLocks = new Map<string, string>(); // windowKey -> taskId currently checking
   private readonly activeProjectLocks = new Map<string, string>(); // projectKey -> taskId currently checking
   private readonly windowBusyOwner = new Map<string, { taskId: string; sinceMs: number }>(); // windowId -> task that last relayed
@@ -179,7 +196,17 @@ export class TaskOrchestrator extends EventEmitter {
   private readonly resourceHandoffs = new Map<string, ResourceHandoffNote>(); // windowKey/projectKey -> last handoff note
   private readonly windowEventDebounce = new Map<string, NodeJS.Timeout>();
   private readonly wakeupTimers = new Set<NodeJS.Timeout>();
+  private readonly lastWindowLiveUpdateMs = new Map<string, number>();
+  private readonly lastObservedContentHash = new Map<string, string>();
+  private readonly dirtyTaskIds = new Set<string>();
+  private readonly deletedTaskIds = new Set<string>();
+  private deltaFlushTimer: NodeJS.Timeout | null = null;
+  private batchDepth = 0;
+  private saveChain: Promise<void> = Promise.resolve();
   private relayChain: Promise<void> = Promise.resolve();
+  private readonly deltaBatchMs: number;
+  private readonly windowCooldownMs: number;
+  private readonly windowDebounceMs: number;
 
   constructor(
     paths: StewardPaths,
@@ -188,6 +215,7 @@ export class TaskOrchestrator extends EventEmitter {
     relay: RelayEngine,
     store: AuditAndJournalStore,
     callbacks: TaskOrchestratorCallbacks,
+    options: TaskOrchestratorOptions = {},
   ) {
     super();
     this.paths = paths;
@@ -196,6 +224,9 @@ export class TaskOrchestrator extends EventEmitter {
     this.relay = relay;
     this.store = store;
     this.callbacks = callbacks;
+    this.deltaBatchMs = Math.max(0, options.deltaBatchMs ?? 40);
+    this.windowCooldownMs = Math.max(0, options.windowCooldownMs ?? 20_000);
+    this.windowDebounceMs = Math.max(0, options.windowDebounceMs ?? 2_500);
   }
 
   public setCallbacks(callbacks: Partial<TaskOrchestratorCallbacks>): void {
@@ -227,20 +258,96 @@ export class TaskOrchestrator extends EventEmitter {
     }
   }
 
-  private async save(): Promise<void> {
-    this.recomputeWindowQueues();
-    const payload: PersistedTasksFile = {
-      nextSeq: this.nextSeq,
-      tasks: this.tasks,
-    };
-    await fs.writeFile(this.paths.tasksPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-    this.callbacks.onTasksChanged?.(this.list());
+  private markTaskDirty(taskId: string): void {
+    this.deletedTaskIds.delete(taskId);
+    this.dirtyTaskIds.add(taskId);
   }
 
-  private emitTaskUpdate(task: AgentTask): void {
-    const clone = this.cloneTask(task);
-    this.emit('task_updated', clone);
-    this.callbacks.onTaskUpdated?.(clone);
+  private markTaskDeleted(taskId: string): void {
+    this.dirtyTaskIds.delete(taskId);
+    this.deletedTaskIds.add(taskId);
+  }
+
+  public flushPendingDeltas(): TaskDelta | null {
+    if (this.deltaFlushTimer) {
+      clearTimeout(this.deltaFlushTimer);
+      this.deltaFlushTimer = null;
+    }
+    if (this.dirtyTaskIds.size === 0 && this.deletedTaskIds.size === 0) {
+      return null;
+    }
+    const updated: AgentTask[] = [];
+    for (const id of this.dirtyTaskIds) {
+      const found = this.tasks.find((t) => t.id === id);
+      if (found) updated.push(this.cloneTask(found));
+    }
+    const deletedIds = Array.from(this.deletedTaskIds);
+    this.dirtyTaskIds.clear();
+    this.deletedTaskIds.clear();
+
+    if (updated.length === 0 && deletedIds.length === 0) {
+      return null;
+    }
+
+    const delta: TaskDelta = { updated, deletedIds };
+    this.emit('tasks_delta', delta);
+    this.callbacks.onTasksDelta?.(delta);
+    for (const task of updated) {
+      this.emit('task_updated', task);
+      this.callbacks.onTaskUpdated?.(task);
+    }
+    return delta;
+  }
+
+  private scheduleDeltaFlush(immediate = false): void {
+    if (this.batchDepth > 0) return;
+    if (immediate || this.deltaBatchMs === 0) {
+      this.flushPendingDeltas();
+      return;
+    }
+    if (this.deltaFlushTimer) return;
+    this.deltaFlushTimer = setTimeout(() => {
+      this.deltaFlushTimer = null;
+      this.flushPendingDeltas();
+    }, this.deltaBatchMs);
+  }
+
+  private async save(options: { immediateFlush?: boolean } = {}): Promise<void> {
+    this.recomputeWindowQueues();
+    const snapshot = JSON.stringify(
+      {
+        nextSeq: this.nextSeq,
+        tasks: this.tasks,
+      } satisfies PersistedTasksFile,
+      null,
+      2,
+    ) + '\n';
+
+    const writeOp = this.saveChain.then(
+      async () => {
+        const tmpPath = `${this.paths.tasksPath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+        try {
+          await fs.writeFile(tmpPath, snapshot, 'utf8');
+          await fs.rename(tmpPath, this.paths.tasksPath);
+        } catch {
+          await fs.unlink(tmpPath).catch(() => undefined);
+          await fs.writeFile(this.paths.tasksPath, snapshot, 'utf8');
+        }
+      },
+      async () => {
+        await fs.writeFile(this.paths.tasksPath, snapshot, 'utf8');
+      },
+    );
+    this.saveChain = writeOp.catch(() => undefined);
+    await writeOp;
+
+    this.callbacks.onTasksChanged?.(this.list());
+    this.scheduleDeltaFlush(options.immediateFlush ?? true);
+  }
+
+  private emitTaskUpdate(task: AgentTask, options: { immediate?: boolean } = {}): void {
+    this.markTaskDirty(task.id);
+    this.scheduleDeltaFlush(options.immediate ?? false);
   }
 
   private cloneTask(task: AgentTask): AgentTask {
@@ -322,7 +429,7 @@ export class TaskOrchestrator extends EventEmitter {
         kind: 'observation',
         summary: `${task.shortId} released shared resource — ready to resume`,
       });
-      this.emitTaskUpdate(w);
+      this.markTaskDirty(w.id);
     }
 
     if (triggerAutoWake) {
@@ -338,9 +445,14 @@ export class TaskOrchestrator extends EventEmitter {
   }
 
   private recomputeWindowQueues(): void {
+    const prevPositions = new Map<string, number | undefined>();
+    for (const t of this.tasks) {
+      prevPositions.set(t.id, t.queuePosition);
+      t.queuePosition = undefined;
+    }
+
     const byWindow = new Map<string, AgentTask[]>();
     for (const t of this.tasks) {
-      t.queuePosition = undefined;
       if (t.status === 'completed' || t.status === 'failed' || t.status === 'paused') continue;
       const key = this.windowKeyForTask(t);
       if (!key) continue;
@@ -360,6 +472,12 @@ export class TaskOrchestrator extends EventEmitter {
       group.forEach((t, idx) => {
         t.queuePosition = idx + 1;
       });
+    }
+
+    for (const t of this.tasks) {
+      if (prevPositions.get(t.id) !== t.queuePosition) {
+        this.markTaskDirty(t.id);
+      }
     }
   }
 
@@ -484,13 +602,19 @@ export class TaskOrchestrator extends EventEmitter {
     };
     schedule.nextCheckAt = computeTaskNextCheckAt(schedule, now);
 
-    const milestones: TaskMilestone[] = (input.milestones ?? [])
+    const acceptanceCriteria = (input.acceptanceCriteria ?? []).map((c) => c.trim()).filter(Boolean);
+    const explicitMilestones: TaskMilestone[] = (input.milestones ?? [])
       .filter((m) => m.trim().length > 0)
       .map((m, idx) => ({
         id: `ms_${Date.now()}_${idx + 1}`,
         title: m.trim(),
         done: false,
       }));
+    const milestones = seedMilestonesFromCriteria(
+      explicitMilestones,
+      acceptanceCriteria,
+      (idx) => `ms_${Date.now()}_${idx + 1}`,
+    );
 
     const objective = (input.objective ?? input.title).trim();
     const instructions = (input.instructions ?? objective).trim();
@@ -501,7 +625,7 @@ export class TaskOrchestrator extends EventEmitter {
       title: input.title.trim().slice(0, 120),
       objective,
       instructions,
-      acceptanceCriteria: (input.acceptanceCriteria ?? []).map((c) => c.trim()).filter(Boolean),
+      acceptanceCriteria,
       status: 'active',
       priority: input.priority ?? 'normal',
       progress: 0,
@@ -530,8 +654,8 @@ export class TaskOrchestrator extends EventEmitter {
     });
 
     this.tasks.unshift(task);
+    this.markTaskDirty(task.id);
     await this.save();
-    this.emitTaskUpdate(task);
 
     await this.store.logAudit({
       actor: 'agent',
@@ -567,41 +691,110 @@ export class TaskOrchestrator extends EventEmitter {
       task.acceptanceCriteria = patch.acceptanceCriteria.map((c) => c.trim()).filter(Boolean);
       changedParts.push('acceptance criteria');
     }
+    const nowIso = new Date().toISOString();
+    let milestonesChanged = false;
     if (patch.milestones !== undefined) {
-      const nowIso = new Date().toISOString();
+      const prevById = new Map(task.milestones.map((m) => [m.id, m]));
+      const prevByTitle = new Map(task.milestones.map((m) => [m.title.toLowerCase(), m]));
       task.milestones = patch.milestones
         .filter((m) => m.title.trim().length > 0)
-        .map((m, idx) => ({
-          id: m.id || `ms_${Date.now()}_${idx + 1}`,
-          title: m.title.trim(),
-          done: Boolean(m.done),
-          completedAt: m.done ? nowIso : undefined,
-        }));
-      if (patch.progress === undefined && task.milestones.length > 0) {
-        const doneCount = task.milestones.filter((m) => m.done).length;
-        task.progress = Math.round((doneCount / task.milestones.length) * 100);
-      }
+        .map((m, idx) => {
+          const prev = (m.id ? prevById.get(m.id) : undefined) ?? prevByTitle.get(m.title.trim().toLowerCase());
+          const done = Boolean(m.done);
+          return {
+            id: m.id || prev?.id || `ms_${Date.now()}_${idx + 1}`,
+            title: m.title.trim(),
+            done,
+            completedAt: done ? (prev?.completedAt ?? nowIso) : undefined,
+          };
+        });
+      milestonesChanged = true;
       changedParts.push('milestones');
+    }
+    if (patch.addMilestones && patch.addMilestones.length > 0) {
+      for (const title of patch.addMilestones) {
+        const cleanTitle = title.trim();
+        if (!cleanTitle) continue;
+        if (!task.milestones.some((m) => m.title.toLowerCase() === cleanTitle.toLowerCase())) {
+          task.milestones.push({
+            id: `ms_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            title: cleanTitle,
+            done: false,
+          });
+          milestonesChanged = true;
+        }
+      }
+      if (milestonesChanged && !changedParts.includes('milestones')) {
+        changedParts.push('milestones');
+      }
+    }
+    if (patch.completedMilestones && patch.completedMilestones.length > 0) {
+      for (const completedTitle of patch.completedMilestones) {
+        const lower = completedTitle.trim().toLowerCase();
+        if (!lower) continue;
+        const match = task.milestones.find(
+          (m) =>
+            !m.done &&
+            (m.title.toLowerCase() === lower ||
+              m.title.toLowerCase().includes(lower) ||
+              lower.includes(m.title.toLowerCase())),
+        );
+        if (match) {
+          match.done = true;
+          match.completedAt = nowIso;
+          milestonesChanged = true;
+          this.appendActivity(task, {
+            kind: 'milestone_done',
+            summary: `Completed milestone: ${match.title}`,
+          });
+        }
+      }
+      if (milestonesChanged && !changedParts.includes('milestones')) {
+        changedParts.push('milestones');
+      }
     }
     if (patch.priority !== undefined) {
       task.priority = patch.priority;
       changedParts.push(`priority=${patch.priority}`);
     }
-    if (patch.progress !== undefined && Number.isFinite(patch.progress)) {
-      task.progress = Math.max(0, Math.min(100, Math.round(patch.progress)));
-      changedParts.push(`progress=${task.progress}%`);
+    if (patch.lastSummary !== undefined && patch.lastSummary.trim()) {
+      task.lastSummary = patch.lastSummary.trim();
+      changedParts.push('summary');
     }
     if (patch.status !== undefined) {
       task.status = patch.status;
       if (patch.status === 'completed') {
-        task.completedAt = new Date().toISOString();
+        task.completedAt = nowIso;
         task.progress = 100;
         task.schedule.enabled = false;
         task.schedule.nextCheckAt = undefined;
         task.currentBlocker = undefined;
         task.pendingQuestion = undefined;
+        task.staleNote = undefined;
+        for (const m of task.milestones) {
+          if (!m.done) {
+            m.done = true;
+            m.completedAt = nowIso;
+          }
+        }
       }
       changedParts.push(`status=${patch.status}`);
+    }
+    if (patch.progress !== undefined && Number.isFinite(patch.progress)) {
+      task.progress = computeTaskProgress({
+        status: task.status,
+        milestones: task.milestones,
+        acceptanceCriteria: task.acceptanceCriteria,
+        activity: task.activity,
+        checkCount: task.schedule.checkCount,
+        currentProgress: task.progress,
+        explicitProgress: patch.progress,
+        allowDecrease: true,
+      });
+      changedParts.push(`progress=${task.progress}%`);
+    } else if (milestonesChanged && task.milestones.length > 0 && task.status !== 'completed') {
+      const doneCount = task.milestones.filter((m) => m.done).length;
+      task.progress = Math.round((doneCount / task.milestones.length) * 100);
     }
     if (patch.windowId !== undefined) {
       if (patch.windowId === null || patch.windowId === '') {
@@ -675,8 +868,12 @@ export class TaskOrchestrator extends EventEmitter {
       });
     }
 
+    if (patch.status === 'completed') {
+      this.releaseTaskResourcesAndWakeWaiters(task, task.lastSummary || 'Objective completed');
+    }
+
+    this.markTaskDirty(task.id);
     await this.save();
-    this.emitTaskUpdate(task);
     return this.cloneTask(task);
   }
 
@@ -694,8 +891,8 @@ export class TaskOrchestrator extends EventEmitter {
       summary: reason ? `Paused: ${reason}` : 'Paused autonomous checks',
     });
     this.releaseTaskResourcesAndWakeWaiters(task, reason ? `Paused: ${reason}` : task.lastSummary || 'Paused by user');
+    this.markTaskDirty(task.id);
     await this.save();
-    this.emitTaskUpdate(task);
     return this.cloneTask(task);
   }
 
@@ -713,12 +910,16 @@ export class TaskOrchestrator extends EventEmitter {
       kind: 'resumed',
       summary: `Resumed autonomous ownership (${this.describeSchedule(task.schedule)})`,
     });
+    this.markTaskDirty(task.id);
     await this.save();
-    this.emitTaskUpdate(task);
     return this.cloneTask(task);
   }
 
-  public async completeTask(idOrRef: string, summary?: string): Promise<AgentTask | null> {
+  public async completeTask(
+    idOrRef: string,
+    summary?: string,
+    options?: { silent?: boolean; detail?: string },
+  ): Promise<AgentTask | null> {
     const task = this.findTaskMutable(idOrRef);
     if (!task) return null;
     const nowIso = new Date().toISOString();
@@ -743,14 +944,52 @@ export class TaskOrchestrator extends EventEmitter {
     this.appendActivity(task, {
       kind: 'completed',
       summary: summary || 'Marked objective complete',
+      detail: options?.detail,
     });
     this.releaseTaskResourcesAndWakeWaiters(task, summary || task.lastSummary || 'Objective completed');
+    this.markTaskDirty(task.id);
     await this.save();
-    this.emitTaskUpdate(task);
-    this.callbacks.onNotify?.('task_completed', `Completed ${task.shortId}: ${task.title}`, task.lastSummary || 'Objective complete.', {
-      taskId: task.id,
-      windowId: task.windowId,
+    if (!options?.silent) {
+      this.callbacks.onNotify?.('task_completed', `Completed ${task.shortId}: ${task.title}`, task.lastSummary || 'Objective complete.', {
+        taskId: task.id,
+        windowId: task.windowId,
+      });
+    }
+    return this.cloneTask(task);
+  }
+
+  /**
+   * Quietly resolves a waiting_user/blocked task when a live state check confirms
+   * the user already handled the pending item themselves.
+   */
+  public async autoResolvePendingTask(
+    idOrRef: string,
+    options: { mode: 'complete' | 'resume'; note: string; detail?: string },
+  ): Promise<AgentTask | null> {
+    const task = this.findTaskMutable(idOrRef);
+    if (!task) return null;
+    if (task.status === 'completed' || task.status === 'failed') {
+      return this.cloneTask(task);
+    }
+
+    if (options.mode === 'complete') {
+      return this.completeTask(task.id, options.note, { silent: true, detail: options.detail });
+    }
+
+    task.pendingQuestion = undefined;
+    task.currentBlocker = undefined;
+    task.staleNote = undefined;
+    task.status = 'active';
+    task.schedule.enabled = true;
+    task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date());
+    task.lastSummary = options.note;
+    this.appendActivity(task, {
+      kind: 'observation',
+      summary: options.note,
+      detail: options.detail,
     });
+    this.markTaskDirty(task.id);
+    await this.save();
     return this.cloneTask(task);
   }
 
@@ -758,6 +997,7 @@ export class TaskOrchestrator extends EventEmitter {
     const task = this.findTaskMutable(idOrRef);
     if (!task) return false;
     this.tasks = this.tasks.filter((t) => t.id !== task.id);
+    this.markTaskDeleted(task.id);
     this.releaseTaskResourcesAndWakeWaiters(task, 'Task removed');
     await this.save();
     await this.store.logAudit({
@@ -811,8 +1051,8 @@ export class TaskOrchestrator extends EventEmitter {
       detail: questionTitle ? `Question: ${questionTitle}` : undefined,
     });
 
+    this.markTaskDirty(task.id);
     await this.save();
-    this.emitTaskUpdate(task);
 
     if (answer.runImmediately !== false) {
       void this.runCheck(task.id, 'user_answered');
@@ -859,8 +1099,8 @@ export class TaskOrchestrator extends EventEmitter {
     if (pause) {
       this.releaseTaskResourcesAndWakeWaiters(task, reasonText);
     }
+    this.markTaskDirty(task.id);
     await this.save();
-    this.emitTaskUpdate(task);
     return this.cloneTask(task);
   }
 
@@ -1010,8 +1250,8 @@ export class TaskOrchestrator extends EventEmitter {
 
       if (windowMissing) {
         task.staleNote = `${task.windowApp || 'Bound window'} is closed — checking if still needed`;
+        this.markTaskDirty(task.id);
         await this.save();
-        this.emitTaskUpdate(task);
       }
 
       const updated = await this.runCheck(task.id, reason);
@@ -1026,188 +1266,753 @@ export class TaskOrchestrator extends EventEmitter {
    */
   public async applyDirectives(directives: TaskActionDirective[]): Promise<TaskUpdateSummary[]> {
     const summaries: TaskUpdateSummary[] = [];
+    this.batchDepth += 1;
 
-    for (const d of directives) {
-      if (d.action === 'create') {
-        const title = d.title || d.objective?.slice(0, 80) || 'Delegated objective';
-        const created = await this.createTask({
-          title,
-          objective: d.objective ?? title,
-          instructions: d.instructions ?? d.objective ?? title,
-          acceptanceCriteria: d.acceptanceCriteria,
-          milestones: d.milestones,
-          priority: d.priority,
-          windowId: d.windowId,
-          windowApp: d.windowApp,
-          projectPath: d.projectPath,
-          nextPlannedAction: d.nextPlannedAction,
-          schedule: {
-            enabled: d.scheduleEnabled ?? true,
-            mode: d.scheduleMode ?? (d.cron ? 'cron' : d.runAt ? 'once' : 'interval'),
-            intervalMinutes: d.intervalMinutes ?? 10,
-            cron: d.cron,
-            runAt: d.runAt,
-          },
-        });
-        summaries.push({
-          taskId: created.id,
-          shortId: created.shortId,
-          title: created.title,
-          action: 'created',
-          status: created.status,
-          progress: created.progress,
-          nextCheckAt: created.schedule.nextCheckAt,
-          windowApp: created.windowApp,
-          summary: `Checking ${this.describeSchedule(created.schedule)}`,
-        });
-        if (d.runImmediately) {
-          void this.runCheck(created.id, 'manual');
-        }
-        continue;
-      }
-
-      if (!d.taskRef) continue;
-      const target = this.findTaskMutable(d.taskRef);
-      if (!target) continue;
-
-      if (d.action === 'pause') {
-        const updated = await this.pauseTask(target.id, d.note);
-        if (updated) {
-          summaries.push({
-            taskId: updated.id,
-            shortId: updated.shortId,
-            title: updated.title,
-            action: 'paused',
-            status: updated.status,
-            progress: updated.progress,
-            windowApp: updated.windowApp,
-            summary: d.note || 'Paused checks',
+    try {
+      for (const d of directives) {
+        if (d.action === 'create') {
+          const title = d.title || d.objective?.slice(0, 80) || 'Delegated objective';
+          const created = await this.createTask({
+            title,
+            objective: d.objective ?? title,
+            instructions: d.instructions ?? d.objective ?? title,
+            acceptanceCriteria: d.acceptanceCriteria,
+            milestones: d.milestones,
+            priority: d.priority,
+            windowId: d.windowId,
+            windowApp: d.windowApp,
+            projectPath: d.projectPath,
+            nextPlannedAction: d.nextPlannedAction,
+            schedule: {
+              enabled: d.scheduleEnabled ?? true,
+              mode: d.scheduleMode ?? (d.cron ? 'cron' : d.runAt ? 'once' : 'interval'),
+              intervalMinutes: d.intervalMinutes ?? 10,
+              cron: d.cron,
+              runAt: d.runAt,
+            },
           });
-        }
-      } else if (d.action === 'resume') {
-        const updated = await this.resumeTask(target.id, Boolean(d.runImmediately));
-        if (updated) {
           summaries.push({
-            taskId: updated.id,
-            shortId: updated.shortId,
-            title: updated.title,
-            action: 'resumed',
-            status: updated.status,
-            progress: updated.progress,
-            nextCheckAt: updated.schedule.nextCheckAt,
-            windowApp: updated.windowApp,
-            summary: `Resumed (${this.describeSchedule(updated.schedule)})`,
-          });
-        }
-      } else if (d.action === 'complete') {
-        const updated = await this.completeTask(target.id, d.note);
-        if (updated) {
-          summaries.push({
-            taskId: updated.id,
-            shortId: updated.shortId,
-            title: updated.title,
-            action: 'completed',
-            status: updated.status,
-            progress: updated.progress,
-            windowApp: updated.windowApp,
-            summary: d.note || 'Objective completed',
-          });
-        }
-      } else if (d.action === 'delete') {
-        const snap = this.cloneTask(target);
-        const ok = await this.deleteTask(target.id);
-        if (ok) {
-          summaries.push({
-            taskId: snap.id,
-            shortId: snap.shortId,
-            title: snap.title,
-            action: 'deleted',
-            status: snap.status,
-            progress: snap.progress,
-            windowApp: snap.windowApp,
-            summary: 'Deleted task',
-          });
-        }
-      } else if (d.action === 'run_now') {
-        void this.runCheck(target.id, 'manual');
-        summaries.push({
-          taskId: target.id,
-          shortId: target.shortId,
-          title: target.title,
-          action: 'checked',
-          status: target.status,
-          progress: target.progress,
-          windowApp: target.windowApp,
-          summary: 'Triggered immediate check',
-        });
-      } else if (d.action === 'log_note' && d.note) {
-        this.appendActivity(target, {
-          kind: 'observation',
-          summary: d.note,
-        });
-        target.lastSummary = d.note;
-        await this.save();
-        this.emitTaskUpdate(target);
-        summaries.push({
-          taskId: target.id,
-          shortId: target.shortId,
-          title: target.title,
-          action: 'updated',
-          status: target.status,
-          progress: target.progress,
-          nextCheckAt: target.schedule.nextCheckAt,
-          windowApp: target.windowApp,
-          summary: d.note,
-        });
-      } else if (d.action === 'update') {
-        const updated = await this.updateTask(target.id, {
-          title: d.title,
-          objective: d.objective,
-          instructions: d.instructions,
-          acceptanceCriteria: d.acceptanceCriteria,
-          milestones: d.milestones?.map((m) => ({ title: m, done: false })),
-          priority: d.priority,
-          progress: d.progress,
-          windowId: d.windowId,
-          windowApp: d.windowApp,
-          projectPath: d.projectPath,
-          currentBlocker: d.blocker,
-          nextPlannedAction: d.nextPlannedAction,
-          schedule:
-            d.scheduleMode !== undefined ||
-            d.intervalMinutes !== undefined ||
-            d.cron !== undefined ||
-            d.runAt !== undefined ||
-            d.scheduleEnabled !== undefined
-              ? {
-                  mode: d.scheduleMode,
-                  intervalMinutes: d.intervalMinutes,
-                  cron: d.cron,
-                  runAt: d.runAt,
-                  enabled: d.scheduleEnabled,
-                }
-              : undefined,
-        });
-        if (updated) {
-          summaries.push({
-            taskId: updated.id,
-            shortId: updated.shortId,
-            title: updated.title,
-            action: 'updated',
-            status: updated.status,
-            progress: updated.progress,
-            nextCheckAt: updated.schedule.nextCheckAt,
-            windowApp: updated.windowApp,
-            summary: d.note || 'Updated task configuration',
+            taskId: created.id,
+            shortId: created.shortId,
+            title: created.title,
+            action: 'created',
+            status: created.status,
+            progress: created.progress,
+            nextCheckAt: created.schedule.nextCheckAt,
+            windowApp: created.windowApp,
+            summary: `Checking ${this.describeSchedule(created.schedule)}`,
           });
           if (d.runImmediately) {
-            void this.runCheck(updated.id, 'manual');
+            void this.runCheck(created.id, 'manual');
+          }
+          continue;
+        }
+
+        if (!d.taskRef) continue;
+        const target = this.findTaskMutable(d.taskRef);
+        if (!target) continue;
+
+        if (d.action === 'pause') {
+          const updated = await this.pauseTask(target.id, d.note);
+          if (updated) {
+            summaries.push({
+              taskId: updated.id,
+              shortId: updated.shortId,
+              title: updated.title,
+              action: 'paused',
+              status: updated.status,
+              progress: updated.progress,
+              windowApp: updated.windowApp,
+              summary: d.note || 'Paused checks',
+            });
+          }
+        } else if (d.action === 'resume') {
+          const updated = await this.resumeTask(target.id, Boolean(d.runImmediately));
+          if (updated) {
+            summaries.push({
+              taskId: updated.id,
+              shortId: updated.shortId,
+              title: updated.title,
+              action: 'resumed',
+              status: updated.status,
+              progress: updated.progress,
+              nextCheckAt: updated.schedule.nextCheckAt,
+              windowApp: updated.windowApp,
+              summary: `Resumed (${this.describeSchedule(updated.schedule)})`,
+            });
+          }
+        } else if (d.action === 'complete') {
+          const updated = await this.completeTask(target.id, d.note);
+          if (updated) {
+            summaries.push({
+              taskId: updated.id,
+              shortId: updated.shortId,
+              title: updated.title,
+              action: 'completed',
+              status: updated.status,
+              progress: updated.progress,
+              windowApp: updated.windowApp,
+              summary: d.note || 'Objective completed',
+            });
+          }
+        } else if (d.action === 'delete') {
+          const snap = this.cloneTask(target);
+          const ok = await this.deleteTask(target.id);
+          if (ok) {
+            summaries.push({
+              taskId: snap.id,
+              shortId: snap.shortId,
+              title: snap.title,
+              action: 'deleted',
+              status: snap.status,
+              progress: snap.progress,
+              windowApp: snap.windowApp,
+              summary: 'Deleted task',
+            });
+          }
+        } else if (d.action === 'run_now') {
+          void this.runCheck(target.id, 'manual');
+          summaries.push({
+            taskId: target.id,
+            shortId: target.shortId,
+            title: target.title,
+            action: 'checked',
+            status: target.status,
+            progress: target.progress,
+            windowApp: target.windowApp,
+            summary: 'Triggered immediate check',
+          });
+        } else if (d.action === 'log_note' && (d.note || d.progress !== undefined || d.completedMilestones?.length || d.status)) {
+          if (d.status === 'completed' || (d.progress === 100 && !d.blocker)) {
+            const completed = await this.completeTask(target.id, d.note || 'Objective completed');
+            if (completed) {
+              summaries.push({
+                taskId: completed.id,
+                shortId: completed.shortId,
+                title: completed.title,
+                action: 'completed',
+                status: completed.status,
+                progress: completed.progress,
+                windowApp: completed.windowApp,
+                summary: d.note || 'Objective completed',
+              });
+            }
+          } else {
+            const updated = await this.updateTask(target.id, {
+              completedMilestones: d.completedMilestones,
+              addMilestones: d.addMilestones,
+              progress: d.progress,
+              status: d.status,
+              lastSummary: d.note,
+              currentBlocker: d.blocker,
+              nextPlannedAction: d.nextPlannedAction,
+            });
+            if (updated) {
+              if (d.note) {
+                const live = this.findTaskMutable(updated.id);
+                if (live) {
+                  this.appendActivity(live, { kind: 'observation', summary: d.note });
+                  this.markTaskDirty(live.id);
+                  await this.save();
+                }
+              }
+              const fresh = this.get(updated.id) ?? updated;
+              summaries.push({
+                taskId: fresh.id,
+                shortId: fresh.shortId,
+                title: fresh.title,
+                action: 'updated',
+                status: fresh.status,
+                progress: fresh.progress,
+                nextCheckAt: fresh.schedule.nextCheckAt,
+                windowApp: fresh.windowApp,
+                summary: d.note || fresh.lastSummary || 'Logged progress note',
+              });
+            }
+          }
+        } else if (d.action === 'update') {
+          if (d.status === 'completed' || (d.progress === 100 && !d.blocker)) {
+            const completed = await this.completeTask(target.id, d.note || target.lastSummary);
+            if (completed) {
+              summaries.push({
+                taskId: completed.id,
+                shortId: completed.shortId,
+                title: completed.title,
+                action: 'completed',
+                status: completed.status,
+                progress: completed.progress,
+                windowApp: completed.windowApp,
+                summary: d.note || 'Objective completed',
+              });
+            }
+            continue;
+          }
+
+          // Preserve existing milestone done state when updating milestone titles
+          const existingByTitle = new Map(target.milestones.map((m) => [m.title.toLowerCase(), m]));
+          const preservedMilestones = d.milestones?.map((title) => {
+            const prev = existingByTitle.get(title.trim().toLowerCase());
+            return { id: prev?.id, title, done: prev?.done ?? false };
+          });
+
+          const updated = await this.updateTask(target.id, {
+            title: d.title,
+            objective: d.objective,
+            instructions: d.instructions,
+            acceptanceCriteria: d.acceptanceCriteria,
+            milestones: preservedMilestones,
+            completedMilestones: d.completedMilestones,
+            addMilestones: d.addMilestones,
+            priority: d.priority,
+            progress: d.progress,
+            status: d.status,
+            lastSummary: d.note,
+            windowId: d.windowId,
+            windowApp: d.windowApp,
+            projectPath: d.projectPath,
+            currentBlocker: d.blocker,
+            nextPlannedAction: d.nextPlannedAction,
+            schedule:
+              d.scheduleMode !== undefined ||
+              d.intervalMinutes !== undefined ||
+              d.cron !== undefined ||
+              d.runAt !== undefined ||
+              d.scheduleEnabled !== undefined
+                ? {
+                    mode: d.scheduleMode,
+                    intervalMinutes: d.intervalMinutes,
+                    cron: d.cron,
+                    runAt: d.runAt,
+                    enabled: d.scheduleEnabled,
+                  }
+                : undefined,
+          });
+          if (updated) {
+            // If all milestones are now done and there is no blocker, mark completed!
+            const allDone =
+              updated.milestones.length > 0 &&
+              updated.milestones.every((m) => m.done) &&
+              !updated.currentBlocker &&
+              updated.status === 'active';
+            const finalTask = allDone
+              ? (await this.completeTask(updated.id, d.note || 'All milestones completed')) ?? updated
+              : updated;
+
+            summaries.push({
+              taskId: finalTask.id,
+              shortId: finalTask.shortId,
+              title: finalTask.title,
+              action: finalTask.status === 'completed' ? 'completed' : 'updated',
+              status: finalTask.status,
+              progress: finalTask.progress,
+              nextCheckAt: finalTask.schedule.nextCheckAt,
+              windowApp: finalTask.windowApp,
+              summary: d.note || finalTask.lastSummary || 'Updated task configuration',
+            });
+            if (d.runImmediately && finalTask.status !== 'completed') {
+              void this.runCheck(finalTask.id, 'manual');
+            }
           }
         }
+      }
+    } finally {
+      this.batchDepth = Math.max(0, this.batchDepth - 1);
+      if (this.batchDepth === 0) {
+        this.flushPendingDeltas();
       }
     }
 
     return summaries;
+  }
+
+  /**
+   * Applies a `[STEWARD_TASK_CHECK_RESULT]` block emitted during a normal chat turn
+   * so check results in task threads update task progress, milestones, and status identically to autonomous checks.
+   */
+  public async applyCheckResultFromChat(
+    idOrRef: string,
+    dir: TaskCheckResultDirective,
+    markdown = '',
+  ): Promise<TaskUpdateSummary | null> {
+    const task = this.findTaskMutable(idOrRef);
+    if (!task) return null;
+    const nowIso = new Date().toISOString();
+
+    if (dir.addMilestones?.length) {
+      for (const title of dir.addMilestones) {
+        if (!task.milestones.some((m) => m.title.toLowerCase() === title.toLowerCase())) {
+          task.milestones.push({
+            id: `ms_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+            title,
+            done: false,
+          });
+        }
+      }
+    }
+
+    const toComplete = new Set<string>(dir.completedMilestones ?? []);
+    for (const inferred of matchCompletedMilestonesInText(markdown, task.milestones)) {
+      toComplete.add(inferred);
+    }
+    for (const completedTitle of toComplete) {
+      const lower = completedTitle.toLowerCase();
+      const match = task.milestones.find(
+        (m) =>
+          !m.done &&
+          (m.title.toLowerCase() === lower ||
+            m.title.toLowerCase().includes(lower) ||
+            lower.includes(m.title.toLowerCase())),
+      );
+      if (match) {
+        match.done = true;
+        match.completedAt = nowIso;
+        this.appendActivity(task, {
+          kind: 'milestone_done',
+          summary: `Completed milestone: ${match.title}`,
+        });
+      }
+    }
+
+    if (dir.blocker !== undefined) {
+      task.currentBlocker = dir.blocker ?? undefined;
+    }
+    if (dir.nextPlannedAction) {
+      task.nextPlannedAction = dir.nextPlannedAction;
+    }
+    if (dir.decision) {
+      task.lastDecision = dir.decision;
+    }
+    const summaryText = dir.summary || extractConciseTaskSummary(markdown) || 'Updated from task chat.';
+    task.lastSummary = summaryText;
+
+    const allMilestonesDone = task.milestones.length > 0 && task.milestones.every((m) => m.done);
+    if (dir.status === 'completed' || (allMilestonesDone && !task.currentBlocker && !dir.userQuestion && dir.status !== 'blocked' && dir.status !== 'waiting_user')) {
+      const completed = await this.completeTask(task.id, summaryText);
+      if (!completed) return null;
+      return {
+        taskId: completed.id,
+        shortId: completed.shortId,
+        title: completed.title,
+        action: 'completed',
+        status: completed.status,
+        progress: completed.progress,
+        windowApp: completed.windowApp,
+        summary: summaryText,
+      };
+    }
+
+    if (dir.status) {
+      task.status = dir.status;
+    } else if (task.currentBlocker) {
+      task.status = 'blocked';
+    } else if (task.status === 'blocked' && !task.currentBlocker) {
+      task.status = 'active';
+    }
+
+    const boundWin = this.resolveTaskWindow(task);
+    task.progress = computeTaskProgress({
+      status: task.status,
+      milestones: task.milestones,
+      acceptanceCriteria: task.acceptanceCriteria,
+      activity: task.activity,
+      checkCount: task.schedule.checkCount,
+      currentProgress: task.progress,
+      explicitProgress: dir.progress,
+      boundWindowStatus: boundWin?.status,
+      hasObservedWork: true,
+    });
+
+    this.appendActivity(task, {
+      kind: task.currentBlocker ? 'blocker' : 'decision',
+      summary: summaryText,
+      decision: dir.decision,
+      actionTaken: dir.actionTaken,
+      blocker: task.currentBlocker,
+      windowId: task.windowId,
+      windowApp: task.windowApp,
+    });
+
+    this.markTaskDirty(task.id);
+    await this.save();
+    return {
+      taskId: task.id,
+      shortId: task.shortId,
+      title: task.title,
+      action: 'checked',
+      status: task.status,
+      progress: task.progress,
+      nextCheckAt: task.schedule.nextCheckAt,
+      windowApp: task.windowApp,
+      summary: summaryText,
+    };
+  }
+
+  /**
+   * Synchronizes a task's live status, progress, milestones, and summary when a Steward chat turn
+   * finishes inside its thread (`task:<id>`) or references the task without emitting a directive.
+   */
+  public async syncFromChatTurn(
+    idOrRef: string,
+    info: {
+      markdown: string;
+      steps?: string[];
+      hasPendingQuestion?: boolean;
+      relayedWindowId?: string;
+      relayedMessage?: string;
+    },
+  ): Promise<TaskUpdateSummary | null> {
+    const task = this.findTaskMutable(idOrRef);
+    if (!task || task.status === 'completed' || task.status === 'failed') return null;
+
+    const signal = analyzeTaskChatOutcome({
+      task,
+      text: info.markdown,
+      steps: info.steps,
+      hasPendingQuestion: info.hasPendingQuestion,
+      source: 'task_chat',
+    });
+
+    // If Steward relayed an instruction to a coding window during this chat turn, bind & track ownership
+    if (info.relayedWindowId) {
+      const win = this.inventory.getWindow(info.relayedWindowId);
+      if (win) {
+        if (!task.windowId) {
+          task.windowId = win.id;
+          task.windowApp = win.app;
+          task.windowTitle = win.title;
+        }
+        if (win.projectPath && !task.projectPath) {
+          task.projectPath = win.projectPath;
+        }
+        this.windowBusyOwner.set(win.id, { taskId: task.id, sinceMs: Date.now() });
+        const projKey = this.projectKeyForTask(task);
+        if (projKey) this.projectBusyOwner.set(projKey, { taskId: task.id, sinceMs: Date.now() });
+      }
+      this.appendActivity(task, {
+        kind: 'instructed_window',
+        summary: info.relayedMessage
+          ? `Instructed ${win?.app ?? task.windowApp ?? 'coding agent'}: "${info.relayedMessage.slice(0, 120)}"`
+          : signal.summary || 'Relayed instruction to coding agent',
+        windowId: info.relayedWindowId,
+        windowApp: win?.app ?? task.windowApp,
+      });
+    }
+
+    const nowIso = new Date().toISOString();
+    let changed = Boolean(info.relayedWindowId);
+
+    for (const msTitle of signal.matchedMilestones) {
+      const match = task.milestones.find((m) => !m.done && m.title.toLowerCase() === msTitle.toLowerCase());
+      if (match) {
+        match.done = true;
+        match.completedAt = nowIso;
+        changed = true;
+        this.appendActivity(task, {
+          kind: 'milestone_done',
+          summary: `Completed milestone: ${match.title}`,
+        });
+      }
+    }
+
+    if (signal.verifiedDone) {
+      const completed = await this.completeTask(task.id, signal.summary || 'Verified complete in task thread');
+      if (!completed) return null;
+      return {
+        taskId: completed.id,
+        shortId: completed.shortId,
+        title: completed.title,
+        action: 'completed',
+        status: completed.status,
+        progress: completed.progress,
+        windowApp: completed.windowApp,
+        summary: completed.lastSummary,
+      };
+    }
+
+    const boundWin = this.resolveTaskWindow(task);
+    const nextProgress = computeTaskProgress({
+      status: task.status,
+      milestones: task.milestones,
+      acceptanceCriteria: task.acceptanceCriteria,
+      activity: task.activity,
+      checkCount: task.schedule.checkCount,
+      currentProgress: task.progress,
+      explicitProgress: signal.suggestedProgress,
+      boundWindowStatus: boundWin?.status,
+      hasObservedWork: signal.matchedMilestones.length > 0 || (signal.suggestedProgress ?? 0) >= 35,
+    });
+
+    if (nextProgress !== task.progress) {
+      task.progress = nextProgress;
+      changed = true;
+    }
+
+    if (signal.hasBlocker && signal.blockerText) {
+      task.currentBlocker = signal.blockerText;
+      if (task.status === 'active') task.status = 'blocked';
+      changed = true;
+    }
+
+    if (signal.summary && signal.summary !== task.lastSummary) {
+      task.lastSummary = signal.summary;
+      changed = true;
+      if (!info.relayedWindowId) {
+        this.appendActivity(task, {
+          kind: signal.hasBlocker ? 'blocker' : 'observation',
+          summary: signal.summary,
+          windowId: task.windowId,
+          windowApp: task.windowApp,
+        });
+      }
+    }
+
+    if (!changed) return null;
+
+    this.markTaskDirty(task.id);
+    await this.save();
+    return {
+      taskId: task.id,
+      shortId: task.shortId,
+      title: task.title,
+      action: 'updated',
+      status: task.status,
+      progress: task.progress,
+      nextCheckAt: task.schedule.nextCheckAt,
+      windowApp: task.windowApp,
+      summary: task.lastSummary,
+    };
+  }
+
+  /**
+   * Notifies TaskOrchestrator when a prompt is relayed to a coding agent window (from Window chat,
+   * IDE quick action, or General/Task chat) so the bound task reflects live activity immediately
+   * and owns the window completion callback.
+   */
+  public onWindowRelayed(
+    windowId: string,
+    message: string,
+    options?: { taskId?: string },
+  ): void {
+    const win = this.inventory.getWindow(windowId);
+    const targetTask = options?.taskId
+      ? this.findTaskMutable(options.taskId)
+      : this.findLeadBoundTaskForWindow(windowId);
+    if (!targetTask || targetTask.status === 'completed' || targetTask.status === 'failed' || targetTask.status === 'paused') {
+      return;
+    }
+
+    if (win) {
+      if (!targetTask.windowId) {
+        targetTask.windowId = win.id;
+        targetTask.windowApp = win.app;
+        targetTask.windowTitle = win.title;
+      }
+      if (win.projectPath && !targetTask.projectPath) {
+        targetTask.projectPath = win.projectPath;
+      }
+    }
+
+    this.windowBusyOwner.set(windowId, { taskId: targetTask.id, sinceMs: Date.now() });
+    const projKey = this.projectKeyForTask(targetTask);
+    if (projKey) this.projectBusyOwner.set(projKey, { taskId: targetTask.id, sinceMs: Date.now() });
+
+    const preview = message.trim().slice(0, 120);
+    const appLabel = win?.app ?? targetTask.windowApp ?? 'coding agent';
+    targetTask.lastSummary = preview
+      ? `Instructed ${appLabel}: "${preview}"`
+      : `Sent update to ${appLabel}`;
+
+    this.appendActivity(targetTask, {
+      kind: 'instructed_window',
+      summary: targetTask.lastSummary,
+      windowId,
+      windowApp: appLabel,
+    });
+
+    targetTask.progress = computeTaskProgress({
+      status: targetTask.status,
+      milestones: targetTask.milestones,
+      acceptanceCriteria: targetTask.acceptanceCriteria,
+      activity: targetTask.activity,
+      checkCount: targetTask.schedule.checkCount,
+      currentProgress: targetTask.progress,
+      boundWindowStatus: 'working',
+    });
+
+    this.markTaskDirty(targetTask.id);
+    void this.save({ immediateFlush: false }).catch(() => undefined);
+  }
+
+  private findBoundTasksForWindow(windowId: string): AgentTask[] {
+    const busyOwnerId = this.windowBusyOwner.get(windowId)?.taskId;
+    const bound = this.tasks.filter(
+      (t) =>
+        (t.status === 'active' || t.status === 'blocked') &&
+        this.resolveTaskWindow(t)?.id === windowId,
+    );
+    bound.sort((a, b) => {
+      if (busyOwnerId) {
+        if (a.id === busyOwnerId && b.id !== busyOwnerId) return -1;
+        if (b.id === busyOwnerId && a.id !== busyOwnerId) return 1;
+      }
+      const pa = PRIORITY_RANK[a.priority] ?? 1;
+      const pb = PRIORITY_RANK[b.priority] ?? 1;
+      if (pa !== pb) return pa - pb;
+      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+    });
+    return bound;
+  }
+
+  private findLeadBoundTaskForWindow(windowId: string): AgentTask | undefined {
+    return this.findBoundTasksForWindow(windowId)[0];
+  }
+
+  private scheduleWindowTriggeredCheck(leadTask: AgentTask, winId: string): void {
+    if (!leadTask.schedule.enabled) return;
+    if (this.checkingTaskIds.has(leadTask.id)) {
+      this.pendingRecheckAfterCurrent.add(leadTask.id);
+      return;
+    }
+
+    const lastCheckMs = leadTask.schedule.lastCheckAt ? new Date(leadTask.schedule.lastCheckAt).getTime() : 0;
+    const elapsed = Date.now() - lastCheckMs;
+    const delayMs =
+      elapsed < this.windowCooldownMs
+        ? Math.max(this.windowDebounceMs, this.windowCooldownMs - elapsed)
+        : this.windowDebounceMs;
+
+    const existingTimer = this.windowEventDebounce.get(winId);
+    if (existingTimer) clearTimeout(existingTimer);
+    const debounce = setTimeout(() => {
+      this.windowEventDebounce.delete(winId);
+      void this.runCheck(leadTask.id, 'window_event');
+    }, delayMs);
+    this.windowEventDebounce.set(winId, debounce);
+  }
+
+  /**
+   * Real-time bridge from watched coding-agent windows (WindowInventory reads & watchForAgentReply)
+   * directly into bound tasks so progress, live summaries, and completion checks react immediately
+   * even if the window settled between polls without catching a working->idle transition.
+   */
+  public onWindowOutputObserved(
+    win: WindowEntry,
+    output: StructuredOutput,
+    source: 'inventory' | 'watch_reply' = 'inventory',
+  ): void {
+    const winId = win.id;
+    const prevHash = this.lastObservedContentHash.get(winId);
+    const hashChanged = prevHash !== output.contentHash;
+    this.lastObservedContentHash.set(winId, output.contentHash);
+
+    const leadTask = this.findLeadBoundTaskForWindow(winId);
+    if (!leadTask) return;
+
+    const nowMs = Date.now();
+    if (output.status === 'working') {
+      const lastLiveMs = this.lastWindowLiveUpdateMs.get(leadTask.id) ?? 0;
+      if (nowMs - lastLiveMs < 4_000 && leadTask.progress > 0) return;
+      this.lastWindowLiveUpdateMs.set(leadTask.id, nowMs);
+
+      const liveNote = output.oneLineStatus
+        ? `${win.app}: ${output.oneLineStatus}`
+        : `${win.app} is actively working…`;
+      const nextProgress = computeTaskProgress({
+        status: leadTask.status,
+        milestones: leadTask.milestones,
+        acceptanceCriteria: leadTask.acceptanceCriteria,
+        activity: leadTask.activity,
+        checkCount: leadTask.schedule.checkCount,
+        currentProgress: leadTask.progress,
+        boundWindowStatus: 'working',
+      });
+      if (leadTask.progress !== nextProgress || leadTask.lastSummary !== liveNote) {
+        leadTask.progress = nextProgress;
+        leadTask.lastSummary = liveNote;
+        leadTask.updatedAt = new Date(nowMs).toISOString();
+        this.markTaskDirty(leadTask.id);
+        this.scheduleDeltaFlush(false);
+      }
+      return;
+    }
+
+    // Only react on settled output if content actually changed or watch_reply delivered a fresh response
+    if (!hashChanged && source !== 'watch_reply') return;
+
+    const prevOwner = this.windowBusyOwner.get(winId);
+    if (output.status === 'idle' || output.status === 'waiting_for_input' || output.status === 'error') {
+      this.windowBusyOwner.delete(winId);
+      if (prevOwner && output.status === 'idle') {
+        const ownerTask = this.tasks.find((t) => t.id === prevOwner.taskId);
+        if (ownerTask) {
+          this.releaseTaskResourcesAndWakeWaiters(ownerTask, ownerTask.lastSummary, false);
+        }
+      }
+    }
+
+    // Immediate zero-LLM progress & summary update from observed coding-agent reply
+    const signal = analyzeTaskChatOutcome({
+      task: leadTask,
+      text: output.markdown,
+      windowStatus: output.status,
+      source: 'window_reply',
+    });
+
+    const nowIso = new Date(nowMs).toISOString();
+    let mutated = false;
+    for (const msTitle of signal.matchedMilestones) {
+      const match = leadTask.milestones.find((m) => !m.done && m.title.toLowerCase() === msTitle.toLowerCase());
+      if (match) {
+        match.done = true;
+        match.completedAt = nowIso;
+        mutated = true;
+        this.appendActivity(leadTask, {
+          kind: 'milestone_done',
+          summary: `Completed milestone: ${match.title}`,
+          windowId: winId,
+          windowApp: win.app,
+        });
+      }
+    }
+
+    const nextProgress = computeTaskProgress({
+      status: leadTask.status,
+      milestones: leadTask.milestones,
+      acceptanceCriteria: leadTask.acceptanceCriteria,
+      activity: leadTask.activity,
+      checkCount: leadTask.schedule.checkCount,
+      currentProgress: leadTask.progress,
+      explicitProgress: signal.suggestedProgress,
+      boundWindowStatus: output.status,
+      hasObservedWork: output.status === 'idle' && Boolean(signal.summary),
+    });
+
+    const summaryLine =
+      signal.summary
+        ? `${win.app} posted: ${signal.summary}`
+        : `${win.app} finished (${output.oneLineStatus || output.status})`;
+
+    if (nextProgress !== leadTask.progress || leadTask.lastSummary !== summaryLine) {
+      leadTask.progress = nextProgress;
+      leadTask.lastSummary = summaryLine.slice(0, 220);
+      this.appendActivity(leadTask, {
+        kind: output.status === 'error' ? 'blocker' : 'observation',
+        summary: leadTask.lastSummary,
+        windowId: winId,
+        windowApp: win.app,
+      });
+      mutated = true;
+    }
+
+    if (mutated) {
+      this.markTaskDirty(leadTask.id);
+      void this.save({ immediateFlush: false }).catch(() => undefined);
+    }
+
+    // Schedule autonomous verification check to confirm criteria & mark completed
+    if (leadTask.schedule.enabled) {
+      this.scheduleWindowTriggeredCheck(leadTask, winId);
+    }
   }
 
   /**
@@ -1216,12 +2021,37 @@ export class TaskOrchestrator extends EventEmitter {
    */
   public onWindowTransition(tr: WindowTransitionEvent): void {
     const winId = tr.window.id;
+    const prevOwner = this.windowBusyOwner.get(winId);
+
+    if (tr.nextStatus === 'working') {
+      const lead = this.findLeadBoundTaskForWindow(winId);
+      if (lead && lead.progress === 0) {
+        lead.progress = computeTaskProgress({
+          status: lead.status,
+          milestones: lead.milestones,
+          acceptanceCriteria: lead.acceptanceCriteria,
+          activity: lead.activity,
+          checkCount: lead.schedule.checkCount,
+          currentProgress: lead.progress,
+          boundWindowStatus: 'working',
+        });
+        lead.lastSummary = tr.window.oneLineStatus
+          ? `${tr.window.app}: ${tr.window.oneLineStatus}`
+          : `${tr.window.app} is working…`;
+        lead.updatedAt = new Date().toISOString();
+        this.markTaskDirty(lead.id);
+        this.scheduleDeltaFlush(false);
+      }
+      return;
+    }
+
+    const boundTasks = this.findBoundTasksForWindow(winId).filter((t) => t.schedule.enabled);
+
     if (tr.nextStatus === 'idle' || tr.nextStatus === 'waiting_for_input' || tr.nextStatus === 'error') {
-      const prevOwner = this.windowBusyOwner.get(winId);
       this.windowBusyOwner.delete(winId);
-      if (prevOwner) {
+      if (prevOwner && tr.nextStatus === 'idle') {
         const ownerTask = this.tasks.find((t) => t.id === prevOwner.taskId);
-        if (ownerTask && tr.nextStatus === 'idle') {
+        if (ownerTask) {
           this.releaseTaskResourcesAndWakeWaiters(ownerTask, ownerTask.lastSummary, false);
         }
       }
@@ -1231,38 +2061,12 @@ export class TaskOrchestrator extends EventEmitter {
       (tr.previousStatus === 'working' && tr.nextStatus === 'idle') ||
       tr.nextStatus === 'waiting_for_input' ||
       tr.nextStatus === 'error';
-    if (!interesting) return;
-
-    const boundTasks = this.tasks.filter(
-      (t) =>
-        (t.status === 'active' || t.status === 'blocked') &&
-        t.schedule.enabled &&
-        this.resolveTaskWindow(t)?.id === winId,
-    );
-    if (boundTasks.length === 0) return;
-
-    // Pick highest-priority ready task bound to this window
-    boundTasks.sort((a, b) => {
-      const pa = PRIORITY_RANK[a.priority] ?? 1;
-      const pb = PRIORITY_RANK[b.priority] ?? 1;
-      if (pa !== pb) return pa - pb;
-      return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-    });
+    if (!interesting || boundTasks.length === 0) return;
 
     const leadTask = boundTasks[0];
-    if (!leadTask || this.checkingTaskIds.has(leadTask.id)) return;
+    if (!leadTask) return;
 
-    // Cooldown: avoid reacting within 20s of the last check
-    const lastCheckMs = leadTask.schedule.lastCheckAt ? new Date(leadTask.schedule.lastCheckAt).getTime() : 0;
-    if (Date.now() - lastCheckMs < 20_000) return;
-
-    const existingTimer = this.windowEventDebounce.get(winId);
-    if (existingTimer) clearTimeout(existingTimer);
-    const debounce = setTimeout(() => {
-      this.windowEventDebounce.delete(winId);
-      void this.runCheck(leadTask.id, 'window_event');
-    }, 2500);
-    this.windowEventDebounce.set(winId, debounce);
+    this.scheduleWindowTriggeredCheck(leadTask, winId);
   }
 
   /**
@@ -1331,8 +2135,8 @@ export class TaskOrchestrator extends EventEmitter {
           windowId: task.windowId,
           windowApp: task.windowApp,
         });
+        this.markTaskDirty(task.id);
         await this.save();
-        this.emitTaskUpdate(task);
         return this.cloneTask(task);
       }
 
@@ -1352,8 +2156,8 @@ export class TaskOrchestrator extends EventEmitter {
               windowId: resolvedWin.id,
               windowApp: resolvedWin.app,
             });
+            this.markTaskDirty(task.id);
             await this.save();
-            this.emitTaskUpdate(task);
             return this.cloneTask(task);
           }
           this.windowBusyOwner.delete(resolvedWin.id);
@@ -1385,8 +2189,8 @@ export class TaskOrchestrator extends EventEmitter {
             windowId: task.windowId,
             windowApp: task.windowApp,
           });
+          this.markTaskDirty(task.id);
           await this.save();
-          this.emitTaskUpdate(task);
           return this.cloneTask(task);
         }
         this.projectBusyOwner.delete(projKey);
@@ -1404,8 +2208,8 @@ export class TaskOrchestrator extends EventEmitter {
         windowId: task.windowId,
         windowApp: task.windowApp,
       });
+      this.markTaskDirty(task.id);
       await this.save();
-      this.emitTaskUpdate(task);
       return this.cloneTask(task);
     }
 
@@ -1419,7 +2223,7 @@ export class TaskOrchestrator extends EventEmitter {
     const now = new Date();
     task.schedule.lastCheckAt = now.toISOString();
     task.schedule.checkCount += 1;
-    this.emitTaskUpdate(task);
+    this.emitTaskUpdate(task, { immediate: true });
 
     try {
       const boundWindowOutput = resolvedWin
@@ -1442,10 +2246,15 @@ export class TaskOrchestrator extends EventEmitter {
       const recentHandoffNote =
         candidateHandoff && candidateHandoff.fromTaskId !== task.id ? candidateHandoff : undefined;
 
-      const realitySnapshot =
-        isReconcile || task.status === 'waiting_user' || task.status === 'blocked'
-          ? await this.gatherRealitySnapshot(task, resolvedWin)
-          : undefined;
+      const shouldGatherReality =
+        isReconcile ||
+        task.status === 'waiting_user' ||
+        task.status === 'blocked' ||
+        (Boolean(task.projectPath || resolvedWin?.projectPath) &&
+          (!resolvedWin || resolvedWin.status === 'idle' || triggerReason === 'window_event'));
+      const realitySnapshot = shouldGatherReality
+        ? await this.gatherRealitySnapshot(task, resolvedWin)
+        : undefined;
 
       const execRes = await this.callbacks.executeTaskCheck({
         task: this.cloneTask(task),
@@ -1537,32 +2346,41 @@ export class TaskOrchestrator extends EventEmitter {
           }
         }
       }
-      if (dir?.completedMilestones && dir.completedMilestones.length > 0) {
-        for (const completedTitle of dir.completedMilestones) {
-          const lower = completedTitle.toLowerCase();
-          const match = task.milestones.find(
-            (m) => !m.done && (m.title.toLowerCase() === lower || m.title.toLowerCase().includes(lower) || lower.includes(m.title.toLowerCase())),
-          );
-          if (match) {
-            match.done = true;
-            match.completedAt = finishIso;
-            this.appendActivity(task, {
-              kind: 'milestone_done',
-              summary: `Completed milestone: ${match.title}`,
-            });
-          }
+
+      const fallbackSignal = !dir
+        ? analyzeTaskChatOutcome({
+            task,
+            text: execRes.markdown,
+            windowStatus: resolvedWin?.status,
+            source: 'task_chat',
+          })
+        : null;
+
+      const completedTitles = new Set<string>(dir?.completedMilestones ?? []);
+      if (completedTitles.size === 0 && execRes.markdown) {
+        for (const inferred of matchCompletedMilestonesInText(execRes.markdown, task.milestones)) {
+          completedTitles.add(inferred);
         }
       }
-
-      if (dir?.progress !== undefined) {
-        task.progress = Math.max(0, Math.min(100, Math.round(dir.progress)));
-      } else if (task.milestones.length > 0) {
-        const doneCount = task.milestones.filter((m) => m.done).length;
-        task.progress = Math.round((doneCount / task.milestones.length) * 100);
+      for (const completedTitle of completedTitles) {
+        const lower = completedTitle.toLowerCase();
+        const match = task.milestones.find(
+          (m) => !m.done && (m.title.toLowerCase() === lower || m.title.toLowerCase().includes(lower) || lower.includes(m.title.toLowerCase())),
+        );
+        if (match) {
+          match.done = true;
+          match.completedAt = finishIso;
+          this.appendActivity(task, {
+            kind: 'milestone_done',
+            summary: `Completed milestone: ${match.title}`,
+          });
+        }
       }
 
       if (dir?.blocker !== undefined) {
         task.currentBlocker = dir.blocker ?? undefined;
+      } else if (fallbackSignal?.hasBlocker && fallbackSignal.blockerText) {
+        task.currentBlocker = fallbackSignal.blockerText;
       }
       if (dir?.nextPlannedAction) {
         task.nextPlannedAction = dir.nextPlannedAction;
@@ -1570,11 +2388,16 @@ export class TaskOrchestrator extends EventEmitter {
       if (dir?.decision) {
         task.lastDecision = dir.decision;
       }
-      const summaryText = dir?.summary || execRes.markdown.slice(0, 220) || 'Completed autonomous check.';
+      const summaryText =
+        dir?.summary ||
+        fallbackSignal?.summary ||
+        extractConciseTaskSummary(execRes.markdown, 220) ||
+        'Completed autonomous check.';
       task.lastSummary = summaryText;
 
       // Handle interactive question escalation to user
       let newQuestion: InteractivePrompt | undefined;
+      const allMilestonesDone = task.milestones.length > 0 && task.milestones.every((m) => m.done);
       if (dir?.userQuestion && dir.userQuestion.options.length > 0) {
         newQuestion = {
           ...dir.userQuestion,
@@ -1592,12 +2415,47 @@ export class TaskOrchestrator extends EventEmitter {
           task.pendingQuestion = undefined;
           task.staleNote = undefined;
         }
+      } else if (fallbackSignal?.verifiedDone) {
+        task.status = 'completed';
+        task.pendingQuestion = undefined;
+        task.staleNote = undefined;
       } else if (task.currentBlocker) {
         task.status = 'blocked';
+      } else if (allMilestonesDone) {
+        task.status = 'completed';
+        task.pendingQuestion = undefined;
+        task.staleNote = undefined;
       } else if (task.status === 'blocked' && !task.currentBlocker) {
         task.status = 'active';
         task.staleNote = undefined;
       }
+
+      // If all milestones are now verified done and no blocker/question/explicit pause exists, auto-complete!
+      if (
+        allMilestonesDone &&
+        task.status === 'active' &&
+        !task.currentBlocker &&
+        !newQuestion
+      ) {
+        task.status = 'completed';
+      }
+
+      // Derive meaningful progress from milestones, directive hint, and real execution state
+      task.progress = computeTaskProgress({
+        status: task.status,
+        milestones: task.milestones,
+        acceptanceCriteria: task.acceptanceCriteria,
+        activity: task.activity,
+        checkCount: task.schedule.checkCount,
+        currentProgress: task.progress,
+        explicitProgress: dir?.progress ?? fallbackSignal?.suggestedProgress,
+        boundWindowStatus: resolvedWin?.status,
+        hasObservedWork: Boolean(
+          relayedNote ||
+            (realitySnapshot && realitySnapshot.recentCommitsSinceLastUpdate.length > 0) ||
+            (boundWindowOutput && boundWindowOutput.status === 'idle' && boundWindowOutput.source !== 'none'),
+        ),
+      });
 
       if (
         isReconcile &&
@@ -1618,6 +2476,12 @@ export class TaskOrchestrator extends EventEmitter {
         task.currentBlocker = undefined;
         task.pendingQuestion = undefined;
         task.staleNote = undefined;
+        for (const m of task.milestones) {
+          if (!m.done) {
+            m.done = true;
+            m.completedAt = finishIso;
+          }
+        }
       } else if (task.status === 'paused' || task.status === 'failed' || task.status === 'waiting_user') {
         task.schedule.nextCheckAt = undefined;
       } else {
@@ -1785,8 +2649,20 @@ export class TaskOrchestrator extends EventEmitter {
       } else if (handoffText) {
         this.recordResourceHandoff(task, handoffText);
       }
+      this.markTaskDirty(task.id);
       await this.save();
-      this.emitTaskUpdate(task);
+
+      if (
+        this.pendingRecheckAfterCurrent.delete(task.id) &&
+        (task.status === 'active' || task.status === 'blocked') &&
+        task.schedule.enabled
+      ) {
+        const timer = setTimeout(() => {
+          this.wakeupTimers.delete(timer);
+          void this.runCheck(task.id, 'window_event');
+        }, 250);
+        this.wakeupTimers.add(timer);
+      }
     }
 
     return this.cloneTask(task);
@@ -1919,6 +2795,10 @@ export class TaskOrchestrator extends EventEmitter {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.deltaFlushTimer) {
+      clearTimeout(this.deltaFlushTimer);
+      this.deltaFlushTimer = null;
+    }
     for (const timer of this.windowEventDebounce.values()) {
       clearTimeout(timer);
     }
@@ -1927,5 +2807,6 @@ export class TaskOrchestrator extends EventEmitter {
       clearTimeout(timer);
     }
     this.wakeupTimers.clear();
+    this.pendingRecheckAfterCurrent.clear();
   }
 }

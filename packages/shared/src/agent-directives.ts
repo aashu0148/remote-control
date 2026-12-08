@@ -16,8 +16,11 @@ export interface TaskActionDirective {
   instructions?: string;
   acceptanceCriteria?: string[];
   milestones?: string[];
+  completedMilestones?: string[];
+  addMilestones?: string[];
   priority?: TaskPriority;
   progress?: number;
+  status?: TaskStatus;
   windowId?: string;
   windowApp?: string;
   projectPath?: string;
@@ -220,6 +223,16 @@ function normalizeTaskActions(raw: unknown): TaskActionDirective[] {
         ? o.scheduleMode
         : undefined;
 
+    const validStatuses = new Set(['active', 'waiting_user', 'blocked', 'paused', 'completed', 'failed']);
+    const status: TaskStatus | undefined =
+      typeof o.status === 'string' && validStatuses.has(o.status) ? (o.status as TaskStatus) : undefined;
+    const noteText =
+      typeof o.note === 'string' && o.note.trim()
+        ? o.note.trim()
+        : typeof o.summary === 'string' && o.summary.trim()
+          ? o.summary.trim()
+          : undefined;
+
     out.push({
       action: action as TaskActionDirective['action'],
       taskRef:
@@ -239,8 +252,15 @@ function normalizeTaskActions(raw: unknown): TaskActionDirective[] {
       milestones: Array.isArray(o.milestones)
         ? o.milestones.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
         : undefined,
+      completedMilestones: Array.isArray(o.completedMilestones)
+        ? o.completedMilestones.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+        : undefined,
+      addMilestones: Array.isArray(o.addMilestones)
+        ? o.addMilestones.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+        : undefined,
       priority,
       progress: typeof o.progress === 'number' && Number.isFinite(o.progress) ? Math.max(0, Math.min(100, Math.round(o.progress))) : undefined,
+      status,
       windowId: typeof o.windowId === 'string' && o.windowId.trim() ? o.windowId.trim() : undefined,
       windowApp: typeof o.windowApp === 'string' && o.windowApp.trim() ? o.windowApp.trim() : undefined,
       projectPath: typeof o.projectPath === 'string' && o.projectPath.trim() ? o.projectPath.trim() : undefined,
@@ -254,7 +274,7 @@ function normalizeTaskActions(raw: unknown): TaskActionDirective[] {
       scheduleEnabled: typeof o.scheduleEnabled === 'boolean' ? o.scheduleEnabled : undefined,
       blocker: o.blocker === null ? null : typeof o.blocker === 'string' ? o.blocker.trim() : undefined,
       nextPlannedAction: typeof o.nextPlannedAction === 'string' ? o.nextPlannedAction.trim() : undefined,
-      note: typeof o.note === 'string' ? o.note.trim() : undefined,
+      note: noteText,
       runImmediately: typeof o.runImmediately === 'boolean' ? o.runImmediately : undefined,
     });
   }

@@ -17,6 +17,23 @@ if echo "$APP" | grep -qiE 'terminal|alacritty|kitty|konsole|xterm|wezterm|ghost
   IS_TERMINAL=1
 fi
 
+# Safety net: strip leading Steward routing preambles ("New task in the X repo", "Ask Antigravity to ...", etc.)
+if [[ -n "$MESSAGE" ]] && command -v node >/dev/null 2>&1; then
+  SANITIZED_MSG="$(node --input-type=module -e '
+    import { pathToFileURL } from "node:url";
+    const [rootDir, rawMsg] = process.argv.slice(1);
+    try {
+      const mod = await import(pathToFileURL(`${rootDir}/scripts/macos/ide-adapters.mjs`).href);
+      process.stdout.write(mod.stripRoutingPreamble(rawMsg).text);
+    } catch {
+      process.stdout.write(rawMsg);
+    }
+  ' "$ROOT" "$MESSAGE" 2>/dev/null || printf '%s' "$MESSAGE")"
+  if [[ -n "$SANITIZED_MSG" ]]; then
+    MESSAGE="$SANITIZED_MSG"
+  fi
+fi
+
 MEDIA_PATHS=()
 if [[ -n "$MEDIA_JSON" && "$MEDIA_JSON" != "[]" ]]; then
   while IFS= read -r line; do

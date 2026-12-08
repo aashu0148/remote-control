@@ -1,8 +1,14 @@
 import crypto from 'node:crypto';
-import type { WindowStatus } from './types.js';
+import type { WindowConversation, WindowStatus } from './types.js';
+import {
+  parseWindowConversation,
+  type ParseConversationContext,
+} from './output-conversation.js';
 
 export interface AnalyzedOutput {
   markdown: string;
+  cleanText: string;
+  conversation?: WindowConversation;
   status: WindowStatus;
   oneLineStatus: string;
   waitingPrompt?: string;
@@ -106,8 +112,12 @@ export function analyzeAgentOutput(
   previousHash?: string,
   secondsSinceLastChange = 999,
   stuckAfterSeconds = 300,
+  context?: ParseConversationContext,
 ): AnalyzedOutput {
-  const markdown = normalizeToMarkdown(rawText);
+  const conversation = context ? parseWindowConversation(rawText, context) : undefined;
+  const fallbackMarkdown = normalizeToMarkdown(rawText);
+  const cleanText = conversation?.cleanText || fallbackMarkdown;
+  const markdown = cleanText || fallbackMarkdown;
   const contentHash = hashContent(markdown);
   const tail = markdown.slice(-1500);
   const nonEmptyLines = tail
@@ -132,6 +142,8 @@ export function analyzeAgentOutput(
           ?.trim() ?? lastNonEmptyLine;
       return {
         markdown,
+        cleanText,
+        conversation,
         status: 'waiting_for_input',
         oneLineStatus: `Waiting: ${promptLine.slice(0, 80)}`,
         waitingPrompt: promptLine.slice(0, 200),
@@ -145,6 +157,8 @@ export function analyzeAgentOutput(
     const mins = Math.max(1, Math.round(secondsSinceLastChange / 60));
     return {
       markdown,
+      cleanText,
+      conversation,
       status: 'waiting_for_input',
       oneLineStatus: `Possibly stuck (${mins}m no change): ${lastNonEmptyLine.slice(0, 60)}`,
       waitingPrompt: `Agent appears stuck — no output change for ${mins} minutes while showing "${lastNonEmptyLine.slice(0, 100)}"`,
@@ -164,6 +178,8 @@ export function analyzeAgentOutput(
             ?.trim() ?? lastNonEmptyLine;
         return {
           markdown,
+          cleanText,
+          conversation,
           status: 'error',
           oneLineStatus: `Error: ${errLine.slice(0, 80)}`,
           errorSummary: errLine.slice(0, 200),
@@ -177,6 +193,8 @@ export function analyzeAgentOutput(
   if (changedJustNow || secondsSinceLastChange < 10 || hasWorkingSignal) {
     return {
       markdown,
+      cleanText,
+      conversation,
       status: 'working',
       oneLineStatus: lastNonEmptyLine ? `Working — ${lastNonEmptyLine.slice(0, 72)}` : 'Working…',
       contentHash,
@@ -186,6 +204,8 @@ export function analyzeAgentOutput(
   // 4. Otherwise idle
   return {
     markdown,
+    cleanText,
+    conversation,
     status: 'idle',
     oneLineStatus: lastNonEmptyLine ? lastNonEmptyLine.slice(0, 84) : 'Idle',
     contentHash,

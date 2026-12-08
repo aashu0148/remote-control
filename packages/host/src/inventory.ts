@@ -37,6 +37,13 @@ export interface WindowTransitionEvent {
   reason?: string;
 }
 
+export interface WindowOutputEvent {
+  window: WindowEntry;
+  output: StructuredOutput;
+  contentChanged: boolean;
+  previousStatus: WindowStatus;
+}
+
 export class WindowInventory extends EventEmitter {
   private readonly runner: ScriptRunner;
   private readonly contextEnricher?: WindowContextEnricher;
@@ -179,23 +186,29 @@ export class WindowInventory extends EventEmitter {
       for (const line of lines) {
         try {
           const obj = JSON.parse(line) as { type?: string; message?: { role?: string; content?: unknown } };
-          if (obj.message?.role === 'assistant') {
-            const c = obj.message.content;
+          const role = obj.message?.role;
+          if (role === 'assistant' || role === 'user') {
+            const c = obj.message?.content;
+            let text = '';
             if (typeof c === 'string') {
-              turns.push(c);
+              text = c.trim();
             } else if (Array.isArray(c)) {
-              const texts = c
+              text = c
                 .filter((b): b is { type: string; text?: string } => typeof b === 'object' && b !== null && 'type' in b && b.type === 'text')
                 .map((b) => b.text ?? '')
-                .filter(Boolean);
-              if (texts.length > 0) turns.push(texts.join('\n'));
+                .filter(Boolean)
+                .join('\n')
+                .trim();
+            }
+            if (text) {
+              turns.push(`${role === 'user' ? '## You' : '## Claude'}\n${text}`);
             }
           }
         } catch {
           // ignore malformed line
         }
       }
-      return turns.length > 0 ? turns.slice(-3).join('\n\n---\n\n') : null;
+      return turns.length > 0 ? turns.slice(-6).join('\n\n') : null;
     } catch {
       return null;
     }
@@ -286,21 +299,25 @@ export class WindowInventory extends EventEmitter {
             payload?: { role?: string; content?: Array<{ text?: string }> | string };
             content?: string;
           };
-          if (obj.payload?.role === 'assistant') {
-            const c = obj.payload.content;
-            if (typeof c === 'string') turns.push(c);
+          const role = obj.payload?.role;
+          if (role === 'assistant' || role === 'user') {
+            const c = obj.payload?.content;
+            let text = '';
+            if (typeof c === 'string') text = c.trim();
             else if (Array.isArray(c)) {
-              const t = c.map((x) => x.text ?? '').filter(Boolean).join('\n');
-              if (t) turns.push(t);
+              text = c.map((x) => x.text ?? '').filter(Boolean).join('\n').trim();
             }
-          } else if (obj.type === 'agent_message' && typeof obj.content === 'string') {
-            turns.push(obj.content);
+            if (text) {
+              turns.push(`${role === 'user' ? '## You' : '## Codex'}\n${text}`);
+            }
+          } else if (obj.type === 'agent_message' && typeof obj.content === 'string' && obj.content.trim()) {
+            turns.push(`## Codex\n${obj.content.trim()}`);
           }
         } catch {
           // ignore malformed line
         }
       }
-      return turns.length > 0 ? turns.slice(-3).join('\n\n---\n\n') : null;
+      return turns.length > 0 ? turns.slice(-6).join('\n\n') : null;
     } catch {
       return null;
     }
@@ -550,8 +567,14 @@ export class WindowInventory extends EventEmitter {
         ? `${rawText}\n\n[Modal Dialog Open: ${dialogs.join(', ')} — waiting for user input]`
         : rawText;
 
-    const analyzed = analyzeAgentOutput(augmentedText, prevHash, secondsSinceChange);
-    if (prevHash !== analyzed.contentHash) {
+    const analyzed = analyzeAgentOutput(augmentedText, prevHash, secondsSinceChange, 300, {
+      app: win.app,
+      title: win.title,
+      agentKind: win.agentKind,
+      source,
+    });
+    const contentChanged = prevHash !== analyzed.contentHash;
+    if (contentChanged) {
       this.lastHashByWin.set(win.id, analyzed.contentHash);
       this.lastChangedByWin.set(win.id, now);
     }
@@ -576,6 +599,8 @@ export class WindowInventory extends EventEmitter {
       title: win.title,
       markdown: analyzed.markdown || unreadableMessage,
       rawText: augmentedText,
+      cleanText: analyzed.cleanText || undefined,
+      conversation: analyzed.conversation,
       source,
       capturedAt: new Date(now).toISOString(),
       status: analyzed.status,
@@ -586,11 +611,11 @@ export class WindowInventory extends EventEmitter {
     };
 
     this.outputs.set(win.id, structured);
-    this.applyOutputToWindow(win.id, structured);
+    this.applyOutputToWindow(win.id, structured, contentChanged);
     return structured;
   }
 
-  private applyOutputToWindow(windowId: string, output: StructuredOutput): void {
+  private applyOutputToWindow(windowId: string, output: StructuredOutput, contentChanged = false): void {
     const idx = this.windows.findIndex((w) => w.id === windowId);
     if (idx === -1) return;
     const prevStatus = this.prevStatusByWin.get(windowId) ?? this.windows[idx].status;
@@ -605,6 +630,14 @@ export class WindowInventory extends EventEmitter {
     };
     this.windows[idx] = updated;
     this.prevStatusByWin.set(windowId, output.status);
+
+    const outputEvent: WindowOutputEvent = {
+      window: updated,
+      output,
+      contentChanged,
+      previousStatus: prevStatus,
+    };
+    this.emit('output', outputEvent);
 
     if (prevStatus !== output.status) {
       const transition: WindowTransitionEvent = {

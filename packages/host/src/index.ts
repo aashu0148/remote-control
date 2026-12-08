@@ -13,6 +13,7 @@ export * from './inventory.js';
 export * from './relay.js';
 export * from './media.js';
 export * from './pending-intent.js';
+export * from './pending-recheck.js';
 export * from './recipes.js';
 export * from './agent.js';
 export * from './chat-queue.js';

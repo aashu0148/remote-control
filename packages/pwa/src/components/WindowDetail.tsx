@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   AppWindow,
+  ArrowDown,
   ArrowLeft,
   ArrowUp,
   Bot,
@@ -37,6 +38,7 @@ import type {
 } from '../types';
 import { BottomSheet, ConfirmSheet } from './BottomSheet';
 import { MarkdownView } from './MarkdownView';
+import { WindowConversationView } from './WindowConversationView';
 import {
   AttachMediaSheet,
   MessageAttachmentsGrid,
@@ -168,6 +170,7 @@ export const WindowDetail: React.FC<Props> = ({
   const lastLoadAtRef = useRef<number>(0);
   const prevPausedRef = useRef<boolean>(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const outputBottomRef = useRef<HTMLDivElement | null>(null);
 
   const isPaused = Boolean(control && control.state !== 'active');
   const supportsIdeActions = isIdeQuickActionWindow(windowEntry);
@@ -523,7 +526,7 @@ export const WindowDetail: React.FC<Props> = ({
   };
 
   const handleCopyOutput = () => {
-    const text = output?.rawText || output?.markdown;
+    const text = output?.conversation?.cleanText || output?.cleanText || output?.markdown;
     if (!text) return;
     navigator.clipboard
       ?.writeText(text)
@@ -532,6 +535,16 @@ export const WindowDetail: React.FC<Props> = ({
         window.setTimeout(() => setCopiedOutput(false), 1600);
       })
       .catch(() => undefined);
+  };
+
+  const handleRefreshOutputOnly = useCallback(() => {
+    const winId = activeWindowIdRef.current;
+    const seq = requestSeqRef.current;
+    void loadOutput(winId, seq, true);
+  }, [loadOutput]);
+
+  const handleJumpToLatest = () => {
+    outputBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   };
 
   const otherWindows = useMemo(() => {
@@ -546,8 +559,13 @@ export const WindowDetail: React.FC<Props> = ({
   const effectiveStatus = output?.status ?? windowEntry.status;
   const headerSubtitle =
     activeChatTitle ||
+    output?.conversation?.chatTitle ||
     [windowEntry.projectName, windowEntry.gitBranch].filter(Boolean).join(' · ') ||
     windowEntry.title;
+
+  const copyableText = output?.conversation?.cleanText || output?.cleanText || '';
+  const messageCount = output?.conversation?.messages.length ?? 0;
+  const isTerminalOutput = output?.conversation?.mode === 'terminal';
 
   const quickReplies =
     effectiveStatus === 'waiting_for_input'
@@ -607,24 +625,65 @@ export const WindowDetail: React.FC<Props> = ({
         </button>
       </header>
 
-      {/* Scrollable Body: Managed Task Link + Screen Peek + Open Readable Output */}
-      <div className="flex-1 min-h-0 scroll-y-touch px-4 py-4 space-y-4">
+      {/* Scrollable Body: Managed Task Link + Screen Peek + Structured Conversation Output */}
+      <div className="flex-1 min-h-0 min-w-0 scroll-y-touch overflow-x-hidden px-4 py-4 space-y-4">
         {managedTask && onOpenTask && (
           <button
             type="button"
+            data-window-managed-task={managedTask.shortId}
+            data-window-managed-status={managedTask.status}
+            data-window-managed-progress={managedTask.progress}
             onClick={() => onOpenTask(managedTask.id)}
-            className="w-full min-h-[46px] px-3.5 py-2.5 rounded-2xl bg-white border border-emerald-500/25 active:bg-slate-50 dark:bg-[#12151c] dark:border-emerald-500/25 dark:active:bg-[#181c26] flex items-center justify-between gap-2 text-left transition"
+            className="w-full min-h-[54px] px-3.5 py-2.5 rounded-2xl bg-white border border-emerald-500/25 active:bg-slate-50 dark:bg-[#12151c] dark:border-emerald-500/25 dark:active:bg-[#181c26] text-left transition space-y-1.5"
           >
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
-              <span className="text-[13px] text-slate-600 dark:text-[#9ba3b4] truncate">
-                Managed by{' '}
-                <strong className="font-semibold text-slate-950 dark:text-[#f4f6fa]">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    managedTask.isChecking
+                      ? 'bg-emerald-500 live-pulse-dot'
+                      : managedTask.status === 'blocked'
+                        ? 'bg-rose-500'
+                        : managedTask.status === 'waiting_user'
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                  }`}
+                />
+                <span className="text-[12px] font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
+                  {managedTask.shortId}
+                </span>
+                <span className="text-[13.5px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
                   {managedTask.title}
-                </strong>
-              </span>
+                </span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <span className="text-[12.5px] font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                  {managedTask.status === 'completed'
+                    ? 'Done · 100%'
+                    : managedTask.isChecking
+                      ? `Checking · ${managedTask.progress}%`
+                      : `${managedTask.progress}%`}
+                </span>
+                <ChevronRight className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              </div>
             </div>
-            <ChevronRight className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            {managedTask.lastSummary && (
+              <div className="text-[12px] text-slate-500 dark:text-[#9ba3b4] truncate">
+                {managedTask.lastSummary}
+              </div>
+            )}
+            <div className="h-1 w-full rounded-full bg-slate-100 dark:bg-[#1e2330] overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-300 ${
+                  managedTask.status === 'blocked'
+                    ? 'bg-rose-500'
+                    : managedTask.status === 'waiting_user'
+                      ? 'bg-amber-500'
+                      : 'bg-emerald-500'
+                }`}
+                style={{ width: `${Math.max(4, managedTask.progress)}%` }}
+              />
+            </div>
           </button>
         )}
 
@@ -750,51 +809,62 @@ export const WindowDetail: React.FC<Props> = ({
           </div>
         )}
 
-        {/* Open, Borderless Latest Output on Canvas */}
-        <section className="px-0.5 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="text-[13px] font-semibold text-slate-500 dark:text-[#9ba3b4]">
-                Latest Output
+        {/* Structured Conversation Output */}
+        <section className="min-w-0 max-w-full space-y-2.5">
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[13px] font-semibold text-slate-500 dark:text-[#9ba3b4] truncate">
+                {isTerminalOutput ? 'Terminal Output' : 'Latest Output'}
               </span>
               {liveReplyWatch && (
-                <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-emerald-700 dark:text-emerald-400">
+                <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-emerald-700 dark:text-emerald-400 shrink-0">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                   <span>Live</span>
                 </span>
               )}
             </div>
 
-            {output?.markdown && (
-              <button
-                type="button"
-                onClick={handleCopyOutput}
-                className="min-h-[44px] -my-2 px-2 text-[13px] font-medium text-slate-500 active:text-slate-900 dark:text-[#9ba3b4] dark:active:text-white flex items-center gap-1.5"
-              >
-                {copiedOutput ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                    <span className="text-emerald-700 dark:text-emerald-400">Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" />
-                    <span>Copy</span>
-                  </>
-                )}
-              </button>
-            )}
+            <div className="flex items-center gap-1 shrink-0">
+              {messageCount >= 3 && (
+                <button
+                  type="button"
+                  onClick={handleJumpToLatest}
+                  className="min-h-[44px] -my-2 px-2 text-[12.5px] font-medium text-slate-500 active:text-slate-900 dark:text-[#9ba3b4] dark:active:text-white flex items-center gap-1"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                  <span>Latest</span>
+                </button>
+              )}
+
+              {(copyableText || (output?.markdown && !output.markdown.startsWith('_'))) && (
+                <button
+                  type="button"
+                  onClick={handleCopyOutput}
+                  className="min-h-[44px] -my-2 px-2 text-[13px] font-medium text-slate-500 active:text-slate-900 dark:text-[#9ba3b4] dark:active:text-white flex items-center gap-1.5"
+                >
+                  {copiedOutput ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span className="text-emerald-700 dark:text-emerald-400">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
           </div>
 
-          {loading && !output ? (
-            <div className="space-y-2.5 py-2 animate-pulse">
-              <div className="h-3.5 bg-slate-200 dark:bg-white/[0.07] rounded-full w-3/4" />
-              <div className="h-3.5 bg-slate-200/80 dark:bg-white/[0.06] rounded-full w-full" />
-              <div className="h-3.5 bg-slate-200/70 dark:bg-white/[0.05] rounded-full w-5/6" />
-            </div>
-          ) : (
-            <MarkdownView content={output?.markdown || '_No text captured from this window yet._'} />
-          )}
+          <WindowConversationView
+            output={output}
+            loading={loading}
+            appName={windowEntry.app}
+            onRefresh={handleRefreshOutputOnly}
+          />
+          <div ref={outputBottomRef} />
         </section>
 
         {/* Recent Relayed Messages */}

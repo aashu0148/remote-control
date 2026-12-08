@@ -12,6 +12,21 @@ description: Inspect any running AI coding tool (Antigravity, VS Code Claude/Cod
 - If `hand-task`, `ide-action`, `relay-message`, or `focus-window` fails or refuses because the target window is not frontmost and visible on screen (e.g. a full-screen Space did not switch) or returns a script error/timeout, **NEVER blindly retry or rephrase-resend**! Always read the target chat first (`ide-action read-reply` or `read-window --no-ocr`) to verify whether the message already landed before deciding whether to retry — and never fall back to blind click+type.
 - When a VS Code window has multiple Claude tabs, pass `--chat "<tab title>"` (or `--new-chat` if you want a new Untitled tab) so the prompt goes to the intended conversation.
 
+## Prompt Hygiene (Task Only — Never Copy Routing Words)
+Routing words from the user are instructions for **Steward** (which app/window/repo to target, whether to open a new chat, etc.) — they MUST NEVER appear in the `<clean instruction>` sent to the coding agent:
+- **Strip all routing phrases**: never send `"New task in the X repo (/abs/path)."`, `"Start a new task..."`, `"In a new chat..."`, `"Send this to Codex:"`, `"Ask Antigravity to..."`, `"Pass to VS Code:"`, or `"New job from the owner (via Steward)..."`.
+- **Start directly with the bug, feature, or task itself.**
+- **Only mention a repo name or path when the target window is NOT already open in that repo** (e.g., cross-repo references or a multi-repo workspace). Never add `(this repo, /abs/path)` or `(X repo)` when the agent is already in that repo.
+- **Bad vs Good**:
+  - Bad: `"New task in the remote-control repo (/Users/aashu/coding/my-attempts/remote-control). Bug: tasks stay at 0%."`
+  - Good: `"Bug: delegated tasks stay at 0% even after the coding agent finishes."`
+  - Bad: `"Ask Antigravity in a new chat to fix the voice pill."`
+  - Good (`hand-task "Antigravity" "..." --new-chat`): `"Replace the bottom voice recording panel with a compact top pill showing a live waveform."`
+  - Bad: `"Send this to Codex: run the auth tests and fix failures."`
+  - Good: `"Run the auth tests and fix any failures."`
+  - Bad: `"New fix for Steward (remote-control repo). Problem: pending nudges stay stale."`
+  - Good: `"Pending nudges stay stale after the user handles them. Re-check live state on load and auto-resolve completed items."`
+
 ## Fast 1-Call Flows (Prefer These!)
 1. **Hand a task to an agent in 1 call** (resolves window by query or ID, focuses it, runs the no-double-send guard, optionally opens a new chat via `ide-action new-chat`, sends the prompt + optional media, AND reads the chat back in the SAME call — returning `deliveryCheck` with `messageCount`, `messageAppearedOnce`, `agentStatus: "working" | "idle"`, and `chatTail`. **Do NOT make a separate `read-reply` or `read-window` call** when `ok: true` and `verified: true`!):
    - Existing chat:

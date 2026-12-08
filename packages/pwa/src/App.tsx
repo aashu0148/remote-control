@@ -2,6 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Compass, Laptop, ListChecks, MessageSquare, RefreshCw, WifiOff } from 'lucide-react';
 import { api } from './api';
 import { mergeControlStatus } from './controlSync';
+import {
+  applyTasksDelta,
+  applyTaskUpdate,
+  findManagedTaskForWindow,
+  reconcileTasksSnapshot,
+} from './taskSync';
 import { AuthGate } from './components/AuthGate';
 import { GeneralChat } from './components/GeneralChat';
 import { GlanceView } from './components/GlanceView';
@@ -23,9 +29,11 @@ import type {
   ControlStatus,
   HostHealth,
   KeepAwakeStatus,
+  PendingRecheckRequest,
   QueuedChatItem,
   ScheduleItem,
   SttStatus,
+  TaskDelta,
   WindowEntry,
 } from './types';
 
@@ -71,6 +79,42 @@ export const App: React.FC = () => {
   const wsRef = useRef<WebSocket | null>(null);
   const lastWsMessageAtRef = useRef<number>(0);
   const toastSeqRef = useRef<number>(0);
+  const hasAnyPendingRef = useRef<boolean>(false);
+  const selectedTaskIdRef = useRef<string | null>(selectedTaskId);
+  selectedTaskIdRef.current = selectedTaskId;
+
+  const recheckPendingItems = useCallback((req: PendingRecheckRequest = {}) => {
+    void api
+      .recheckPending(req)
+      .then((res) => {
+        if (res.updatedTasks.length > 0) {
+          setTasks((prev) => applyTasksDelta(prev, { updated: res.updatedTasks, deletedIds: [] }));
+        }
+        if (res.updatedConfirmations.length > 0) {
+          setConfirmations((prev) => {
+            const byId = new Map(res.updatedConfirmations.map((c) => [c.id, c]));
+            return prev.map((c) => byId.get(c.id) ?? c);
+          });
+        }
+        if (res.updatedMessages.length > 0) {
+          setMessagesByChannel((prev) => {
+            const next = { ...prev };
+            for (const msg of res.updatedMessages) {
+              const list = next[msg.channel];
+              if (!list) continue;
+              const idx = list.findIndex((m) => m.id === msg.id);
+              if (idx !== -1) {
+                const copy = [...list];
+                copy[idx] = msg;
+                next[msg.channel] = copy;
+              }
+            }
+            return next;
+          });
+        }
+      })
+      .catch(() => undefined);
+  }, []);
 
   const applyControl = useCallback((next: ControlStatus) => {
     setControl((prev) => mergeControlStatus(prev, next));
@@ -121,7 +165,7 @@ export const App: React.FC = () => {
     setWindows(snap.windows);
     if (snap.screenBounds) setScreenBounds(snap.screenBounds);
     setConfirmations(snap.confirmations);
-    if (Array.isArray(snap.tasks)) setTasks(snap.tasks);
+    if (Array.isArray(snap.tasks)) setTasks((prev) => reconcileTasksSnapshot(prev, snap.tasks!));
     if (Array.isArray(snap.schedules)) setSchedules(snap.schedules);
     if (snap.chatQueues) setQueuedByChannel(snap.chatQueues);
     const generalChat = await api.getChat('general');
@@ -178,6 +222,28 @@ export const App: React.FC = () => {
             });
           })
           .catch(() => undefined);
+        const openTaskId = selectedTaskIdRef.current;
+        if (openTaskId) {
+          const ch = `task:${openTaskId}`;
+          void api
+            .getChat(ch)
+            .then((r) => {
+              setMessagesByChannel((prev) => ({ ...prev, [ch]: r.messages }));
+              if (Array.isArray(r.queue)) {
+                setQueuedByChannel((prev) => ({ ...prev, [ch]: r.queue! }));
+              }
+              setActiveRunsByChannel((prev) => {
+                const next = { ...prev };
+                if (r.activeRun && r.activeRun.status === 'running') {
+                  next[ch] = r.activeRun;
+                } else {
+                  delete next[ch];
+                }
+                return next;
+              });
+            })
+            .catch(() => undefined);
+        }
       };
 
       ws.onmessage = (ev) => {
@@ -204,7 +270,7 @@ export const App: React.FC = () => {
               setHealth(p.health);
               setWindows(p.windows);
               setConfirmations(p.confirmations);
-              if (Array.isArray(p.tasks)) setTasks(p.tasks);
+              if (Array.isArray(p.tasks)) setTasks((prev) => reconcileTasksSnapshot(prev, p.tasks!));
               if (Array.isArray(p.schedules)) setSchedules(p.schedules);
               if (p.chatQueues) setQueuedByChannel(p.chatQueues);
               if (Array.isArray(p.activeRuns)) {
@@ -217,17 +283,16 @@ export const App: React.FC = () => {
               break;
             }
             case 'tasks':
-              setTasks(msg.payload as AgentTask[]);
+              setTasks((prev) => reconcileTasksSnapshot(prev, msg.payload as AgentTask[]));
               break;
             case 'task_updated': {
               const updated = msg.payload as AgentTask;
-              setTasks((prev) => {
-                const idx = prev.findIndex((t) => t.id === updated.id);
-                if (idx === -1) return [updated, ...prev];
-                const next = [...prev];
-                next[idx] = updated;
-                return next;
-              });
+              setTasks((prev) => applyTaskUpdate(prev, updated));
+              break;
+            }
+            case 'tasks_delta': {
+              const delta = msg.payload as TaskDelta;
+              setTasks((prev) => applyTasksDelta(prev, delta));
               break;
             }
             case 'schedules':
@@ -329,6 +394,9 @@ export const App: React.FC = () => {
     const handleForeground = () => {
       if (document.visibilityState === 'hidden') return;
       void syncControl();
+      if (hasAnyPendingRef.current) {
+        recheckPendingItems({ scope: 'all' });
+      }
       const ws = wsRef.current;
       const staleMs = Date.now() - lastWsMessageAtRef.current;
       if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
@@ -358,7 +426,7 @@ export const App: React.FC = () => {
       window.removeEventListener('online', handleForeground);
       wsRef.current?.close();
     };
-  }, [authStatus?.authenticated, applyControl, loadSnapshot, reconnectSeq, showToast, syncControl]);
+  }, [authStatus?.authenticated, applyControl, loadSnapshot, recheckPendingItems, reconnectSeq, showToast, syncControl]);
 
   useEffect(() => {
     if (!authStatus?.authenticated) return;
@@ -411,6 +479,9 @@ export const App: React.FC = () => {
     try {
       const res = await api.refreshWindows();
       setWindows(res.windows);
+      if (hasAnyPendingRef.current) {
+        recheckPendingItems({ scope: 'all', force: true });
+      }
     } catch (err) {
       showToast('Refresh Failed', err instanceof Error ? err.message : 'Could not refresh windows');
     } finally {
@@ -437,13 +508,7 @@ export const App: React.FC = () => {
   }, []);
 
   const handleTaskUpdated = useCallback((updated: AgentTask) => {
-    setTasks((prev) => {
-      const idx = prev.findIndex((t) => t.id === updated.id);
-      if (idx === -1) return [updated, ...prev];
-      const next = [...prev];
-      next[idx] = updated;
-      return next;
-    });
+    setTasks((prev) => applyTaskUpdate(prev, updated));
   }, []);
 
   const loadChannelHistory = useCallback((channel: string) => {
@@ -477,14 +542,7 @@ export const App: React.FC = () => {
   const activeTaskContext = activeTaskContextId ? tasks.find((t) => t.id === activeTaskContextId) ?? null : null;
   const managedWindowTask = useMemo(() => {
     if (!selectedWindow) return null;
-    return (
-      tasks.find(
-        (t) =>
-          t.windowId === selectedWindow.id &&
-          t.status !== 'completed' &&
-          t.status !== 'failed',
-      ) ?? null
-    );
+    return findManagedTaskForWindow(tasks, selectedWindow);
   }, [tasks, selectedWindow]);
 
   const generalActiveRun = activeRunsByChannel.general ?? null;
@@ -538,6 +596,43 @@ export const App: React.FC = () => {
     return null;
   }, [generalActiveRun, activeTaskChatRun, checkingTask, tab, tasks]);
 
+  const openTaskDetail = useCallback((taskId: string) => {
+    setLiveViewOpen(false);
+    setSelectedWindowId(null);
+    setSelectedTaskId(taskId);
+    setTab('tasks');
+  }, []);
+
+  const handleSelectTaskObject = useCallback((t: AgentTask) => {
+    setSelectedTaskId(t.id);
+  }, []);
+
+  const handleSelectTaskFromGlance = useCallback((t: AgentTask) => {
+    openTaskDetail(t.id);
+  }, [openTaskDetail]);
+
+  const discussTaskInChat = useCallback((task: AgentTask) => {
+    setLiveViewOpen(false);
+    setSelectedTaskId(null);
+    setSelectedWindowId(null);
+    setActiveTaskContextId(task.id);
+    setTab('chat');
+  }, []);
+
+  const openWindowDetail = useCallback((win: WindowEntry) => {
+    setLiveViewOpen(false);
+    setSelectedTaskId(null);
+    setSelectedWindowId(win.id);
+    void api.getChat(`window:${win.id}`).then((r) =>
+      setMessagesByChannel((prev) => ({ ...prev, [`window:${win.id}`]: r.messages })),
+    );
+  }, []);
+
+  const openLiveView = useCallback((win: WindowEntry | null) => {
+    setLiveWindow(win);
+    setLiveViewOpen(true);
+  }, []);
+
   // Connecting / Offline Boot State
   if (!authStatus) {
     return (
@@ -584,37 +679,13 @@ export const App: React.FC = () => {
     windows.filter((w) => w.needsAttention || w.status === 'waiting_for_input' || w.status === 'error').length >
     0;
 
+  const hasUnansweredGeneralPrompt = (messagesByChannel.general ?? []).some(
+    (m) => m.interactivePrompt && !m.interactivePrompt.answered,
+  );
+  hasAnyPendingRef.current = nowAttention || hasUnansweredGeneralPrompt;
+
   const taskAttention = tasks.some((t) => t.status === 'waiting_user' || t.status === 'blocked');
   const anyTaskChecking = Boolean(checkingTask);
-
-  const openTaskDetail = (taskId: string) => {
-    setLiveViewOpen(false);
-    setSelectedWindowId(null);
-    setSelectedTaskId(taskId);
-    setTab('tasks');
-  };
-
-  const discussTaskInChat = (task: AgentTask) => {
-    setLiveViewOpen(false);
-    setSelectedTaskId(null);
-    setSelectedWindowId(null);
-    setActiveTaskContextId(task.id);
-    setTab('chat');
-  };
-
-  const openWindowDetail = (win: WindowEntry) => {
-    setLiveViewOpen(false);
-    setSelectedTaskId(null);
-    setSelectedWindowId(win.id);
-    void api.getChat(`window:${win.id}`).then((r) =>
-      setMessagesByChannel((prev) => ({ ...prev, [`window:${win.id}`]: r.messages })),
-    );
-  };
-
-  const openLiveView = (win: WindowEntry | null) => {
-    setLiveWindow(win);
-    setLiveViewOpen(true);
-  };
 
   const isDetailScreen = liveViewOpen || Boolean(selectedWindow) || Boolean(selectedTask) || (tab === 'host' && hostDrilldown !== null);
   const showTopHeader = !isDetailScreen;
@@ -707,6 +778,7 @@ export const App: React.FC = () => {
             }}
             onResumeControl={() => void handleResumeControl()}
             onResolveConfirmation={(id, approve) => void handleResolveConfirmation(id, approve)}
+            onRecheckPending={recheckPendingItems}
             onBack={() => setSelectedTaskId(null)}
             onDiscussInChat={discussTaskInChat}
             onOpenWindow={(winId) => {
@@ -734,13 +806,14 @@ export const App: React.FC = () => {
             confirmations={confirmations}
             tasks={tasks}
             control={control}
-            onSelectWindow={(w) => openWindowDetail(w)}
-            onOpenLiveView={(w) => openLiveView(w)}
-            onSelectTask={(t) => openTaskDetail(t.id)}
+            onSelectWindow={openWindowDetail}
+            onOpenLiveView={openLiveView}
+            onSelectTask={handleSelectTaskFromGlance}
             onTaskUpdated={handleTaskUpdated}
             onRefresh={() => void handleRefreshWindows()}
             refreshing={refreshing}
             onResolveConfirmation={(id, approve) => void handleResolveConfirmation(id, approve)}
+            onRecheckPending={recheckPendingItems}
             onPreviewImage={(url, caption) => setLightbox({ url, caption })}
             onNotify={showToast}
           />
@@ -749,11 +822,12 @@ export const App: React.FC = () => {
             tasks={tasks}
             schedules={schedules}
             windows={windows}
-            onSelectTask={(t) => setSelectedTaskId(t.id)}
+            onSelectTask={handleSelectTaskObject}
             onDiscussTask={discussTaskInChat}
             onTasksChanged={setTasks}
             onTaskUpdated={handleTaskUpdated}
             onSchedulesChanged={setSchedules}
+            onRecheckPending={recheckPendingItems}
             onNotify={showToast}
           />
         ) : tab === 'chat' ? (
@@ -788,6 +862,7 @@ export const App: React.FC = () => {
             }}
             onResumeControl={() => void handleResumeControl()}
             onResolveConfirmation={(id, approve) => void handleResolveConfirmation(id, approve)}
+            onRecheckPending={recheckPendingItems}
             onPreviewImage={(url, caption) => setLightbox({ url, caption })}
             voiceEnabled={Boolean(stt?.active)}
           />

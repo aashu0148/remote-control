@@ -13,6 +13,8 @@ import type {
   KeepAwakeStatus,
   MediaAttachment,
   PasskeyListResponse,
+  PendingRecheckRequest,
+  PendingRecheckResult,
   QueuedChatItem,
   ScheduleItem,
   SkillMetadata,
@@ -366,6 +368,11 @@ export const api = {
     apiFetch<ConfirmationRequest>(`/api/confirmations/${encodeURIComponent(id)}/resolve`, {
       method: 'POST',
       body: JSON.stringify({ approve }),
+    }),
+  recheckPending: (body: PendingRecheckRequest = {}) =>
+    apiFetch<PendingRecheckResult>('/api/pending/recheck', {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
   getTasks: () => apiFetch<{ tasks: AgentTask[] }>('/api/tasks'),
   createTask: (body: {

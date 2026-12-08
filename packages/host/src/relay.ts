@@ -3,10 +3,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
   isIdeQuickActionKind,
+  stripRoutingPreamble,
   type IdeActionKind,
   type IdeActionResult,
   type ScreenshotPair,
   type StewardConfig,
+  type StripRoutingPreambleOptions,
   type StructuredOutput,
   type WindowFocusResponse,
   type WindowFocusVerification,
@@ -184,11 +186,15 @@ export function detectScreenshotIntent(text: string): ScreenshotMode {
 }
 
 /**
- * Normalizes natural phone relay phrasing (J5) before typing into the target coding agent:
+ * Normalizes natural phone relay phrasing (J5) and strips Steward routing preambles
+ * before typing into the target coding agent:
  * e.g., "tell it to fix the failing login test, and send me a screenshot"
  * -> { cleanMessage: "fix the failing login test", wantsScreenshot: true, screenshotMode: "single" }
  */
-export function cleanRelayMessage(raw: string): {
+export function cleanRelayMessage(
+  raw: string,
+  options?: StripRoutingPreambleOptions,
+): {
   cleanMessage: string;
   wantsScreenshot: boolean;
   screenshotMode: ScreenshotMode;
@@ -196,8 +202,7 @@ export function cleanRelayMessage(raw: string): {
   let text = raw.trim();
   const screenshotMode = detectScreenshotIntent(text);
   const wantsScreenshot = screenshotMode !== 'none';
-  text = text.replace(/^(?:please\s+)?(?:tell|ask)\s+(?:it|them|the agent|claude|codex|antigravity|chatgpt|cursor)\s+to\s+/i, '');
-  text = text.replace(/^(?:please\s+)?have\s+it\s+/i, '');
+  text = stripRoutingPreamble(text, options).text;
   if (wantsScreenshot) {
     text = text
       .replace(
@@ -490,15 +495,24 @@ export class RelayEngine {
       };
     }
 
+    const sanitizedMessage =
+      params.action === 'send-message' && typeof params.message === 'string' && params.message.trim()
+        ? stripRoutingPreamble(params.message, {
+            targetProjectPath: win.projectPath,
+            targetProjectName: win.projectName,
+            targetWindowTitle: win.title,
+          }).text
+        : params.message;
+
     const extra: Record<string, unknown> = {};
     if (params.panel) extra.panel = params.panel;
     if (params.chatTitle !== undefined) extra.chatTitle = params.chatTitle;
     if (params.chatIndex !== undefined) extra.chatIndex = params.chatIndex;
-    if (params.message !== undefined) extra.message = params.message;
+    if (sanitizedMessage !== undefined) extra.message = sanitizedMessage;
     if (params.mediaPaths && params.mediaPaths.length > 0) extra.mediaPaths = params.mediaPaths;
 
     const beforeSendOut =
-      params.action === 'send-message' && params.message?.trim()
+      params.action === 'send-message' && sanitizedMessage?.trim()
         ? await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null)
         : null;
 
@@ -548,9 +562,9 @@ export class RelayEngine {
       params.action === 'send-message' &&
       !parsedFromJson &&
       !parsed.ok &&
-      params.message?.trim() &&
+      sanitizedMessage?.trim() &&
       output?.rawText &&
-      messageNewlyAppearedInText(beforeSendOut?.rawText, output.rawText, params.message.trim())
+      messageNewlyAppearedInText(beforeSendOut?.rawText, output.rawText, sanitizedMessage.trim())
     ) {
       parsed = {
         ...parsed,
@@ -750,7 +764,11 @@ export class RelayEngine {
     const liveViewActive = Boolean(options.liveViewActive);
     const mediaPaths = (options.mediaPaths ?? []).filter((p) => typeof p === 'string' && p.trim().length > 0);
     const { cleanMessage, screenshotMode: detectedMode } = message.trim()
-      ? cleanRelayMessage(message)
+      ? cleanRelayMessage(message, {
+          targetProjectPath: win.projectPath,
+          targetProjectName: win.projectName,
+          targetWindowTitle: win.title,
+        })
       : { cleanMessage: '', screenshotMode: 'none' as ScreenshotMode };
     const requestedMode: ScreenshotMode =
       options.screenshotMode && options.screenshotMode !== 'auto'
@@ -967,7 +985,11 @@ export class RelayEngine {
       // (e.g. a previous attempt opened a new chat and delivered it right before a host restart),
       // do NOT open a second blank chat and re-send it.
       const { cleanMessage } = message.trim()
-        ? cleanRelayMessage(message)
+        ? cleanRelayMessage(message, {
+            targetProjectPath: win.projectPath,
+            targetProjectName: win.projectName,
+            targetWindowTitle: win.title,
+          })
         : { cleanMessage: '' };
       if (cleanMessage) {
         const existingOut = await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null);

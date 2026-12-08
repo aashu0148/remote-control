@@ -294,4 +294,23 @@ export class AuditAndJournalStore extends EventEmitter {
     this.emit('confirmation', req);
     return req;
   }
+
+  /**
+   * Quietly resolves a pending confirmation that live state checks proved was already handled
+   * directly by the user (without invoking destructive onApprove/onDeny callbacks).
+   */
+  public autoResolveConfirmation(id: string, note: string): ConfirmationRequest | null {
+    const req = this.confirmations.get(id);
+    if (!req || req.status !== 'pending') return null;
+    req.status = 'expired';
+    req.resolvedAt = new Date().toISOString();
+    req.metadata = {
+      ...(req.metadata ?? {}),
+      autoResolved: true,
+      resolutionNote: note,
+    };
+    this.pendingCallbacks.delete(id);
+    this.emit('confirmation', req);
+    return req;
+  }
 }

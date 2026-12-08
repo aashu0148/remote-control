@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -14,7 +14,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, relativeTimeUntil } from '../api';
-import type { AgentTask, ScheduleItem, TaskPriority, WindowEntry } from '../types';
+import type { AgentTask, PendingRecheckRequest, ScheduleItem, TaskPriority, WindowEntry } from '../types';
 import { BottomSheet, ConfirmSheet } from './BottomSheet';
 import { InteractiveQuestionCard } from './InteractiveCards';
 import { TaskPromptActionsSheet, formatStalePromptAge } from './TaskPromptActionsSheet';
@@ -28,11 +28,287 @@ interface Props {
   onTasksChanged: (tasks: AgentTask[]) => void;
   onTaskUpdated: (task: AgentTask) => void;
   onSchedulesChanged: (schedules: ScheduleItem[]) => void;
+  onRecheckPending?: (req?: PendingRecheckRequest) => void;
   onNotify: (title: string, body: string) => void;
 }
 
 type TaskTab = 'active' | 'schedule' | 'done';
 type ReminderTimingMode = '15m' | '30m' | '60m' | 'daily18' | 'cron';
+
+interface NeedsYouTaskCardProps {
+  task: AgentTask;
+  busy: boolean;
+  onSelect: (task: AgentTask) => void;
+  onOpenPromptActions: (task: AgentTask) => void;
+  onAnswerInline: (
+    task: AgentTask,
+    payload: { selectedOptionIds: string[]; customAnswer?: string; displayText: string },
+  ) => void;
+}
+
+const NeedsYouTaskCard = React.memo<NeedsYouTaskCardProps>(({
+  task: t,
+  busy,
+  onSelect,
+  onOpenPromptActions,
+  onAnswerInline,
+}) => {
+  const staleAge = formatStalePromptAge(t.pendingQuestion?.askedAt ?? t.updatedAt);
+  return (
+    <div
+      data-task-card={t.shortId}
+      data-task-id={t.id}
+      data-task-status={t.status}
+      data-task-progress={t.progress}
+      onClick={() => onSelect(t)}
+      role="button"
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect(t);
+        }
+      }}
+      className="rounded-[18px] bg-amber-50/90 border border-amber-300/80 dark:bg-amber-500/[0.09] dark:border-amber-500/28 p-4 space-y-2.5 transition"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 flex-wrap text-[12px] min-w-0">
+          <span className="font-semibold text-amber-800/85 dark:text-amber-300/90 tabular-nums">{t.shortId}</span>
+          <span className="text-amber-700/50">·</span>
+          <span className="font-semibold text-amber-700 dark:text-amber-400">
+            {t.status === 'blocked' ? 'Blocked' : 'Waiting on You'}
+          </span>
+          {staleAge && (
+            <span className="text-amber-800/75 dark:text-amber-300/75">· {staleAge}</span>
+          )}
+          <span className="text-slate-500 dark:text-[#9ba3b4] tabular-nums">
+            · {t.progress}%{t.windowApp ? ` · ${t.windowApp}` : ''}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenPromptActions(t);
+          }}
+          aria-label={`Prompt actions for ${t.title}`}
+          className="w-11 h-11 -mr-2 -my-2.5 rounded-xl flex items-center justify-center text-amber-800/75 active:bg-amber-200/60 dark:text-amber-300/80 dark:active:bg-amber-500/20 shrink-0 transition"
+        >
+          <MoreHorizontal className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="text-[15.5px] font-semibold text-slate-950 dark:text-[#f4f6fa] leading-snug">
+            {t.title}
+          </div>
+          {t.staleNote && (
+            <div className="text-[12.5px] text-amber-800 dark:text-amber-300/90 mt-0.5 leading-snug">
+              {t.staleNote}
+            </div>
+          )}
+        </div>
+        <ChevronRight className="w-4 h-4 text-slate-400 shrink-0 mt-1" />
+      </div>
+
+      {t.currentBlocker && (
+        <div className="rounded-xl bg-rose-50 border border-rose-200 dark:bg-rose-500/12 dark:border-rose-500/30 px-3 py-2 flex items-start gap-2 text-[13px] text-rose-800 dark:text-rose-200">
+          <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+          <span className="leading-snug">{t.currentBlocker}</span>
+        </div>
+      )}
+
+      {t.pendingQuestion && !t.pendingQuestion.answered && (
+        <div onClick={(e) => e.stopPropagation()} className="space-y-2.5 pt-0.5">
+          {!t.pendingQuestion.multiSelect &&
+          t.pendingQuestion.options.length > 0 &&
+          t.pendingQuestion.options.length <= 2 ? (
+            <>
+              <div className="text-[14px] text-slate-800 dark:text-slate-200 leading-snug">
+                {t.pendingQuestion.question}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {t.pendingQuestion.options.map((opt, idx) => {
+                  const primary = opt.recommended || idx === 0;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={busy}
+                      onClick={() =>
+                        onAnswerInline(t, {
+                          selectedOptionIds: [opt.id],
+                          displayText: opt.label,
+                        })
+                      }
+                      className={`h-11 px-3 rounded-xl font-semibold text-[13.5px] truncate transition active:scale-[0.98] disabled:opacity-50 ${
+                        primary
+                          ? 'bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950'
+                          : 'bg-white border border-slate-200/80 active:bg-slate-100 text-slate-900 dark:bg-[#181c26] dark:border-white/[0.08] dark:text-[#f4f6fa]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <InteractiveQuestionCard
+              prompt={t.pendingQuestion}
+              disabled={busy}
+              embedded
+              onSubmitAnswer={(p) => onAnswerInline(t, p)}
+            />
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+
+const AutonomousTaskRow = React.memo<{
+  task: AgentTask;
+  onSelect: (task: AgentTask) => void;
+}>(({ task: t, onSelect }) => {
+  const isPaused = t.status === 'paused';
+  const isWaitingOnSibling = Boolean(t.waitingOnTaskShortId);
+  const doneMilestones = t.milestones.filter((m) => m.done).length;
+  const statusSummary = t.isChecking
+    ? `Checking now${t.windowApp ? ` · ${t.windowApp}` : ''}`
+    : isWaitingOnSibling
+      ? `Waiting on ${t.waitingOnTaskShortId}${t.waitingOnReason ? ` · ${t.waitingOnReason}` : ''} · Resumes automatically`
+      : t.lastSummary || (isPaused ? 'Paused' : t.nextPlannedAction || 'Monitoring progress');
+
+  return (
+    <button
+      type="button"
+      data-task-card={t.shortId}
+      data-task-id={t.id}
+      data-task-status={t.status}
+      data-task-progress={t.progress}
+      onClick={() => onSelect(t)}
+      className="w-full px-4 py-3.5 text-left space-y-2 active:bg-slate-100/80 dark:active:bg-[#1a1f2b] transition"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              t.isChecking
+                ? 'bg-emerald-500 live-pulse-dot'
+                : isWaitingOnSibling
+                  ? 'bg-amber-500'
+                  : isPaused
+                    ? 'bg-slate-400 dark:bg-slate-500'
+                    : 'bg-emerald-500'
+            }`}
+          />
+          <span className="text-[12px] font-semibold text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
+            {t.shortId}
+          </span>
+          <span className="text-[15px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
+            {t.title}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <span
+            className={`text-[13px] font-semibold tabular-nums ${
+              t.isChecking
+                ? 'text-emerald-700 dark:text-emerald-400'
+                : t.progress > 0
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-slate-500 dark:text-[#9ba3b4]'
+            }`}
+          >
+            {t.progress}%
+          </span>
+          <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365]" />
+        </div>
+      </div>
+
+      <div
+        className={`text-[13px] truncate ${
+          isWaitingOnSibling
+            ? 'text-amber-700 dark:text-amber-400 font-medium'
+            : 'text-slate-600 dark:text-[#9ba3b4]'
+        }`}
+      >
+        {statusSummary}
+      </div>
+
+      <div className="flex items-center gap-3">
+        <div className="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-[#1e2330] overflow-hidden">
+          <div
+            className={`h-full rounded-full transition-all duration-300 ${
+              isPaused
+                ? 'bg-slate-400 dark:bg-slate-500'
+                : isWaitingOnSibling
+                  ? 'bg-amber-500'
+                  : 'bg-emerald-500'
+            }`}
+            style={{ width: `${Math.max(4, t.progress)}%` }}
+          />
+        </div>
+        <span className="text-[12px] text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
+          {isPaused
+            ? 'Paused'
+            : isWaitingOnSibling
+              ? `Waiting on ${t.waitingOnTaskShortId}`
+              : t.milestones.length > 0
+                ? `${doneMilestones}/${t.milestones.length} done`
+                : t.schedule.nextCheckAt
+                  ? `Next ${relativeTimeUntil(t.schedule.nextCheckAt)}`
+                  : t.windowApp || t.shortId}
+        </span>
+      </div>
+    </button>
+  );
+});
+
+const DoneTaskRow = React.memo<{
+  task: AgentTask;
+  onSelect: (task: AgentTask) => void;
+}>(({ task: t, onSelect }) => (
+  <button
+    type="button"
+    data-task-card={t.shortId}
+    data-task-id={t.id}
+    data-task-status={t.status}
+    data-task-progress={t.progress}
+    onClick={() => onSelect(t)}
+    className="w-full min-h-[60px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-100/80 dark:active:bg-[#1a1f2b] transition"
+  >
+    <CheckCircle2
+      className={`w-5 h-5 shrink-0 ${
+        t.status === 'failed'
+          ? 'text-rose-500'
+          : 'text-emerald-600 dark:text-emerald-400'
+      }`}
+    />
+    <div className="min-w-0 flex-1">
+      <div className="flex items-center gap-1.5 min-w-0">
+        <span className="text-[12px] font-semibold text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
+          {t.shortId}
+        </span>
+        <span className="text-[15px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
+          {t.title}
+        </span>
+      </div>
+      <div className="text-[12.5px] text-slate-500 dark:text-[#9ba3b4] truncate">
+        {t.status === 'failed'
+          ? `Failed · ${t.schedule.checkCount} ${t.schedule.checkCount === 1 ? 'check' : 'checks'}`
+          : t.lastSummary
+            ? `${t.lastSummary} · 100%`
+            : `Completed · 100%`}
+      </div>
+    </div>
+    <span className="text-[12.5px] font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
+      {t.progress}%
+    </span>
+    <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365] shrink-0" />
+  </button>
+));
 
 export const TasksView: React.FC<Props> = ({
   tasks,
@@ -42,6 +318,7 @@ export const TasksView: React.FC<Props> = ({
   onTasksChanged,
   onTaskUpdated,
   onSchedulesChanged,
+  onRecheckPending,
   onNotify,
 }) => {
   const [segment, setSegment] = useState<TaskTab>('active');
@@ -96,6 +373,15 @@ export const TasksView: React.FC<Props> = ({
     () => activeTasks.filter((t) => t.status === 'waiting_user' || t.status === 'blocked'),
     [activeTasks],
   );
+  const needsYouTaskIdsKey = useMemo(
+    () => needsYouTasks.map((t) => t.id).join(','),
+    [needsYouTasks],
+  );
+
+  useEffect(() => {
+    if (!onRecheckPending || !needsYouTaskIdsKey) return;
+    onRecheckPending({ scope: 'tasks', taskIds: needsYouTaskIdsKey.split(',') });
+  }, [onRecheckPending, needsYouTaskIdsKey]);
   const autonomousTasks = useMemo(
     () => activeTasks.filter((t) => t.status !== 'waiting_user' && t.status !== 'blocked'),
     [activeTasks],
@@ -176,7 +462,7 @@ export const TasksView: React.FC<Props> = ({
         },
         runImmediately: runNowOnCreate,
       });
-      onTasksChanged([created, ...tasks]);
+      onTaskUpdated(created);
       setShowCreateSheet(false);
       setTitle('');
       setObjective('');
@@ -217,7 +503,7 @@ export const TasksView: React.FC<Props> = ({
     }
   };
 
-  const handleAnswerInline = async (
+  const handleAnswerInline = useCallback(async (
     task: AgentTask,
     payload: { selectedOptionIds: string[]; customAnswer?: string; displayText: string },
   ) => {
@@ -235,7 +521,21 @@ export const TasksView: React.FC<Props> = ({
     } finally {
       setBusyId(null);
     }
-  };
+  }, [onTaskUpdated, onNotify]);
+
+  const handleAnswerInlineVoid = useCallback(
+    (
+      task: AgentTask,
+      payload: { selectedOptionIds: string[]; customAnswer?: string; displayText: string },
+    ) => {
+      void handleAnswerInline(task, payload);
+    },
+    [handleAnswerInline],
+  );
+
+  const handleOpenPromptActions = useCallback((task: AgentTask) => {
+    setPromptActionTask(task);
+  }, []);
 
   const handleToggleSchedule = async (sched: ScheduleItem) => {
     setBusyId(sched.id);
@@ -360,116 +660,16 @@ export const TasksView: React.FC<Props> = ({
                     <div className="px-1 text-[13px] font-semibold text-amber-700 dark:text-amber-400">
                       Needs Your Choice · {needsYouTasks.length}
                     </div>
-                    {needsYouTasks.map((t) => {
-                      const staleAge = formatStalePromptAge(t.pendingQuestion?.askedAt ?? t.updatedAt);
-                      return (
-                      <div
+                    {needsYouTasks.map((t) => (
+                      <NeedsYouTaskCard
                         key={t.id}
-                        onClick={() => onSelectTask(t)}
-                        role="button"
-                        tabIndex={0}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            onSelectTask(t);
-                          }
-                        }}
-                        className="rounded-[18px] bg-amber-50/90 border border-amber-300/80 dark:bg-amber-500/[0.09] dark:border-amber-500/28 p-4 space-y-2.5 transition"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 flex-wrap text-[12px] min-w-0">
-                            <span className="font-semibold text-amber-700 dark:text-amber-400">
-                              {t.status === 'blocked' ? 'Blocked' : 'Waiting on You'}
-                            </span>
-                            {staleAge && (
-                              <span className="text-amber-800/75 dark:text-amber-300/75">· {staleAge}</span>
-                            )}
-                            <span className="text-slate-500 dark:text-[#9ba3b4] tabular-nums">
-                              · {t.progress}%{t.windowApp ? ` · ${t.windowApp}` : ''}
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setPromptActionTask(t);
-                            }}
-                            aria-label={`Prompt actions for ${t.title}`}
-                            className="w-11 h-11 -mr-2 -my-2.5 rounded-xl flex items-center justify-center text-amber-800/75 active:bg-amber-200/60 dark:text-amber-300/80 dark:active:bg-amber-500/20 shrink-0 transition"
-                          >
-                            <MoreHorizontal className="w-4 h-4" />
-                          </button>
-                        </div>
-
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0 flex-1">
-                            <div className="text-[15.5px] font-semibold text-slate-950 dark:text-[#f4f6fa] leading-snug">
-                              {t.title}
-                            </div>
-                            {t.staleNote && (
-                              <div className="text-[12.5px] text-amber-800 dark:text-amber-300/90 mt-0.5 leading-snug">
-                                {t.staleNote}
-                              </div>
-                            )}
-                          </div>
-                          <ChevronRight className="w-4 h-4 text-slate-400 shrink-0 mt-1" />
-                        </div>
-
-                        {t.currentBlocker && (
-                          <div className="rounded-xl bg-rose-50 border border-rose-200 dark:bg-rose-500/12 dark:border-rose-500/30 px-3 py-2 flex items-start gap-2 text-[13px] text-rose-800 dark:text-rose-200">
-                            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                            <span className="leading-snug">{t.currentBlocker}</span>
-                          </div>
-                        )}
-
-                        {t.pendingQuestion && !t.pendingQuestion.answered && (
-                          <div onClick={(e) => e.stopPropagation()} className="space-y-2.5 pt-0.5">
-                            {!t.pendingQuestion.multiSelect &&
-                            t.pendingQuestion.options.length > 0 &&
-                            t.pendingQuestion.options.length <= 2 ? (
-                              <>
-                                <div className="text-[14px] text-slate-800 dark:text-slate-200 leading-snug">
-                                  {t.pendingQuestion.question}
-                                </div>
-                                <div className="grid grid-cols-2 gap-2">
-                                  {t.pendingQuestion.options.map((opt, idx) => {
-                                    const primary = opt.recommended || idx === 0;
-                                    return (
-                                      <button
-                                        key={opt.id}
-                                        type="button"
-                                        disabled={busyId === t.id}
-                                        onClick={() =>
-                                          void handleAnswerInline(t, {
-                                            selectedOptionIds: [opt.id],
-                                            displayText: opt.label,
-                                          })
-                                        }
-                                        className={`h-11 px-3 rounded-xl font-semibold text-[13.5px] truncate transition active:scale-[0.98] disabled:opacity-50 ${
-                                          primary
-                                            ? 'bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950'
-                                            : 'bg-white border border-slate-200/80 active:bg-slate-100 text-slate-900 dark:bg-[#181c26] dark:border-white/[0.08] dark:text-[#f4f6fa]'
-                                        }`}
-                                      >
-                                        {opt.label}
-                                      </button>
-                                    );
-                                  })}
-                                </div>
-                              </>
-                            ) : (
-                              <InteractiveQuestionCard
-                                prompt={t.pendingQuestion}
-                                disabled={busyId === t.id}
-                                embedded
-                                onSubmitAnswer={(p) => void handleAnswerInline(t, p)}
-                              />
-                            )}
-                          </div>
-                        )}
-                      </div>
-                      );
-                    })}
+                        task={t}
+                        busy={busyId === t.id}
+                        onSelect={onSelectTask}
+                        onOpenPromptActions={handleOpenPromptActions}
+                        onAnswerInline={handleAnswerInlineVoid}
+                      />
+                    ))}
                   </section>
                 )}
 
@@ -480,89 +680,9 @@ export const TasksView: React.FC<Props> = ({
                       Running Autonomously
                     </div>
                     <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] divide-y divide-slate-200/60 dark:divide-white/[0.06] overflow-hidden">
-                      {autonomousTasks.map((t) => {
-                        const isPaused = t.status === 'paused';
-                        const isWaitingOnSibling = Boolean(t.waitingOnTaskShortId);
-                        const statusSummary = t.isChecking
-                          ? `Checking now${t.windowApp ? ` · ${t.windowApp}` : ''}`
-                          : isWaitingOnSibling
-                            ? `Waiting on ${t.waitingOnTaskShortId}${t.waitingOnReason ? ` · ${t.waitingOnReason}` : ''} · Resumes automatically`
-                            : t.lastSummary || (isPaused ? 'Paused' : t.nextPlannedAction || 'Monitoring progress');
-
-                        return (
-                          <button
-                            key={t.id}
-                            type="button"
-                            onClick={() => onSelectTask(t)}
-                            className="w-full px-4 py-3.5 text-left space-y-2 active:bg-slate-100/80 dark:active:bg-[#1a1f2b] transition"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span
-                                  className={`w-2 h-2 rounded-full shrink-0 ${
-                                    t.isChecking
-                                      ? 'bg-emerald-500 live-pulse-dot'
-                                      : isWaitingOnSibling
-                                        ? 'bg-amber-500'
-                                        : isPaused
-                                          ? 'bg-slate-400 dark:bg-slate-500'
-                                          : 'bg-emerald-500'
-                                  }`}
-                                />
-                                <span className="text-[15px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
-                                  {t.title}
-                                </span>
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <span
-                                  className={`text-[13px] font-semibold tabular-nums ${
-                                    t.isChecking
-                                      ? 'text-emerald-700 dark:text-emerald-400'
-                                      : 'text-slate-500 dark:text-[#9ba3b4]'
-                                  }`}
-                                >
-                                  {t.progress}%
-                                </span>
-                                <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365]" />
-                              </div>
-                            </div>
-
-                            <div
-                              className={`text-[13px] truncate ${
-                                isWaitingOnSibling
-                                  ? 'text-amber-700 dark:text-amber-400 font-medium'
-                                  : 'text-slate-600 dark:text-[#9ba3b4]'
-                              }`}
-                            >
-                              {statusSummary}
-                            </div>
-
-                            <div className="flex items-center gap-3">
-                              <div className="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-[#1e2330] overflow-hidden">
-                                <div
-                                  className={`h-full rounded-full transition-all ${
-                                    isPaused
-                                      ? 'bg-slate-400 dark:bg-slate-500'
-                                      : isWaitingOnSibling
-                                        ? 'bg-amber-500'
-                                        : 'bg-emerald-500'
-                                  }`}
-                                  style={{ width: `${Math.max(4, t.progress)}%` }}
-                                />
-                              </div>
-                              <span className="text-[12px] text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
-                                {isPaused
-                                  ? 'Paused'
-                                  : isWaitingOnSibling
-                                    ? `Waiting on ${t.waitingOnTaskShortId}`
-                                    : t.schedule.nextCheckAt
-                                      ? `Next ${relativeTimeUntil(t.schedule.nextCheckAt)}`
-                                      : t.windowApp || t.shortId}
-                              </span>
-                            </div>
-                          </button>
-                        );
-                      })}
+                      {autonomousTasks.map((t) => (
+                        <AutonomousTaskRow key={t.id} task={t} onSelect={onSelectTask} />
+                      ))}
                     </div>
                   </section>
                 )}
@@ -685,30 +805,7 @@ export const TasksView: React.FC<Props> = ({
             ) : (
               <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] divide-y divide-slate-200/60 dark:divide-white/[0.06] overflow-hidden">
                 {doneTasks.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => onSelectTask(t)}
-                    className="w-full min-h-[60px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-100/80 dark:active:bg-[#1a1f2b] transition"
-                  >
-                    <CheckCircle2
-                      className={`w-5 h-5 shrink-0 ${
-                        t.status === 'failed'
-                          ? 'text-rose-500'
-                          : 'text-emerald-600 dark:text-emerald-400'
-                      }`}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[15px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
-                        {t.title}
-                      </div>
-                      <div className="text-[12.5px] text-slate-500 dark:text-[#9ba3b4] truncate">
-                        {t.status === 'failed' ? 'Failed' : 'Completed'} · {t.schedule.checkCount}{' '}
-                        {t.schedule.checkCount === 1 ? 'check' : 'checks'}
-                      </div>
-                    </div>
-                    <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365] shrink-0" />
-                  </button>
+                  <DoneTaskRow key={t.id} task={t} onSelect={onSelectTask} />
                 ))}
               </div>
             )}

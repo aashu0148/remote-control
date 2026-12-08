@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { WindowEntry } from '@steward/shared';
+import { stripRoutingPreamble, type WindowEntry } from '@steward/shared';
 
 export interface PendingChannelIntent {
   id: string;
@@ -663,7 +663,7 @@ export function parseHandTaskIntent(text: string): ParsedHandTaskIntent | null {
   );
   if (newChatAndRelay) {
     const { query, panelHint } = cleanTargetQuery(newChatAndRelay[1]);
-    const message = newChatAndRelay[2].trim();
+    const message = stripRoutingPreamble(newChatAndRelay[2].trim()).text;
     if (query && message) {
       return { targetQuery: query, message, newChat: true, panelHint };
     }
@@ -675,7 +675,7 @@ export function parseHandTaskIntent(text: string): ParsedHandTaskIntent | null {
   );
   if (tellMatch) {
     const { query, newChat, panelHint } = cleanTargetQuery(tellMatch[1]);
-    const message = tellMatch[2].trim();
+    const message = stripRoutingPreamble(tellMatch[2].trim()).text;
     // Guard against "tell me to ..."
     if (query && message && !/^(?:me|us|yourself|steward)$/i.test(query)) {
       return { targetQuery: query, message, newChat, panelHint };
@@ -689,7 +689,7 @@ export function parseHandTaskIntent(text: string): ParsedHandTaskIntent | null {
   );
   if (colonOrNewlineMatch) {
     const { query, newChat, panelHint } = cleanTargetQuery(colonOrNewlineMatch[1]);
-    const message = colonOrNewlineMatch[2].trim();
+    const message = stripRoutingPreamble(colonOrNewlineMatch[2].trim()).text;
     if (query && message && !/^(?:me|us|yourself|steward)$/i.test(query)) {
       return { targetQuery: query, message, newChat, panelHint };
     }
@@ -721,7 +721,7 @@ export function formatPendingIntentPromptSection(intent: PendingChannelIntent | 
     lines.push(`- **Awaiting confirmation for payload**: "${intent.bufferedPayload.slice(0, 300)}"`);
   }
   lines.push(
-    `- **MANDATORY RULE**: If the user's new message contains items, tasks, fixes, notes, or instructions that look like work for an agent, DO NOT execute those fixes yourself! Treat them as the PAYLOAD for this pending intent and relay them to the target window using \`steward-os.sh hand-task\` / \`ide-action\` / \`relay-message\` — OR if the target window is ambiguous or you're unsure, ask \`"Send this to ${intent.targetQuery}?"\` via \`[STEWARD_QUESTION]\` instead of executing them.`,
+    `- **MANDATORY RULE**: If the user's new message contains items, tasks, fixes, notes, or instructions that look like work for an agent, DO NOT execute those fixes yourself! Treat them as the PAYLOAD for this pending intent and relay ONLY the actual task content (never repeat routing words like "pass these to X", "new chat", or "new task in X repo") to the target window using \`steward-os.sh hand-task\` / \`ide-action\` / \`relay-message\` — OR if the target window is ambiguous or you're unsure, ask \`"Send this to ${intent.targetQuery}?"\` via \`[STEWARD_QUESTION]\` instead of executing them.`,
   );
   return lines.join('\n');
 }

@@ -14,7 +14,7 @@ Use Steward's cross-platform OS dispatcher (`scripts/steward-os.sh`) for all des
 - **Fast Paths & Saved Recipes (CHECK THESE FIRST)**:
   - `scripts/steward-os.sh recipe list` / `recipe run <slug> [args...]` / `recipe save <slug> "<desc>" "<usage>" --cmd '<bash>'` — reuse or save multi-step shortcuts
   - `scripts/steward-os.sh switch-window "<app/title query or window-id>"` — resolve and focus a window across Spaces in 1 call
-  - `scripts/steward-os.sh hand-task "<app/title query or window-id>" "<message>" [--new-chat] [--panel claude|codex] [--media '[...]']` — focus + optional new chat + verified relay + chat readback (`messageCount`, `messageAppearedOnce`, `agentStatus`, `chatTail`) in 1 call (no follow-up `read-reply` needed when `ok: true`)
+  - `scripts/steward-os.sh hand-task "<app/title query or window-id>" "<message>" [--new-chat] [--panel claude|codex] [--media '[...]']` — focus + optional new chat + verified relay + chat readback (`messageCount`, `messageAppearedOnce`, `agentStatus`, `chatTail`) in 1 call (no follow-up `read-reply` needed when `ok: true`; `<message>` must contain ONLY the real task, never routing words like `"New task in X repo"` or `"Ask Antigravity to"` — see `drive-coding-agent`)
 - **Inventory & bounds**:
   - `scripts/steward-os.sh list-windows` — JSON list of open windows (`id`, `app`, `pid`, `title`, `x`, `y`, `width`, `height`, `focused`, `onCurrentSpace`)
   - `scripts/steward-os.sh screen-bounds` — display width & height

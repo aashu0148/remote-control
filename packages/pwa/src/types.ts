@@ -109,12 +109,60 @@ export interface WindowEntry {
   attentionReason?: string;
 }
 
+export type ConversationBlock =
+  | {
+      kind: 'markdown';
+      content: string;
+    }
+  | {
+      kind: 'code';
+      label: string;
+      language?: string;
+      code: string;
+      lineCount: number;
+      defaultCollapsed?: boolean;
+    }
+  | {
+      kind: 'tool';
+      toolName: string;
+      label: string;
+      input?: string;
+      output?: string;
+      summary?: string;
+      defaultCollapsed?: boolean;
+    }
+  | {
+      kind: 'status';
+      label: string;
+      detail?: string;
+      duration?: string;
+    };
+
+export interface ConversationMessage {
+  id: string;
+  role: 'user' | 'assistant' | 'terminal' | 'system';
+  speaker?: string;
+  timestamp?: string;
+  duration?: string;
+  blocks: ConversationBlock[];
+}
+
+export interface WindowConversation {
+  mode: 'chat' | 'terminal' | 'document';
+  chatTitle?: string;
+  messages: ConversationMessage[];
+  cleanText: string;
+  strippedChromeLines?: number;
+}
+
 export interface StructuredOutput {
   windowId: string;
   app: string;
   title: string;
   markdown: string;
   rawText: string;
+  cleanText?: string;
+  conversation?: WindowConversation;
   source: ReaderSource;
   capturedAt: string;
   status: WindowStatus;
@@ -466,6 +514,11 @@ export interface TaskUpdateSummary {
   summary?: string;
 }
 
+export interface TaskDelta {
+  updated: AgentTask[];
+  deletedIds: string[];
+}
+
 export interface ChatMessage {
   id: string;
   channel: string;
@@ -544,4 +597,30 @@ export interface PasskeyListResponse {
   passkeySupportedOrigin: boolean;
   isEphemeralOrigin: boolean;
   passkeys: PasskeySummary[];
+}
+
+export interface PendingRecheckRequest {
+  scope?: 'all' | 'tasks' | 'confirmations' | 'prompts';
+  taskIds?: string[];
+  channels?: string[];
+  force?: boolean;
+}
+
+export interface PendingRecheckResolution {
+  kind: 'task' | 'confirmation' | 'prompt';
+  id: string;
+  channel?: string;
+  action: 'completed' | 'resumed' | 'answered' | 'expired';
+  note: string;
+  reason: string;
+}
+
+export interface PendingRecheckResult {
+  checkedAt: string;
+  checkedCount: number;
+  skippedCooldownCount: number;
+  resolved: PendingRecheckResolution[];
+  updatedTasks: AgentTask[];
+  updatedConfirmations: ConfirmationRequest[];
+  updatedMessages: ChatMessage[];
 }

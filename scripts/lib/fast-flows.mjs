@@ -19,6 +19,7 @@ import {
   extractChatContent,
   messageAlreadyInChat,
   messageNewlyAppearedInChat,
+  stripRoutingPreamble,
 } from '../macos/ide-adapters.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -337,7 +338,7 @@ async function cmdHandTask(args) {
   }
 
   const targetQuery = (positional[0] || '').trim();
-  const message = positional.slice(1).join(' ').trim();
+  const rawMessage = positional.slice(1).join(' ').trim();
   let mediaPaths = [];
   if (mediaJson) {
     try {
@@ -346,7 +347,7 @@ async function cmdHandTask(args) {
     } catch {}
   }
 
-  if (!targetQuery || (!message && mediaPaths.length === 0)) {
+  if (!targetQuery || (!rawMessage && mediaPaths.length === 0)) {
     console.log(
       JSON.stringify({
         ok: false,
@@ -378,6 +379,13 @@ async function cmdHandTask(args) {
   }
 
   const win = resolved.best;
+  const message = rawMessage
+    ? stripRoutingPreamble(rawMessage, {
+        targetProjectPath: win.projectPath || win.documentPath || undefined,
+        targetProjectName: win.projectName || undefined,
+        targetWindowTitle: win.title || undefined,
+      }).text
+    : '';
   const agentKind = win.agentKind || classifyKind(win);
   const effectivePanel = panel || resolved.panelHint || '';
   const supportsIde = process.platform === 'darwin' && IDE_QUICK_KINDS.has(agentKind);

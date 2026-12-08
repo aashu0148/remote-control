@@ -68,6 +68,7 @@ struct UIElementOut: Codable {
     let help: String
     let value: String
     let domId: String
+    let identifier: String
     let x: Double
     let y: Double
     let width: Double
@@ -92,23 +93,116 @@ struct InspectUIOut: Codable {
     let error: String?
 }
 
+struct ElementFrame: Codable, Equatable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+}
+
+struct ClickPoint: Codable, Equatable {
+    let x: Double
+    let y: Double
+}
+
+struct StringOrArray: Decodable {
+    let values: [String]
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let single = try? container.decode(String.self) {
+            self.values = [single]
+        } else if let arr = try? container.decode([String].self) {
+            self.values = arr
+        } else {
+            throw DecodingError.typeMismatch(
+                String.self,
+                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Expected String or [String]")
+            )
+        }
+    }
+}
+
+struct ClickSpecRegion: Decodable {
+    let minX: Double?
+    let maxX: Double?
+    let minY: Double?
+    let maxY: Double?
+}
+
 struct ClickSpec: Decodable {
-    let roles: [String]?
-    let exactLabels: [String]?
-    let containsLabels: [String]?
-    let excludeLabels: [String]?
-    let domIds: [String]?
+    let role: StringOrArray?
+    let roles: StringOrArray?
+    let subrole: StringOrArray?
+    let subroles: StringOrArray?
+    let title: StringOrArray?
+    let titles: StringOrArray?
+    let titleContains: StringOrArray?
+    let description: StringOrArray?
+    let descriptions: StringOrArray?
+    let descriptionContains: StringOrArray?
+    let help: StringOrArray?
+    let helpContains: StringOrArray?
+    let label: StringOrArray?
+    let labels: StringOrArray?
+    let labelContains: StringOrArray?
+    let exactLabels: StringOrArray?
+    let containsLabels: StringOrArray?
+    let excludeLabels: StringOrArray?
+    let identifier: StringOrArray?
+    let identifiers: StringOrArray?
+    let domId: StringOrArray?
+    let domIds: StringOrArray?
     let minXRatio: Double?
     let maxXRatio: Double?
     let minYRatio: Double?
     let maxYRatio: Double?
+    let region: ClickSpecRegion?
     let preferLast: Bool?
     let index: Int?
     let forceMouseClick: Bool?
     let doubleClick: Bool?
 }
 
+struct ElementSnapshot: Codable {
+    let treeIndex: Int?
+    let role: String
+    let subrole: String?
+    let title: String?
+    let description: String?
+    let help: String?
+    let value: String?
+    let identifier: String?
+    let domId: String?
+    let enabled: Bool?
+    let hidden: Bool?
+    let focused: Bool?
+    let selected: Bool?
+    let frame: ElementFrame?
+}
+
+struct ClickElementFixture: Decodable {
+    let windowFrame: ElementFrame?
+    let elements: [ElementSnapshot]
+}
+
+struct ElementCandidateOut: Codable {
+    let role: String
+    let subrole: String
+    let title: String
+    let description: String
+    let help: String
+    let identifier: String
+    let domId: String
+    let enabled: Bool
+    let visible: Bool
+    let frame: ElementFrame?
+    let usableFrame: Bool
+    let clickPoint: ClickPoint?
+    let reason: String?
+}
+
 struct ClickElementOut: Codable {
+    let ok: Bool
     let clicked: Bool
     let method: String
     let role: String
@@ -117,7 +211,11 @@ struct ClickElementOut: Codable {
     let y: Double
     let width: Double
     let height: Double
+    let matchCount: Int
+    let clickedElement: ElementCandidateOut?
     let reason: String?
+    let error: String?
+    let candidates: [ElementCandidateOut]?
 }
 
 struct FocusChatInputOut: Codable {
@@ -450,11 +548,13 @@ func axPointAndSize(_ elem: AXUIElement) -> (CGPoint, CGSize)? {
     var sizeRef: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, kAXPositionAttribute as CFString, &posRef) == .success,
           AXUIElementCopyAttributeValue(elem, kAXSizeAttribute as CFString, &sizeRef) == .success,
-          let pv = posRef, let sv = sizeRef else { return nil }
+          let pv = posRef, let sv = sizeRef,
+          CFGetTypeID(pv) == AXValueGetTypeID(),
+          CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
     var pt = CGPoint.zero
     var sz = CGSize.zero
-    AXValueGetValue(pv as! AXValue, .cgPoint, &pt)
-    AXValueGetValue(sv as! AXValue, .cgSize, &sz)
+    guard AXValueGetValue(pv as! AXValue, .cgPoint, &pt),
+          AXValueGetValue(sv as! AXValue, .cgSize, &sz) else { return nil }
     return (pt, sz)
 }
 
@@ -878,10 +978,11 @@ func inspectUI(pid: Int32, windowId: String? = nil, includeText: Bool = false) -
         let help = axString(elem, kAXHelpAttribute) ?? ""
         let value = axString(elem, kAXValueAttribute) ?? ""
         let domId = axString(elem, "AXDOMIdentifier") ?? ""
+        let identifier = axString(elem, kAXIdentifierAttribute) ?? ""
 
         let isTextRole = textRoles.contains(role)
         let isInteractive = interactiveRoles.contains(role)
-        let hasMeaningfulLabel = !title.isEmpty || !desc.isEmpty || !help.isEmpty || !domId.isEmpty
+        let hasMeaningfulLabel = !title.isEmpty || !desc.isEmpty || !help.isEmpty || !domId.isEmpty || !identifier.isEmpty
 
         let shouldInclude: Bool
         if role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox" {
@@ -905,7 +1006,7 @@ func inspectUI(pid: Int32, windowId: String? = nil, includeText: Bool = false) -
         }
 
         if shouldInclude, let (pt, sz) = axPointAndSize(elem), sz.width >= 4 && sz.height >= 4 {
-            let enabled = axBool(elem, kAXEnabledAttribute)
+            let enabled = axBoolDefaultTrue(elem, kAXEnabledAttribute)
             let focused = axBool(elem, kAXFocusedAttribute)
             let selected = axBool(elem, kAXSelectedAttribute)
             elements.append(UIElementOut(
@@ -916,6 +1017,7 @@ func inspectUI(pid: Int32, windowId: String? = nil, includeText: Bool = false) -
                 help: String(help.prefix(160)),
                 value: String(value.prefix(200)),
                 domId: String(domId.prefix(80)),
+                identifier: String(identifier.prefix(120)),
                 x: Double(pt.x),
                 y: Double(pt.y),
                 width: Double(sz.width),
@@ -949,15 +1051,743 @@ func inspectUI(pid: Int32, windowId: String? = nil, includeText: Bool = false) -
     return 0
 }
 
+private let allowedClickSpecKeys: Set<String> = [
+    "role", "roles", "subrole", "subroles",
+    "title", "titles", "titleContains",
+    "description", "descriptions", "descriptionContains",
+    "help", "helpContains",
+    "label", "labels", "labelContains",
+    "exactLabels", "containsLabels", "excludeLabels",
+    "identifier", "identifiers", "domId", "domIds",
+    "minXRatio", "maxXRatio", "minYRatio", "maxYRatio", "region",
+    "preferLast", "index", "forceMouseClick", "doubleClick"
+]
+
+private let allowedRegionKeys: Set<String> = ["minX", "maxX", "minY", "maxY"]
+
+func normalizeMatchText(_ raw: String) -> String {
+    return raw
+        .components(separatedBy: .whitespacesAndNewlines)
+        .filter { !$0.isEmpty }
+        .joined(separator: " ")
+        .lowercased()
+}
+
+func primaryElementLabel(title: String, description: String, help: String, value: String, identifier: String, domId: String) -> String {
+    for s in [title, description, help, value, identifier, domId] {
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+    }
+    return ""
+}
+
+struct NormalizedClickSpec {
+    let roles: Set<String>
+    let subroles: Set<String>
+    let titles: [String]
+    let titleContains: [String]
+    let descriptions: [String]
+    let descriptionContains: [String]
+    let helps: [String]
+    let helpContains: [String]
+    let exactLabels: [String]
+    let containsLabels: [String]
+    let excludeLabels: [String]
+    let identifiers: Set<String>
+    let minXRatio: Double?
+    let maxXRatio: Double?
+    let minYRatio: Double?
+    let maxYRatio: Double?
+    let preferLast: Bool
+    let index: Int?
+    let forceMouseClick: Bool
+    let doubleClick: Bool
+
+    var hasRegionFilter: Bool {
+        minXRatio != nil || maxXRatio != nil || minYRatio != nil || maxYRatio != nil
+    }
+
+    var needsValueField: Bool {
+        !exactLabels.isEmpty || !containsLabels.isEmpty || !excludeLabels.isEmpty
+    }
+
+    var allTextNeedles: [String] {
+        titles + titleContains + descriptions + descriptionContains + helps + helpContains + exactLabels + containsLabels + Array(identifiers)
+    }
+
+    var hasPositiveCriteria: Bool {
+        !roles.isEmpty || !subroles.isEmpty || !titles.isEmpty || !titleContains.isEmpty ||
+        !descriptions.isEmpty || !descriptionContains.isEmpty || !helps.isEmpty || !helpContains.isEmpty ||
+        !exactLabels.isEmpty || !containsLabels.isEmpty || !identifiers.isEmpty
+    }
+}
+
+enum SpecParseResult {
+    case valid(NormalizedClickSpec)
+    case invalid(reason: String, error: String)
+}
+
+func parseAndValidateClickSpec(_ specJson: String) -> SpecParseResult {
+    guard let data = specJson.data(using: .utf8) else {
+        return .invalid(reason: "invalid_spec_json", error: "Spec is not valid UTF-8 JSON.")
+    }
+    guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+          let dict = rawObj as? [String: Any] else {
+        return .invalid(reason: "invalid_spec_json", error: "Spec must be a JSON object.")
+    }
+
+    let unknownKeys = dict.keys.filter { !allowedClickSpecKeys.contains($0) }.sorted()
+    if !unknownKeys.isEmpty {
+        return .invalid(
+            reason: "unsupported_spec_keys",
+            error: "Unsupported spec key(s): \(unknownKeys.joined(separator: ", ")). Supported keys: role, roles, subrole, title, titleContains, description, descriptionContains, help, helpContains, label, labelContains, exactLabels, containsLabels, excludeLabels, identifier, domId, domIds, minXRatio, maxXRatio, minYRatio, maxYRatio, region, index, preferLast, forceMouseClick, doubleClick."
+        )
+    }
+
+    if let regionObj = dict["region"] {
+        guard let regionDict = regionObj as? [String: Any] else {
+            return .invalid(reason: "invalid_spec_json", error: "'region' must be a JSON object with minX/maxX/minY/maxY.")
+        }
+        let unknownRegionKeys = regionDict.keys.filter { !allowedRegionKeys.contains($0) }.sorted()
+        if !unknownRegionKeys.isEmpty {
+            return .invalid(
+                reason: "unsupported_spec_keys",
+                error: "Unsupported region key(s): \(unknownRegionKeys.joined(separator: ", "))."
+            )
+        }
+    }
+
+    let spec: ClickSpec
+    do {
+        spec = try JSONDecoder().decode(ClickSpec.self, from: data)
+    } catch {
+        return .invalid(reason: "invalid_spec_json", error: "Failed to decode click spec JSON: \(error.localizedDescription)")
+    }
+
+    func collectLowerTrimmed(_ a: StringOrArray?, _ b: StringOrArray? = nil, _ c: StringOrArray? = nil, _ d: StringOrArray? = nil) -> [String] {
+        let all = (a?.values ?? []) + (b?.values ?? []) + (c?.values ?? []) + (d?.values ?? [])
+        return all.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+    }
+
+    func collectNormalized(_ a: StringOrArray?, _ b: StringOrArray? = nil, _ c: StringOrArray? = nil) -> [String] {
+        let all = (a?.values ?? []) + (b?.values ?? []) + (c?.values ?? [])
+        return all.map { normalizeMatchText($0) }.filter { !$0.isEmpty }
+    }
+
+    // Reject explicitly provided but empty filter values so a typo like {"title": ""} never degrades into match-all
+    let explicitFilterChecks: [(String, StringOrArray?)] = [
+        ("role", spec.role), ("roles", spec.roles),
+        ("subrole", spec.subrole), ("subroles", spec.subroles),
+        ("title", spec.title), ("titles", spec.titles), ("titleContains", spec.titleContains),
+        ("description", spec.description), ("descriptions", spec.descriptions), ("descriptionContains", spec.descriptionContains),
+        ("help", spec.help), ("helpContains", spec.helpContains),
+        ("label", spec.label), ("labels", spec.labels), ("labelContains", spec.labelContains),
+        ("exactLabels", spec.exactLabels), ("containsLabels", spec.containsLabels),
+        ("identifier", spec.identifier), ("identifiers", spec.identifiers),
+        ("domId", spec.domId), ("domIds", spec.domIds)
+    ]
+    for (fieldName, val) in explicitFilterChecks {
+        if let v = val {
+            let nonEmpty = v.values.map { normalizeMatchText($0) }.filter { !$0.isEmpty }
+            if nonEmpty.isEmpty {
+                return .invalid(
+                    reason: "empty_spec_criterion",
+                    error: "Spec field '\(fieldName)' was provided with no non-empty value. Refused to click."
+                )
+            }
+        }
+    }
+
+    let normalized = NormalizedClickSpec(
+        roles: Set(collectLowerTrimmed(spec.role, spec.roles)),
+        subroles: Set(collectLowerTrimmed(spec.subrole, spec.subroles)),
+        titles: collectNormalized(spec.title, spec.titles),
+        titleContains: collectNormalized(spec.titleContains),
+        descriptions: collectNormalized(spec.description, spec.descriptions),
+        descriptionContains: collectNormalized(spec.descriptionContains),
+        helps: collectNormalized(spec.help),
+        helpContains: collectNormalized(spec.helpContains),
+        exactLabels: collectNormalized(spec.label, spec.labels, spec.exactLabels),
+        containsLabels: collectNormalized(spec.labelContains, spec.containsLabels),
+        excludeLabels: collectNormalized(spec.excludeLabels),
+        identifiers: Set(collectLowerTrimmed(spec.identifier, spec.identifiers, spec.domId, spec.domIds)),
+        minXRatio: spec.minXRatio ?? spec.region?.minX,
+        maxXRatio: spec.maxXRatio ?? spec.region?.maxX,
+        minYRatio: spec.minYRatio ?? spec.region?.minY,
+        maxYRatio: spec.maxYRatio ?? spec.region?.maxY,
+        preferLast: spec.preferLast == true,
+        index: spec.index,
+        forceMouseClick: spec.forceMouseClick == true,
+        doubleClick: spec.doubleClick == true
+    )
+
+    guard normalized.hasPositiveCriteria else {
+        return .invalid(
+            reason: "empty_spec",
+            error: "Click spec must include at least one matching criterion (role, title, titleContains, description, help, label, exactLabels, containsLabels, or identifier). Refused to click."
+        )
+    }
+
+    return .valid(normalized)
+}
+
+func evaluateUsableFrame(
+    frame: ElementFrame?,
+    hidden: Bool,
+    windowFrame: ElementFrame?,
+    requireOnDisplay: Bool
+) -> (usable: Bool, visible: Bool, clickPoint: ClickPoint?, reason: String?) {
+    if hidden {
+        return (false, false, nil, "element_hidden")
+    }
+    guard let f = frame else {
+        return (false, false, nil, "missing_frame")
+    }
+    guard f.x.isFinite && f.y.isFinite && f.width.isFinite && f.height.isFinite else {
+        return (false, false, nil, "invalid_frame")
+    }
+    guard f.width >= 4.0 && f.height >= 4.0 else {
+        return (false, false, nil, "empty_or_tiny_frame")
+    }
+    let cx = f.x + f.width * 0.5
+    let cy = f.y + f.height * 0.5
+    let pt = ClickPoint(x: cx, y: cy)
+
+    if let wf = windowFrame, wf.width > 1.0 && wf.height > 1.0 {
+        let margin = 16.0
+        let inWin =
+            cx >= wf.x - margin &&
+            cx <= wf.x + wf.width + margin &&
+            cy >= wf.y - margin &&
+            cy <= wf.y + wf.height + margin
+        if !inWin {
+            return (false, false, nil, "outside_window_bounds")
+        }
+    }
+
+    if requireOnDisplay {
+        let rect = CGRect(x: f.x, y: f.y, width: f.width, height: f.height)
+        if !isRectVisibleOnAnyDisplay(rect) {
+            return (false, false, nil, "off_display")
+        }
+    }
+
+    return (true, true, pt, nil)
+}
+
+func elementMatchesSpecAttributes(_ elem: ElementSnapshot, spec: NormalizedClickSpec) -> (matched: Bool, quality: Int) {
+    let roleLower = elem.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if roleLower == "axapplication" { return (false, 0) }
+    if roleLower == "axwindow" && !spec.roles.contains("axwindow") { return (false, 0) }
+
+    if !spec.roles.isEmpty && !spec.roles.contains(roleLower) {
+        return (false, 0)
+    }
+
+    let subroleLower = (elem.subrole ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if !spec.subroles.isEmpty && !spec.subroles.contains(subroleLower) {
+        return (false, 0)
+    }
+
+    let titleNorm = normalizeMatchText(elem.title ?? "")
+    let descNorm = normalizeMatchText(elem.description ?? "")
+    let helpNorm = normalizeMatchText(elem.help ?? "")
+    let valNorm = normalizeMatchText(elem.value ?? "")
+    let idNorm = (elem.identifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let domIdNorm = (elem.domId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+    let excludeFields = [titleNorm, descNorm, helpNorm, valNorm, idNorm, domIdNorm].filter { !$0.isEmpty }
+    if !spec.excludeLabels.isEmpty &&
+        excludeFields.contains(where: { f in spec.excludeLabels.contains(where: { f.contains($0) }) }) {
+        return (false, 0)
+    }
+
+    let idFields = [idNorm, domIdNorm].filter { !$0.isEmpty }
+    let nameFields = [titleNorm, descNorm, helpNorm].filter { !$0.isEmpty }
+    let descFields = [descNorm, helpNorm].filter { !$0.isEmpty }
+    let helpFields = [helpNorm].filter { !$0.isEmpty }
+    let labelFields = [titleNorm, descNorm, helpNorm, valNorm].filter { !$0.isEmpty }
+
+    var quality = 0
+
+    if !spec.identifiers.isEmpty {
+        guard idFields.contains(where: { spec.identifiers.contains($0) }) else { return (false, 0) }
+        quality += 40
+    }
+
+    if !spec.titles.isEmpty {
+        guard nameFields.contains(where: { spec.titles.contains($0) }) else { return (false, 0) }
+        if spec.titles.contains(titleNorm) || spec.titles.contains(descNorm) {
+            quality += 30
+        } else {
+            quality += 20
+        }
+    }
+
+    if !spec.titleContains.isEmpty {
+        guard nameFields.contains(where: { f in spec.titleContains.contains(where: { f.contains($0) }) }) else {
+            return (false, 0)
+        }
+        if spec.titleContains.contains(titleNorm) || spec.titleContains.contains(descNorm) {
+            quality += 28
+        } else if spec.titleContains.contains(where: { titleNorm.contains($0) || descNorm.contains($0) }) {
+            quality += 18
+        } else {
+            quality += 10
+        }
+    }
+
+    if !spec.descriptions.isEmpty {
+        guard descFields.contains(where: { spec.descriptions.contains($0) }) else { return (false, 0) }
+        quality += spec.descriptions.contains(descNorm) ? 30 : 20
+    }
+
+    if !spec.descriptionContains.isEmpty {
+        guard descFields.contains(where: { f in spec.descriptionContains.contains(where: { f.contains($0) }) }) else {
+            return (false, 0)
+        }
+        quality += spec.descriptionContains.contains(descNorm) ? 28 : 16
+    }
+
+    if !spec.helps.isEmpty {
+        guard helpFields.contains(where: { spec.helps.contains($0) }) else { return (false, 0) }
+        quality += 24
+    }
+
+    if !spec.helpContains.isEmpty {
+        guard helpFields.contains(where: { f in spec.helpContains.contains(where: { f.contains($0) }) }) else {
+            return (false, 0)
+        }
+        quality += 14
+    }
+
+    if !spec.exactLabels.isEmpty {
+        guard labelFields.contains(where: { spec.exactLabels.contains($0) }) else { return (false, 0) }
+        if spec.exactLabels.contains(titleNorm) || spec.exactLabels.contains(descNorm) {
+            quality += 30
+        } else if spec.exactLabels.contains(helpNorm) {
+            quality += 20
+        } else {
+            quality += 12
+        }
+    }
+
+    if !spec.containsLabels.isEmpty {
+        guard labelFields.contains(where: { f in spec.containsLabels.contains(where: { f.contains($0) }) }) else {
+            return (false, 0)
+        }
+        if spec.containsLabels.contains(titleNorm) || spec.containsLabels.contains(descNorm) {
+            quality += 28
+        } else if spec.containsLabels.contains(where: { titleNorm.contains($0) || descNorm.contains($0) }) {
+            quality += 18
+        } else {
+            quality += 10
+        }
+    }
+
+    // Prefer tighter/shorter accessible names when substring matching ties
+    let primaryLen = primaryElementLabel(
+        title: elem.title ?? "",
+        description: elem.description ?? "",
+        help: elem.help ?? "",
+        value: elem.value ?? "",
+        identifier: elem.identifier ?? "",
+        domId: elem.domId ?? ""
+    ).count
+    if primaryLen > 0 {
+        quality += max(0, 20 - min(20, primaryLen / 4))
+    }
+
+    return (true, quality)
+}
+
+func scoreClosestCandidate(_ elem: ElementSnapshot, spec: NormalizedClickSpec, usableFrame: Bool) -> Int {
+    let roleLower = elem.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if roleLower == "axapplication" { return -1 }
+    if roleLower == "axwindow" && !spec.roles.contains("axwindow") { return -1 }
+
+    let titleNorm = normalizeMatchText(elem.title ?? "")
+    let descNorm = normalizeMatchText(elem.description ?? "")
+    let helpNorm = normalizeMatchText(elem.help ?? "")
+    let valNorm = normalizeMatchText(elem.value ?? "")
+    let idNorm = (elem.identifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let domIdNorm = (elem.domId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let fields = [titleNorm, descNorm, helpNorm, valNorm, idNorm, domIdNorm].filter { !$0.isEmpty }
+    let hasLabel = !fields.isEmpty
+
+    var score = 0
+    if !spec.roles.isEmpty {
+        if spec.roles.contains(roleLower) {
+            score += 35
+        }
+    } else if ["axbutton", "axlink", "axcheckbox", "axmenuitem", "axtab", "axradiobutton", "axtextarea", "axtextfield"].contains(roleLower) {
+        score += 5
+    }
+
+    let needles = spec.allTextNeedles
+    if !needles.isEmpty && hasLabel {
+        var bestTextScore = 0
+        for needle in needles {
+            let needleTokens = Set(needle.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 2 })
+            for field in fields {
+                var fieldScore = 0
+                if field == needle {
+                    fieldScore = 100
+                } else if field.contains(needle) || needle.contains(field) {
+                    fieldScore = 60
+                } else if !needleTokens.isEmpty {
+                    let fieldTokens = Set(field.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 2 })
+                    let overlap = needleTokens.intersection(fieldTokens).count
+                    if overlap > 0 {
+                        fieldScore = min(55, overlap * 25)
+                    }
+                }
+                if fieldScore > bestTextScore {
+                    bestTextScore = fieldScore
+                }
+            }
+        }
+        score += bestTextScore
+    }
+
+    if hasLabel { score += 8 }
+    if usableFrame { score += 5 }
+    if elem.enabled ?? true { score += 3 }
+    return score
+}
+
+func makeCandidateOut(
+    _ elem: ElementSnapshot,
+    frameEval: (usable: Bool, visible: Bool, clickPoint: ClickPoint?, reason: String?)
+) -> ElementCandidateOut {
+    return ElementCandidateOut(
+        role: elem.role,
+        subrole: elem.subrole ?? "",
+        title: String((elem.title ?? "").prefix(160)),
+        description: String((elem.description ?? "").prefix(160)),
+        help: String((elem.help ?? "").prefix(160)),
+        identifier: String((elem.identifier ?? "").prefix(120)),
+        domId: String((elem.domId ?? "").prefix(80)),
+        enabled: elem.enabled ?? true,
+        visible: frameEval.visible,
+        frame: elem.frame,
+        usableFrame: frameEval.usable,
+        clickPoint: frameEval.clickPoint,
+        reason: frameEval.reason
+    )
+}
+
+struct ResolvedClickMatch {
+    let ok: Bool
+    let chosenIndexInInput: Int?
+    let chosenCandidate: ElementCandidateOut?
+    let chosenLabel: String
+    let matchCount: Int
+    let reason: String?
+    let error: String?
+    let candidates: [ElementCandidateOut]
+}
+
+func resolveClickElementMatch(
+    spec: NormalizedClickSpec,
+    elements: [ElementSnapshot],
+    windowFrame: ElementFrame?,
+    requireOnDisplay: Bool,
+    totalInspectedCount: Int? = nil
+) -> ResolvedClickMatch {
+    struct EvaluatedMatch {
+        let inputIdx: Int
+        let treeIndex: Int
+        let elem: ElementSnapshot
+        let candidate: ElementCandidateOut
+        let quality: Int
+    }
+
+    let safeW = max(1.0, windowFrame?.width ?? 1.0)
+    let safeH = max(1.0, windowFrame?.height ?? 1.0)
+    let winX = windowFrame?.x ?? 0.0
+    let winY = windowFrame?.y ?? 0.0
+    let hasWindowBounds = (windowFrame?.width ?? 0) > 1.0 && (windowFrame?.height ?? 0) > 1.0
+
+    var usableMatches: [EvaluatedMatch] = []
+    var unusableMatches: [EvaluatedMatch] = []
+
+    for (idx, elem) in elements.enumerated() {
+        let (matched, quality) = elementMatchesSpecAttributes(elem, spec: spec)
+        if !matched { continue }
+
+        let frameEval = evaluateUsableFrame(
+            frame: elem.frame,
+            hidden: elem.hidden ?? false,
+            windowFrame: windowFrame,
+            requireOnDisplay: requireOnDisplay
+        )
+
+        if frameEval.usable, let cp = frameEval.clickPoint {
+            if spec.hasRegionFilter && hasWindowBounds {
+                let cxRatio = (cp.x - winX) / safeW
+                let cyRatio = (cp.y - winY) / safeH
+                let inRegion =
+                    (spec.minXRatio == nil || cxRatio >= spec.minXRatio!) &&
+                    (spec.maxXRatio == nil || cxRatio <= spec.maxXRatio!) &&
+                    (spec.minYRatio == nil || cyRatio >= spec.minYRatio!) &&
+                    (spec.maxYRatio == nil || cyRatio <= spec.maxYRatio!)
+                if !inRegion { continue }
+            }
+            usableMatches.append(EvaluatedMatch(
+                inputIdx: idx,
+                treeIndex: elem.treeIndex ?? idx,
+                elem: elem,
+                candidate: makeCandidateOut(elem, frameEval: frameEval),
+                quality: quality
+            ))
+        } else {
+            unusableMatches.append(EvaluatedMatch(
+                inputIdx: idx,
+                treeIndex: elem.treeIndex ?? idx,
+                elem: elem,
+                candidate: makeCandidateOut(elem, frameEval: frameEval),
+                quality: quality
+            ))
+        }
+    }
+
+    func collectClosestCandidates(excludingIndices: Set<Int>, limit: Int) -> [ElementCandidateOut] {
+        var scored: [(score: Int, usable: Bool, enabled: Bool, hasLabel: Bool, treeIndex: Int, out: ElementCandidateOut)] = []
+        for (idx, elem) in elements.enumerated() {
+            if excludingIndices.contains(idx) { continue }
+            let frameEval = evaluateUsableFrame(
+                frame: elem.frame,
+                hidden: elem.hidden ?? false,
+                windowFrame: windowFrame,
+                requireOnDisplay: requireOnDisplay
+            )
+            let s = scoreClosestCandidate(elem, spec: spec, usableFrame: frameEval.usable)
+            if s < 0 { continue }
+            let label = primaryElementLabel(
+                title: elem.title ?? "",
+                description: elem.description ?? "",
+                help: elem.help ?? "",
+                value: elem.value ?? "",
+                identifier: elem.identifier ?? "",
+                domId: elem.domId ?? ""
+            )
+            scored.append((
+                score: s,
+                usable: frameEval.usable,
+                enabled: elem.enabled ?? true,
+                hasLabel: !label.isEmpty,
+                treeIndex: elem.treeIndex ?? idx,
+                out: makeCandidateOut(elem, frameEval: frameEval)
+            ))
+        }
+        scored.sort { a, b in
+            if a.score != b.score { return a.score > b.score }
+            if a.usable != b.usable { return a.usable && !b.usable }
+            if a.enabled != b.enabled { return a.enabled && !b.enabled }
+            if a.hasLabel != b.hasLabel { return a.hasLabel && !b.hasLabel }
+            return a.treeIndex < b.treeIndex
+        }
+        return Array(scored.prefix(limit).map { $0.out })
+    }
+
+    if usableMatches.isEmpty {
+        if !unusableMatches.isEmpty {
+            let matchedIndices = Set(unusableMatches.map { $0.inputIdx })
+            let reasons = Array(Set(unusableMatches.compactMap { $0.candidate.reason })).sorted()
+            var cands = Array(unusableMatches.prefix(4).map { $0.candidate })
+            if cands.count < 8 {
+                cands.append(contentsOf: collectClosestCandidates(excludingIndices: matchedIndices, limit: 8 - cands.count))
+            }
+            let reasonSummary = reasons.isEmpty ? "no_usable_frame" : reasons.joined(separator: ", ")
+            return ResolvedClickMatch(
+                ok: false,
+                chosenIndexInInput: nil,
+                chosenCandidate: nil,
+                chosenLabel: "",
+                matchCount: unusableMatches.count,
+                reason: "match_without_usable_frame",
+                error: "Matched \(unusableMatches.count) element(s) for spec, but none had a usable clickable frame (\(reasonSummary)). Refused to click.",
+                candidates: cands
+            )
+        }
+        let closest = collectClosestCandidates(excludingIndices: [], limit: 8)
+        let inspectedCount = totalInspectedCount ?? elements.count
+        return ResolvedClickMatch(
+            ok: false,
+            chosenIndexInInput: nil,
+            chosenCandidate: nil,
+            chosenLabel: "",
+            matchCount: 0,
+            reason: "no_matching_element",
+            error: "No element matched spec (inspected \(inspectedCount) element(s)). Refused to click. Check candidates for closest available elements.",
+            candidates: closest
+        )
+    }
+
+    // Deterministic ranking: visible first, enabled first, higher match quality first, then tree order
+    let ranked = usableMatches.sorted { a, b in
+        if a.candidate.visible != b.candidate.visible { return a.candidate.visible && !b.candidate.visible }
+        if a.candidate.enabled != b.candidate.enabled { return a.candidate.enabled && !b.candidate.enabled }
+        if a.quality != b.quality { return a.quality > b.quality }
+        return a.treeIndex < b.treeIndex
+    }
+
+    let chosen: EvaluatedMatch
+    if let requestedIdx = spec.index {
+        guard requestedIdx >= 0 && requestedIdx < ranked.count else {
+            return ResolvedClickMatch(
+                ok: false,
+                chosenIndexInInput: nil,
+                chosenCandidate: nil,
+                chosenLabel: "",
+                matchCount: ranked.count,
+                reason: "index_out_of_range",
+                error: "Requested match index \(requestedIdx) is out of range (found \(ranked.count) matching element(s)). Refused to click.",
+                candidates: Array(ranked.prefix(8).map { $0.candidate })
+            )
+        }
+        chosen = ranked[requestedIdx]
+    } else if spec.preferLast {
+        let topVisible = ranked[0].candidate.visible
+        let topEnabled = ranked[0].candidate.enabled
+        let topTier = ranked.filter { $0.candidate.visible == topVisible && $0.candidate.enabled == topEnabled }
+        chosen = topTier.max(by: { $0.treeIndex < $1.treeIndex }) ?? ranked[ranked.count - 1]
+    } else {
+        chosen = ranked[0]
+    }
+
+    let chosenLabel = primaryElementLabel(
+        title: chosen.elem.title ?? "",
+        description: chosen.elem.description ?? "",
+        help: chosen.elem.help ?? "",
+        value: chosen.elem.value ?? "",
+        identifier: chosen.elem.identifier ?? "",
+        domId: chosen.elem.domId ?? ""
+    )
+
+    return ResolvedClickMatch(
+        ok: true,
+        chosenIndexInInput: chosen.inputIdx,
+        chosenCandidate: chosen.candidate,
+        chosenLabel: chosenLabel,
+        matchCount: ranked.count,
+        reason: nil,
+        error: nil,
+        candidates: []
+    )
+}
+
+func makeClickFailureOut(
+    method: String = "none",
+    reason: String,
+    error: String,
+    matchCount: Int = 0,
+    clickedElement: ElementCandidateOut? = nil,
+    candidates: [ElementCandidateOut]? = nil
+) -> ClickElementOut {
+    let cp = clickedElement?.clickPoint
+    let f = clickedElement?.frame
+    let lbl = clickedElement.map {
+        primaryElementLabel(
+            title: $0.title,
+            description: $0.description,
+            help: $0.help,
+            value: "",
+            identifier: $0.identifier,
+            domId: $0.domId
+        )
+    } ?? ""
+    return ClickElementOut(
+        ok: false,
+        clicked: false,
+        method: method,
+        role: clickedElement?.role ?? "",
+        label: lbl,
+        x: cp?.x ?? 0,
+        y: cp?.y ?? 0,
+        width: f?.width ?? 0,
+        height: f?.height ?? 0,
+        matchCount: matchCount,
+        clickedElement: clickedElement,
+        reason: reason,
+        error: error,
+        candidates: candidates
+    )
+}
+
+@discardableResult
+func matchClickElementFixture(specJson: String, fixtureJson: String) -> Int32 {
+    let spec: NormalizedClickSpec
+    switch parseAndValidateClickSpec(specJson) {
+    case .valid(let parsed):
+        spec = parsed
+    case .invalid(let reason, let error):
+        jsonOut(makeClickFailureOut(reason: reason, error: error, candidates: []))
+        return 1
+    }
+
+    guard let data = fixtureJson.data(using: .utf8),
+          let fixture = try? JSONDecoder().decode(ClickElementFixture.self, from: data) else {
+        jsonOut(makeClickFailureOut(reason: "invalid_fixture_json", error: "Fixture must be valid JSON matching ClickElementFixture.", candidates: []))
+        return 1
+    }
+
+    let resolution = resolveClickElementMatch(
+        spec: spec,
+        elements: fixture.elements,
+        windowFrame: fixture.windowFrame,
+        requireOnDisplay: false
+    )
+
+    guard resolution.ok, let chosen = resolution.chosenCandidate, let cp = chosen.clickPoint, let f = chosen.frame else {
+        jsonOut(makeClickFailureOut(
+            reason: resolution.reason ?? "no_matching_element",
+            error: resolution.error ?? "No matching element found.",
+            matchCount: resolution.matchCount,
+            candidates: resolution.candidates
+        ))
+        return 1
+    }
+
+    jsonOut(ClickElementOut(
+        ok: true,
+        clicked: false,
+        method: "dry_run_match",
+        role: chosen.role,
+        label: resolution.chosenLabel,
+        x: cp.x,
+        y: cp.y,
+        width: f.width,
+        height: f.height,
+        matchCount: resolution.matchCount,
+        clickedElement: chosen,
+        reason: nil,
+        error: nil,
+        candidates: nil
+    ))
+    return 0
+}
+
 @discardableResult
 func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
     guard AXIsProcessTrusted() else {
-        jsonOut(ClickElementOut(clicked: false, method: "none", role: "", label: "", x: 0, y: 0, width: 0, height: 0, reason: "not_trusted"))
-        return 0
+        let msg = "Accessibility permission is required for 'click-element'. Grant Accessibility access to Steward in System Settings -> Privacy & Security -> Accessibility."
+        fputs("\(msg)\n", stderr)
+        jsonOut(makeClickFailureOut(
+            reason: "not_trusted",
+            error: msg,
+            candidates: []
+        ))
+        return 2
     }
-    guard let data = specJson.data(using: .utf8),
-          let spec = try? JSONDecoder().decode(ClickSpec.self, from: data) else {
-        jsonOut(ClickElementOut(clicked: false, method: "none", role: "", label: "", x: 0, y: 0, width: 0, height: 0, reason: "invalid_spec_json"))
+
+    let spec: NormalizedClickSpec
+    switch parseAndValidateClickSpec(specJson) {
+    case .valid(let parsed):
+        spec = parsed
+    case .invalid(let reason, let error):
+        jsonOut(makeClickFailureOut(reason: reason, error: error, candidates: []))
         return 1
     }
 
@@ -971,74 +1801,112 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
         rootElem = win
     case .notMatched(let reason):
         if cleanWinId != nil {
-            jsonOut(ClickElementOut(clicked: false, method: "none", role: "", label: "", x: 0, y: 0, width: 0, height: 0, reason: reason))
+            jsonOut(makeClickFailureOut(
+                reason: reason,
+                error: "Could not resolve target window '\(cleanWinId!)' for pid \(pid) (\(reason)). Refused to click.",
+                candidates: []
+            ))
             return 4
         }
         rootElem = appElem
     }
     waitForElectronAXTree(rootElem)
-    let (winPt, winSz) = axPointAndSize(rootElem) ?? (CGPoint.zero, CGSize(width: 1440, height: 900))
-    let safeW = max(1.0, Double(winSz.width))
-    let safeH = max(1.0, Double(winSz.height))
 
-    let wantedRoles = Set((spec.roles ?? []).map { $0.lowercased() })
-    let exactLabels = (spec.exactLabels ?? []).map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
-    let containsLabels = (spec.containsLabels ?? []).map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
-    let excludeLabels = (spec.excludeLabels ?? []).map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
-    let domIds = Set((spec.domIds ?? []).map { $0.lowercased() })
-
-    struct Candidate {
-        let elem: AXUIElement
-        let role: String
-        let label: String
-        let pt: CGPoint
-        let sz: CGSize
+    let windowFrame: ElementFrame?
+    if let (winPt, winSz) = axPointAndSize(rootElem), winSz.width > 1 && winSz.height > 1 {
+        windowFrame = ElementFrame(x: Double(winPt.x), y: Double(winPt.y), width: Double(winSz.width), height: Double(winSz.height))
+    } else {
+        windowFrame = nil
     }
 
-    var matches: [Candidate] = []
-    var visited = 0
-    let maxNodes = 12000
+    struct RawVisitedNode {
+        let elem: AXUIElement
+        let treeIndex: Int
+        let role: String
+        let subrole: String
+        let title: String
+        let description: String
+        let help: String
+        let value: String
+        let identifier: String
+        let domId: String
+        let matchedAttrs: Bool
+        let preScore: Int
+    }
 
-    let stopAtCount: Int? = (spec.preferLast == true) ? nil : ((spec.index ?? 0) + 1)
+    var matchedNodes: [RawVisitedNode] = []
+    var nearMissNodes: [RawVisitedNode] = []
+    var visited = 0
+    let maxNodes = 15000
 
     func walk(_ elem: AXUIElement, depth: Int) {
-        if depth > 48 || visited > maxNodes { return }
-        if let limit = stopAtCount, matches.count >= limit { return }
+        if depth > 52 || visited >= maxNodes { return }
+        let idx = visited
         visited += 1
 
         let role = axString(elem, kAXRoleAttribute) ?? ""
-        if wantedRoles.isEmpty || wantedRoles.contains(role.lowercased()) {
+        let roleLower = role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let skipAsCandidate = (roleLower == "axapplication") || (roleLower == "axwindow" && !spec.roles.contains("axwindow"))
+        if !skipAsCandidate && !role.isEmpty {
             let title = axString(elem, kAXTitleAttribute) ?? ""
             let desc = axString(elem, kAXDescriptionAttribute) ?? ""
             let help = axString(elem, kAXHelpAttribute) ?? ""
-            let val = axString(elem, kAXValueAttribute) ?? ""
+            let identifier = axString(elem, kAXIdentifierAttribute) ?? ""
             let domId = axString(elem, "AXDOMIdentifier") ?? ""
-            let fields = [title, desc, help, val].map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            let primaryLabel = !title.isEmpty ? title : (!desc.isEmpty ? desc : (!help.isEmpty ? help : val))
+            let needVal = spec.needsValueField || (title.isEmpty && desc.isEmpty && help.isEmpty)
+            let val = needVal ? (axString(elem, kAXValueAttribute) ?? "") : ""
+            let subrole = spec.subroles.isEmpty ? "" : (axString(elem, kAXSubroleAttribute) ?? "")
 
-            let excluded = !excludeLabels.isEmpty && fields.contains(where: { f in excludeLabels.contains(where: { f.contains($0) }) })
-            if !excluded {
-                var matched = true
-                if !domIds.isEmpty {
-                    matched = matched && domIds.contains(domId.lowercased())
-                }
-                if !exactLabels.isEmpty {
-                    matched = matched && fields.contains(where: { exactLabels.contains($0) })
-                }
-                if !containsLabels.isEmpty {
-                    matched = matched && fields.contains(where: { f in containsLabels.contains(where: { f.contains($0) }) })
-                }
-                if matched, let (pt, sz) = axPointAndSize(elem), sz.width >= 4 && sz.height >= 4 {
-                    let cxRatio = (Double(pt.x) + Double(sz.width) * 0.5 - Double(winPt.x)) / safeW
-                    let cyRatio = (Double(pt.y) + Double(sz.height) * 0.5 - Double(winPt.y)) / safeH
-                    let inRegion =
-                        (spec.minXRatio == nil || cxRatio >= spec.minXRatio!) &&
-                        (spec.maxXRatio == nil || cxRatio <= spec.maxXRatio!) &&
-                        (spec.minYRatio == nil || cyRatio >= spec.minYRatio!) &&
-                        (spec.maxYRatio == nil || cyRatio <= spec.maxYRatio!)
-                    if inRegion {
-                        matches.append(Candidate(elem: elem, role: role, label: primaryLabel, pt: pt, sz: sz))
-                    }
+            let lightSnap = ElementSnapshot(
+                treeIndex: idx,
+                role: role,
+                subrole: subrole,
+                title: title,
+                description: desc,
+                help: help,
+                value: val,
+                identifier: identifier,
+                domId: domId,
+                enabled: true,
+                hidden: false,
+                focused: false,
+                selected: false,
+                frame: nil
+            )
+            let (isMatch, _) = elementMatchesSpecAttributes(lightSnap, spec: spec)
+            if isMatch {
+                matchedNodes.append(RawVisitedNode(
+                    elem: elem,
+                    treeIndex: idx,
+                    role: role,
+                    subrole: subrole.isEmpty ? (axString(elem, kAXSubroleAttribute) ?? "") : subrole,
+                    title: title,
+                    description: desc,
+                    help: help,
+                    value: val,
+                    identifier: identifier,
+                    domId: domId,
+                    matchedAttrs: true,
+                    preScore: 1000
+                ))
+            } else {
+                let pre = scoreClosestCandidate(lightSnap, spec: spec, usableFrame: false)
+                if pre > 0 {
+                    nearMissNodes.append(RawVisitedNode(
+                        elem: elem,
+                        treeIndex: idx,
+                        role: role,
+                        subrole: subrole,
+                        title: title,
+                        description: desc,
+                        help: help,
+                        value: val,
+                        identifier: identifier,
+                        domId: domId,
+                        matchedAttrs: false,
+                        preScore: pre
+                    ))
                 }
             }
         }
@@ -1050,70 +1918,174 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
 
     walk(rootElem, depth: 0)
 
-    guard !matches.isEmpty else {
-        jsonOut(ClickElementOut(clicked: false, method: "none", role: "", label: "", x: 0, y: 0, width: 0, height: 0, reason: "no_matching_element"))
-        return 0
+    func hydrateSnapshot(_ node: RawVisitedNode) -> ElementSnapshot {
+        let frame: ElementFrame?
+        if let (pt, sz) = axPointAndSize(node.elem) {
+            frame = ElementFrame(x: Double(pt.x), y: Double(pt.y), width: Double(sz.width), height: Double(sz.height))
+        } else {
+            frame = nil
+        }
+        let subrole = node.subrole.isEmpty ? (axString(node.elem, kAXSubroleAttribute) ?? "") : node.subrole
+        let enabled = axBoolDefaultTrue(node.elem, kAXEnabledAttribute)
+        let hidden = axBool(node.elem, "AXHidden")
+        let focused = axBool(node.elem, kAXFocusedAttribute)
+        let selected = axBool(node.elem, kAXSelectedAttribute)
+        return ElementSnapshot(
+            treeIndex: node.treeIndex,
+            role: node.role,
+            subrole: subrole,
+            title: node.title,
+            description: node.description,
+            help: node.help,
+            value: node.value,
+            identifier: node.identifier,
+            domId: node.domId,
+            enabled: enabled,
+            hidden: hidden,
+            focused: focused,
+            selected: selected,
+            frame: frame
+        )
     }
 
-    let chosen: Candidate
-    if let idx = spec.index, idx >= 0 && idx < matches.count {
-        chosen = matches[idx]
-    } else if spec.preferLast == true {
-        chosen = matches[matches.count - 1]
-    } else {
-        chosen = matches[0]
+    // Hydrate all matched nodes first; only hydrate top near-miss nodes if we need closest candidates on failure
+    var hydratedNodes: [(elem: AXUIElement, snap: ElementSnapshot)] = matchedNodes.map { ($0.elem, hydrateSnapshot($0)) }
+    var resolution = resolveClickElementMatch(
+        spec: spec,
+        elements: hydratedNodes.map { $0.snap },
+        windowFrame: windowFrame,
+        requireOnDisplay: true,
+        totalInspectedCount: visited
+    )
+
+    if !resolution.ok {
+        // Hydrate top near-miss candidates so the failure response includes real closest elements & frames
+        let topNearMisses = nearMissNodes
+            .sorted { a, b in
+                if a.preScore != b.preScore { return a.preScore > b.preScore }
+                return a.treeIndex < b.treeIndex
+            }
+            .prefix(24)
+        for nm in topNearMisses {
+            hydratedNodes.append((nm.elem, hydrateSnapshot(nm)))
+        }
+        resolution = resolveClickElementMatch(
+            spec: spec,
+            elements: hydratedNodes.map { $0.snap },
+            windowFrame: windowFrame,
+            requireOnDisplay: true,
+            totalInspectedCount: visited
+        )
     }
 
-    let cx = Double(chosen.pt.x + chosen.sz.width * 0.5)
-    let cy = Double(chosen.pt.y + chosen.sz.height * 0.5)
-    let dbl = spec.doubleClick == true
+    guard resolution.ok,
+          let chosenInputIdx = resolution.chosenIndexInInput,
+          chosenInputIdx >= 0 && chosenInputIdx < hydratedNodes.count,
+          let chosenCand = resolution.chosenCandidate,
+          let clickPt = chosenCand.clickPoint,
+          let chosenFrame = chosenCand.frame else {
+        jsonOut(makeClickFailureOut(
+            reason: resolution.reason ?? "no_matching_element",
+            error: resolution.error ?? "No matching element found. Refused to click.",
+            matchCount: resolution.matchCount,
+            candidates: resolution.candidates
+        ))
+        return 1
+    }
+
+    let chosenElem = hydratedNodes[chosenInputIdx].elem
+    let cx = clickPt.x
+    let cy = clickPt.y
+    let dbl = spec.doubleClick
     let target = TargetWindowSpec(pid: pid, windowId: cleanWinId)
 
-    if spec.forceMouseClick == true || dbl {
+    if spec.forceMouseClick || dbl {
         let focusCheck = checkFocusState(pid: pid, windowId: cleanWinId)
         guard focusCheck.verified else {
-            jsonOut(ClickElementOut(
-                clicked: false, method: "refused",
-                role: chosen.role, label: chosen.label,
-                x: cx, y: cy, width: Double(chosen.sz.width), height: Double(chosen.sz.height),
-                reason: focusCheck.reason ?? "focus_unverified"
+            let reason = focusCheck.reason ?? "focus_unverified"
+            jsonOut(makeClickFailureOut(
+                method: "refused",
+                reason: reason,
+                error: "Refused mouse click on matched element '\(resolution.chosenLabel)': target window is not focused (\(reason)).",
+                matchCount: resolution.matchCount,
+                clickedElement: chosenCand
             ))
             return 4
         }
         clickAt(x: cx, y: cy, doubleClick: dbl, target: target)
         jsonOut(ClickElementOut(
-            clicked: true, method: dbl ? "mouse_double_click" : "mouse_click",
-            role: chosen.role, label: chosen.label,
-            x: cx, y: cy, width: Double(chosen.sz.width), height: Double(chosen.sz.height),
-            reason: nil
+            ok: true,
+            clicked: true,
+            method: dbl ? "mouse_double_click" : "mouse_click",
+            role: chosenCand.role,
+            label: resolution.chosenLabel,
+            x: cx,
+            y: cy,
+            width: chosenFrame.width,
+            height: chosenFrame.height,
+            matchCount: resolution.matchCount,
+            clickedElement: chosenCand,
+            reason: nil,
+            error: nil,
+            candidates: nil
         ))
         return 0
     }
 
-    if AXUIElementPerformAction(chosen.elem, kAXPressAction as CFString) == .success {
+    var actionsRef: CFArray?
+    let supportsPress: Bool
+    if AXUIElementCopyActionNames(chosenElem, &actionsRef) == .success, let actions = actionsRef as? [String] {
+        supportsPress = actions.contains(kAXPressAction as String)
+    } else {
+        supportsPress = false
+    }
+
+    if supportsPress && AXUIElementPerformAction(chosenElem, kAXPressAction as CFString) == .success {
         jsonOut(ClickElementOut(
-            clicked: true, method: "ax_press",
-            role: chosen.role, label: chosen.label,
-            x: cx, y: cy, width: Double(chosen.sz.width), height: Double(chosen.sz.height),
-            reason: nil
+            ok: true,
+            clicked: true,
+            method: "ax_press",
+            role: chosenCand.role,
+            label: resolution.chosenLabel,
+            x: cx,
+            y: cy,
+            width: chosenFrame.width,
+            height: chosenFrame.height,
+            matchCount: resolution.matchCount,
+            clickedElement: chosenCand,
+            reason: nil,
+            error: nil,
+            candidates: nil
         ))
     } else {
         let focusCheck = checkFocusState(pid: pid, windowId: cleanWinId)
         guard focusCheck.verified else {
-            jsonOut(ClickElementOut(
-                clicked: false, method: "refused",
-                role: chosen.role, label: chosen.label,
-                x: cx, y: cy, width: Double(chosen.sz.width), height: Double(chosen.sz.height),
-                reason: focusCheck.reason ?? "focus_unverified"
+            let reason = focusCheck.reason ?? "focus_unverified"
+            jsonOut(makeClickFailureOut(
+                method: "refused",
+                reason: reason,
+                error: "Refused fallback mouse click on matched element '\(resolution.chosenLabel)': target window is not focused (\(reason)).",
+                matchCount: resolution.matchCount,
+                clickedElement: chosenCand
             ))
             return 4
         }
         clickAt(x: cx, y: cy, doubleClick: false, target: target)
         jsonOut(ClickElementOut(
-            clicked: true, method: "mouse_click_fallback",
-            role: chosen.role, label: chosen.label,
-            x: cx, y: cy, width: Double(chosen.sz.width), height: Double(chosen.sz.height),
-            reason: nil
+            ok: true,
+            clicked: true,
+            method: "mouse_click_fallback",
+            role: chosenCand.role,
+            label: resolution.chosenLabel,
+            x: cx,
+            y: cy,
+            width: chosenFrame.width,
+            height: chosenFrame.height,
+            matchCount: resolution.matchCount,
+            clickedElement: chosenCand,
+            reason: nil,
+            error: nil,
+            candidates: nil
         ))
     }
     return 0
@@ -2516,12 +3488,29 @@ case "inspect-ui":
     let code = inspectUI(pid: pid, windowId: winIdArg, includeText: includeText)
     if code != 0 { exit(code) }
 case "click-element":
-    requireAccessibility("click-element")
-    guard args.count >= 5, let pid = Int32(args[2]) else { exit(1) }
+    guard args.count >= 5, let pid = Int32(args[2]) else {
+        jsonOut(makeClickFailureOut(
+            reason: "invalid_arguments",
+            error: "Usage: click-element <pid> <window-id> <spec-json>",
+            candidates: []
+        ))
+        exit(1)
+    }
     let winIdArg = args[3].isEmpty ? nil : args[3]
     touchSyntheticActivityMarker()
     let code = clickElement(pid: pid, windowId: winIdArg, specJson: args[4])
     touchSyntheticActivityMarker()
+    if code != 0 { exit(code) }
+case "match-click-element":
+    guard args.count >= 4 else {
+        jsonOut(makeClickFailureOut(
+            reason: "invalid_arguments",
+            error: "Usage: match-click-element <spec-json> <fixture-json>",
+            candidates: []
+        ))
+        exit(1)
+    }
+    let code = matchClickElementFixture(specJson: args[2], fixtureJson: args[3])
     if code != 0 { exit(code) }
 case "verify-focus":
     guard args.count >= 3, let pid = Int32(args[2]) else { exit(1) }

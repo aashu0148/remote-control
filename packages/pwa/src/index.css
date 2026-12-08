@@ -56,6 +56,7 @@ select {
 /* Smooth momentum scroll without ugly mobile scrollbars */
 .scroll-y-touch {
   overflow-y: auto;
+  overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
 }
@@ -142,15 +143,43 @@ select {
 
 /* Mobile-native Markdown rendering (comfortable phone readability, light & dark) */
 .steward-md {
-  font-size: 0.9375rem; /* 15px */
+  font-size: 0.90625rem; /* 14.5px */
   line-height: 1.55;
   color: #1e293b;
   word-break: break-word;
   overflow-wrap: anywhere;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .dark .steward-md {
   color: #e2e8f0;
+}
+
+.steward-md.steward-md-user {
+  color: #064e3b;
+}
+
+.dark .steward-md.steward-md-user {
+  color: #ecfdf5;
+}
+
+.steward-md.steward-md-user code {
+  background: rgba(6, 78, 59, 0.12);
+  color: #064e3b;
+}
+
+.dark .steward-md.steward-md-user code {
+  background: rgba(16, 185, 129, 0.18);
+  color: #d1fae5;
+}
+
+.steward-md.steward-md-user a {
+  color: #065f46;
+}
+
+.dark .steward-md.steward-md-user a {
+  color: #6ee7b7;
 }
 
 .steward-md > :first-child {
@@ -238,6 +267,7 @@ select {
   background: #f1f5f9;
   border: 1px solid rgba(15, 23, 42, 0.12);
   border-radius: 0.75rem;
+  max-width: 100%;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
 }
@@ -253,6 +283,9 @@ select {
   font-size: 0.8rem;
   line-height: 1.5;
   color: #0f172a;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
 }
 
 .dark .steward-md pre code {
