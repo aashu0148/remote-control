@@ -23,6 +23,8 @@ export interface TaskActionDirective {
   status?: TaskStatus;
   windowId?: string;
   windowApp?: string;
+  chatTitle?: string;
+  chatPanel?: string;
   projectPath?: string;
   scheduleMode?: 'interval' | 'cron' | 'once';
   intervalMinutes?: number;
@@ -54,6 +56,8 @@ export interface TaskCheckResultDirective {
   relayInstruction?: {
     windowId?: string;
     windowApp?: string;
+    chatTitle?: string;
+    chatPanel?: string;
     message: string;
     mediaPaths?: string[];
   };
@@ -263,6 +267,18 @@ function normalizeTaskActions(raw: unknown): TaskActionDirective[] {
       status,
       windowId: typeof o.windowId === 'string' && o.windowId.trim() ? o.windowId.trim() : undefined,
       windowApp: typeof o.windowApp === 'string' && o.windowApp.trim() ? o.windowApp.trim() : undefined,
+      chatTitle:
+        typeof o.chatTitle === 'string' && o.chatTitle.trim()
+          ? o.chatTitle.trim()
+          : typeof o.chat === 'string' && o.chat.trim()
+            ? o.chat.trim()
+            : undefined,
+      chatPanel:
+        typeof o.chatPanel === 'string' && o.chatPanel.trim()
+          ? o.chatPanel.trim().toLowerCase()
+          : typeof o.panel === 'string' && o.panel.trim()
+            ? o.panel.trim().toLowerCase()
+            : undefined,
       projectPath: typeof o.projectPath === 'string' && o.projectPath.trim() ? o.projectPath.trim() : undefined,
       scheduleMode,
       intervalMinutes:
@@ -300,6 +316,18 @@ function normalizeTaskCheckResult(raw: unknown): TaskCheckResultDirective | unde
       relayInstruction = {
         windowId: typeof ri.windowId === 'string' && ri.windowId.trim() ? ri.windowId.trim() : undefined,
         windowApp: typeof ri.windowApp === 'string' && ri.windowApp.trim() ? ri.windowApp.trim() : undefined,
+        chatTitle:
+          typeof ri.chatTitle === 'string' && ri.chatTitle.trim()
+            ? ri.chatTitle.trim()
+            : typeof ri.chat === 'string' && ri.chat.trim()
+              ? ri.chat.trim()
+              : undefined,
+        chatPanel:
+          typeof ri.chatPanel === 'string' && ri.chatPanel.trim()
+            ? ri.chatPanel.trim().toLowerCase()
+            : typeof ri.panel === 'string' && ri.panel.trim()
+              ? ri.panel.trim().toLowerCase()
+              : undefined,
         message: typeof ri.message === 'string' ? ri.message.trim() : '',
         mediaPaths: mediaPaths && mediaPaths.length > 0 ? mediaPaths : undefined,
       };

@@ -4,6 +4,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { AuditEntry, ConfirmationRequest, ControlState } from '@steward/shared';
 import type { StewardPaths } from './config.js';
+import {
+  isDedicatedIdeApp,
+  normalizeRepoPath,
+  parseKnownProjectsMarkdown,
+  type KnownProjectEntry,
+} from './repo-context.js';
 
 export interface JournalRecord {
   id: string;
@@ -108,9 +114,16 @@ export class AuditAndJournalStore extends EventEmitter {
     await fs.appendFile(this.paths.workingMemoryPath, line, 'utf8');
   }
 
+  public async readKnownProjects(): Promise<KnownProjectEntry[]> {
+    const raw = await fs.readFile(this.paths.projectsMemoryPath, 'utf8').catch(() => '');
+    return parseKnownProjectsMarkdown(raw);
+  }
+
   /**
    * Deduplicated upsert of an observed or used project into `memory/projects.md`.
    * Throttled by signature so background window polling never rewrites disk unnecessarily.
+   * When `explicit` is false (background polling), never downgrades a remembered dedicated IDE
+   * (e.g. "Antigravity IDE") to a generic terminal or non-IDE app.
    */
   public async upsertProjectMemory(input: {
     name: string;
@@ -119,11 +132,12 @@ export class AuditAndJournalStore extends EventEmitter {
     branch?: string;
     rootEntries?: string[];
     state?: string;
+    explicit?: boolean;
   }): Promise<void> {
-    const normPath = path.resolve(input.projectPath);
-    const sig = `${input.tool}|${input.branch ?? ''}|${(input.rootEntries ?? []).slice(0, 6).join(',')}|${input.state ?? ''}`;
+    const normPath = normalizeRepoPath(input.projectPath);
+    if (!normPath) return;
+    const sig = `${input.explicit ? 'explicit' : 'obs'}|${input.tool}|${input.branch ?? ''}|${(input.rootEntries ?? []).slice(0, 6).join(',')}|${input.state ?? ''}`;
     if (this.lastProjectSigByPath.get(normPath) === sig) return;
-    this.lastProjectSigByPath.set(normPath, sig);
 
     const stateParts: string[] = [];
     if (input.branch) stateParts.push(`branch=${input.branch}`);
@@ -132,7 +146,6 @@ export class AuditAndJournalStore extends EventEmitter {
     }
     if (input.state) stateParts.push(input.state);
     const stateDesc = stateParts.join('; ') || 'observed open';
-    const newLine = `- ${input.name}: ${normPath} | ${input.tool} | ${stateDesc} | updated: ${new Date().toISOString()}`;
 
     try {
       await fs.mkdir(this.paths.memoryDir, { recursive: true });
@@ -140,20 +153,35 @@ export class AuditAndJournalStore extends EventEmitter {
         () => `# Steward Projects\n\n<!-- Format: - project-name: /path/to/repo | Tool | last known state | updated: ISO -->\n`,
       );
       const lines = raw.split('\n');
+      let effectiveTool = input.tool.trim();
       let replaced = false;
-      const updated = lines.map((line) => {
-        if (line.startsWith('- ') && line.includes(`: ${normPath} |`)) {
-          replaced = true;
-          return newLine;
+
+      const updated: string[] = [];
+      for (const line of lines) {
+        const m = line.match(/^- ([^:]+):\s*([^|]+)\|([^|]+)\|([^|]+)(?:\|\s*updated:\s*(.+))?$/);
+        if (m && normalizeRepoPath(m[2].trim()) === normPath) {
+          const existingTool = m[3].trim();
+          if (!input.explicit && existingTool && isDedicatedIdeApp(existingTool) && !isDedicatedIdeApp(effectiveTool)) {
+            effectiveTool = existingTool;
+          }
+          if (!replaced) {
+            replaced = true;
+            updated.push(`- ${input.name}: ${normPath} | ${effectiveTool} | ${stateDesc} | updated: ${new Date().toISOString()}`);
+          }
+          // Skip any duplicate lines for the same normalized path
+          continue;
         }
-        return line;
-      });
+        updated.push(line);
+      }
+
+      const newLine = `- ${input.name}: ${normPath} | ${effectiveTool} | ${stateDesc} | updated: ${new Date().toISOString()}`;
       if (!replaced) {
         const trimmed = updated.join('\n').trimEnd();
         await fs.writeFile(this.paths.projectsMemoryPath, `${trimmed}\n${newLine}\n`, 'utf8');
       } else {
         await fs.writeFile(this.paths.projectsMemoryPath, updated.join('\n').trimEnd() + '\n', 'utf8');
       }
+      this.lastProjectSigByPath.set(normPath, sig);
     } catch {
       // ignore disk errors
     }

@@ -2,7 +2,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
+  chatTitlesMatch,
   isIdeQuickActionKind,
+  normalizeChatPanel,
   stripRoutingPreamble,
   type IdeActionKind,
   type IdeActionResult,
@@ -17,15 +19,26 @@ import type { AuditAndJournalStore } from './audit.js';
 import type { StewardPaths } from './config.js';
 import type { ControlManager } from './control.js';
 import type { WindowInventory } from './inventory.js';
+import { verifyWindowForRepo } from './repo-context.js';
 import type { ScriptRunner } from './scripts-runner.js';
 
 export type ScreenshotMode = 'none' | 'single' | 'before_after';
 
 export interface RelayResult {
   delivered: boolean;
+  refused?: boolean;
   alreadyDelivered?: boolean;
   recoveredAfterError?: boolean;
   reason?: string;
+  error?: string;
+  expectedRepo?: string;
+  expectedApp?: string;
+  actualProjectPath?: string | null;
+  selectedChat?: string;
+  panel?: string;
+  expectedChat?: string;
+  actualChat?: string;
+  availableChats?: string[];
   windowId: string;
   app: string;
   message: string;
@@ -471,6 +484,9 @@ export class RelayEngine {
       mediaPaths?: string[];
       captureScreenshot?: boolean;
       actor?: 'phone' | 'agent';
+      expectedProjectPath?: string;
+      expectedApp?: string;
+      allowProjectMismatch?: boolean;
     },
   ): Promise<IdeActionResult> {
     const isReadOnly = params.action === 'read-reply';
@@ -495,6 +511,53 @@ export class RelayEngine {
       };
     }
 
+    // Pre-send workspace/app match guard: refuse by default when the window's project or app
+    // does not match the intended repo (explicit allowProjectMismatch override only).
+    if (
+      (params.action === 'send-message' || params.action === 'new-chat') &&
+      (params.expectedProjectPath || params.expectedApp) &&
+      !params.allowProjectMismatch
+    ) {
+      const check = verifyWindowForRepo(win, {
+        expectedProjectPath: params.expectedProjectPath,
+        expectedApp: params.expectedApp,
+        allowProjectMismatch: false,
+      });
+      if (!check.ok) {
+        await this.store.logAudit({
+          actor: params.actor ?? 'phone',
+          action: `ide_${params.action.replace(/-/g, '_')}`,
+          target: `${win.app} — ${win.title}`,
+          summary: check.detail,
+          details: {
+            windowId: win.id,
+            reason: check.reason,
+            expectedRepo: check.expectedRepo,
+            expectedApp: check.expectedApp,
+            actualApp: win.app,
+            actualProjectPath: check.actualProjectPath,
+          },
+          outcome: 'blocked',
+          controlState: this.control.getState(),
+        });
+        return {
+          ok: false,
+          verified: false,
+          refused: true,
+          ...(params.action === 'send-message' ? { delivered: false } : {}),
+          reason: check.reason,
+          expectedRepo: check.expectedRepo,
+          expectedApp: check.expectedApp,
+          actualProjectPath: check.actualProjectPath,
+          action: params.action,
+          adapter: win.agentKind,
+          windowId: win.id,
+          app: win.app,
+          error: check.detail,
+        };
+      }
+    }
+
     const sanitizedMessage =
       params.action === 'send-message' && typeof params.message === 'string' && params.message.trim()
         ? stripRoutingPreamble(params.message, {
@@ -510,6 +573,12 @@ export class RelayEngine {
     if (params.chatIndex !== undefined) extra.chatIndex = params.chatIndex;
     if (sanitizedMessage !== undefined) extra.message = sanitizedMessage;
     if (params.mediaPaths && params.mediaPaths.length > 0) extra.mediaPaths = params.mediaPaths;
+    if (params.expectedProjectPath) extra.expectedProjectPath = params.expectedProjectPath;
+    if (params.expectedApp) extra.expectedApp = params.expectedApp;
+    if (params.allowProjectMismatch) extra.allowProjectMismatch = true;
+    if (win.projectPath) extra.windowProjectPath = win.projectPath;
+    if (win.documentPath) extra.documentPath = win.documentPath;
+    if (win.title) extra.windowTitle = win.title;
 
     const beforeSendOut =
       params.action === 'send-message' && sanitizedMessage?.trim()
@@ -591,6 +660,19 @@ export class RelayEngine {
       screenshotUrl: screenshotUrl ?? parsed.screenshotUrl,
       output,
     };
+
+    // Remember which app this repo uses on verified send-message
+    if (params.action === 'send-message' && finalResult.ok && finalResult.verified && win.projectPath) {
+      await this.store.upsertProjectMemory({
+        name: win.projectName ?? path.basename(win.projectPath),
+        projectPath: win.projectPath,
+        tool: win.app,
+        branch: win.gitBranch,
+        rootEntries: win.rootEntries,
+        state: 'used via hand-off',
+        explicit: true,
+      });
+    }
 
     await this.store.logAudit({
       actor: params.actor ?? 'phone',
@@ -753,12 +835,117 @@ export class RelayEngine {
       actor?: 'phone' | 'agent' | 'watchdog' | 'scheduler';
       screenshotMode?: 'auto' | ScreenshotMode;
       mediaPaths?: string[];
+      expectedProjectPath?: string;
+      expectedApp?: string;
+      allowProjectMismatch?: boolean;
+      chatTitle?: string;
+      chatPanel?: string;
     } = {},
   ): Promise<RelayResult> {
     this.control.assertCanAct();
     const win = await this.inventory.resolveWindow(windowId, { fresh: true });
     if (!win) {
       throw new Error(`Window ${windowId} not found in live inventory (stale or closed window ID).`);
+    }
+
+    if ((options.expectedProjectPath || options.expectedApp) && !options.allowProjectMismatch) {
+      const check = verifyWindowForRepo(win, {
+        expectedProjectPath: options.expectedProjectPath,
+        expectedApp: options.expectedApp,
+        allowProjectMismatch: false,
+      });
+      if (!check.ok) {
+        await this.store.logAudit({
+          actor: options.actor ?? 'phone',
+          action: 'relay_message',
+          target: `${win.app} — ${win.title}`,
+          summary: check.detail,
+          details: {
+            windowId: win.id,
+            pid: win.pid,
+            refused: true,
+            reason: check.reason,
+            expectedRepo: check.expectedRepo,
+            expectedApp: check.expectedApp,
+            actualApp: win.app,
+            actualProjectPath: check.actualProjectPath,
+          },
+          outcome: 'blocked',
+          controlState: this.control.getState(),
+        });
+        return {
+          delivered: false,
+          refused: true,
+          reason: check.reason,
+          error: check.detail,
+          expectedRepo: check.expectedRepo,
+          expectedApp: check.expectedApp,
+          actualProjectPath: check.actualProjectPath,
+          windowId: win.id,
+          app: win.app,
+          message,
+        };
+      }
+    }
+
+    let verifiedChatTitle: string | undefined;
+    let verifiedChatPanel: string | undefined = normalizeChatPanel(options.chatPanel);
+
+    // Pre-send bound-chat guard: switch to the bound chat first, verify the active chat title matches,
+    // and refuse (never type/send) on mismatch, the same way app/folder mismatch is refused above.
+    if (options.chatTitle && isIdeQuickActionKind(win.agentKind)) {
+      const switchRes = await this.runIdeQuickAction(win.id, {
+        action: 'switch-chat',
+        chatTitle: options.chatTitle,
+        panel: verifiedChatPanel,
+        captureScreenshot: false,
+        actor: options.actor === 'phone' ? 'phone' : 'agent',
+      });
+      const activeAfterSwitch = switchRes.selectedChat;
+      const chatMatched = Boolean(
+        switchRes.ok &&
+          switchRes.verified &&
+          activeAfterSwitch &&
+          chatTitlesMatch(options.chatTitle, activeAfterSwitch),
+      );
+      if (!chatMatched) {
+        const refusalReason = switchRes.reason || 'chat_mismatch';
+        const actualChat = switchRes.actualChat || switchRes.selectedChat;
+        const refusalDetail =
+          switchRes.error ||
+          `Refused to send: active chat "${actualChat || 'unknown'}" in ${win.app} does not match bound chat "${options.chatTitle}".`;
+        await this.store.logAudit({
+          actor: options.actor ?? 'phone',
+          action: 'relay_message',
+          target: `${win.app} — ${win.title}`,
+          summary: refusalDetail,
+          details: {
+            windowId: win.id,
+            pid: win.pid,
+            refused: true,
+            reason: refusalReason,
+            expectedChat: options.chatTitle,
+            actualChat,
+            availableChats: switchRes.availableChats,
+          },
+          outcome: 'blocked',
+          controlState: this.control.getState(),
+        });
+        return {
+          delivered: false,
+          refused: true,
+          reason: refusalReason,
+          error: refusalDetail,
+          expectedChat: options.chatTitle,
+          actualChat,
+          availableChats: switchRes.availableChats,
+          windowId: win.id,
+          app: win.app,
+          message,
+        };
+      }
+      verifiedChatTitle = activeAfterSwitch;
+      verifiedChatPanel = normalizeChatPanel(switchRes.panel ?? verifiedChatPanel);
     }
 
     const liveViewActive = Boolean(options.liveViewActive);
@@ -801,6 +988,8 @@ export class RelayEngine {
       return {
         delivered: true,
         alreadyDelivered: true,
+        ...(verifiedChatTitle ? { selectedChat: verifiedChatTitle } : {}),
+        ...(verifiedChatPanel ? { panel: verifiedChatPanel } : {}),
         windowId: win.id,
         app: win.app,
         message,
@@ -942,11 +1131,25 @@ export class RelayEngine {
 
     await this.store.appendWorkingMemory(`Relayed to ${win.app} (${win.title}): "${message.slice(0, 120)}"${mediaSummary}`);
 
+    if (delivered && win.projectPath) {
+      await this.store.upsertProjectMemory({
+        name: win.projectName ?? path.basename(win.projectPath),
+        projectPath: win.projectPath,
+        tool: win.app,
+        branch: win.gitBranch,
+        rootEntries: win.rootEntries,
+        state: 'used via hand-off',
+        explicit: true,
+      });
+    }
+
     return {
       delivered,
       ...(alreadyDelivered ? { alreadyDelivered: true } : {}),
       ...(recoveredAfterError ? { recoveredAfterError: true } : {}),
       ...(reason ? { reason } : {}),
+      ...(verifiedChatTitle ? { selectedChat: verifiedChatTitle } : {}),
+      ...(verifiedChatPanel ? { panel: verifiedChatPanel } : {}),
       windowId: win.id,
       app: win.app,
       message,
@@ -967,10 +1170,14 @@ export class RelayEngine {
     options: {
       newChat?: boolean;
       panel?: string;
+      chatTitle?: string;
       liveViewActive?: boolean;
       actor?: 'phone' | 'agent' | 'watchdog' | 'scheduler';
       screenshotMode?: 'auto' | ScreenshotMode;
       mediaPaths?: string[];
+      expectedProjectPath?: string;
+      expectedApp?: string;
+      allowProjectMismatch?: boolean;
     } = {},
   ): Promise<RelayResult & { newChatOpened: boolean; title: string }> {
     this.control.assertCanAct();
@@ -979,7 +1186,51 @@ export class RelayEngine {
       throw new Error(`Window ${windowId} not found in live inventory (stale or closed window ID).`);
     }
 
+    if ((options.expectedProjectPath || options.expectedApp) && !options.allowProjectMismatch) {
+      const check = verifyWindowForRepo(win, {
+        expectedProjectPath: options.expectedProjectPath,
+        expectedApp: options.expectedApp,
+        allowProjectMismatch: false,
+      });
+      if (!check.ok) {
+        await this.store.logAudit({
+          actor: options.actor ?? 'phone',
+          action: 'hand_task',
+          target: `${win.app} — ${win.title}`,
+          summary: check.detail,
+          details: {
+            windowId: win.id,
+            pid: win.pid,
+            refused: true,
+            reason: check.reason,
+            expectedRepo: check.expectedRepo,
+            expectedApp: check.expectedApp,
+            actualApp: win.app,
+            actualProjectPath: check.actualProjectPath,
+          },
+          outcome: 'blocked',
+          controlState: this.control.getState(),
+        });
+        return {
+          delivered: false,
+          refused: true,
+          reason: check.reason,
+          error: check.detail,
+          expectedRepo: check.expectedRepo,
+          expectedApp: check.expectedApp,
+          actualProjectPath: check.actualProjectPath,
+          windowId: win.id,
+          app: win.app,
+          message,
+          newChatOpened: false,
+          title: win.title,
+        };
+      }
+    }
+
     let newChatOpened = false;
+    let openedChatTitle: string | undefined;
+    let resolvedPanel: string | undefined = normalizeChatPanel(options.panel);
     if (options.newChat && isIdeQuickActionKind(win.agentKind)) {
       // Check-before-retry guard: if the exact message is ALREADY visible in the active chat of this window
       // (e.g. a previous attempt opened a new chat and delivered it right before a host restart),
@@ -1021,11 +1272,16 @@ export class RelayEngine {
         panel: options.panel,
         captureScreenshot: false,
         actor: options.actor === 'agent' ? 'agent' : 'phone',
+        expectedProjectPath: options.expectedProjectPath,
+        expectedApp: options.expectedApp,
+        allowProjectMismatch: options.allowProjectMismatch,
       });
       if (!ncRes.ok || !ncRes.verified) {
         throw new Error(ncRes.error || `Could not open a new chat in ${win.app}.`);
       }
       newChatOpened = true;
+      if (ncRes.selectedChat) openedChatTitle = ncRes.selectedChat;
+      if (ncRes.panel) resolvedPanel = normalizeChatPanel(ncRes.panel) ?? resolvedPanel;
     }
 
     const relayRes = await this.relayToWindow(win.id, message, {
@@ -1033,10 +1289,17 @@ export class RelayEngine {
       actor: options.actor,
       screenshotMode: options.screenshotMode,
       mediaPaths: options.mediaPaths,
+      expectedProjectPath: options.expectedProjectPath,
+      expectedApp: options.expectedApp,
+      allowProjectMismatch: options.allowProjectMismatch,
+      chatTitle: options.chatTitle,
+      chatPanel: resolvedPanel,
     });
 
     return {
       ...relayRes,
+      selectedChat: relayRes.selectedChat ?? openedChatTitle,
+      panel: relayRes.panel ?? resolvedPanel,
       newChatOpened,
       title: win.title,
     };
@@ -1127,8 +1390,13 @@ export class RelayEngine {
 
     if (folderPath) {
       const projectName = path.basename(folderPath.replace(/\/+$/, '')) || folderPath;
-      const line = `- ${projectName}: ${folderPath} | ${appName} | opened via Steward | updated: ${new Date().toISOString()}\n`;
-      await fs.appendFile(this.paths.projectsMemoryPath, line, 'utf8').catch(() => undefined);
+      await this.store.upsertProjectMemory({
+        name: projectName,
+        projectPath: folderPath,
+        tool: appName,
+        state: 'opened via Steward',
+        explicit: true,
+      });
     }
 
     await this.store.logAudit({

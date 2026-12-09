@@ -31,6 +31,11 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatPasskeyError, relativeTimeAgo } from '../api';
+import {
+  getDisplayableTunnelLatency,
+  getLatencyBottleneckLabel,
+  getLatencyToneClass,
+} from '../latency';
 import { useTheme } from '../theme';
 import type {
   AuditEntry,
@@ -43,6 +48,7 @@ import type {
   SkillMetadata,
   SttModelEntry,
   SttStatus,
+  TunnelLatency,
 } from '../types';
 import { ConfirmSheet } from './BottomSheet';
 import { ThemeSheet } from './ThemeControl';
@@ -55,6 +61,7 @@ interface Props {
   health: HostHealth | null;
   control: ControlStatus | null;
   keepAwake?: KeepAwakeStatus | null;
+  tunnelLatency?: TunnelLatency | null;
   stt?: SttStatus | null;
   onSttChanged?: (next: SttStatus) => void;
   connected: boolean;
@@ -77,6 +84,7 @@ export const SystemPanel: React.FC<Props> = ({
   health,
   control,
   keepAwake,
+  tunnelLatency,
   stt,
   onSttChanged,
   connected,
@@ -391,6 +399,11 @@ export const SystemPanel: React.FC<Props> = ({
           : keepAwake?.clamshellHelperInstalled
             ? `Ready · keeps Mac awake ${keepAwakeWhenPhrase}`
             : `Ready (lid open) · keeps Mac awake ${keepAwakeWhenPhrase}`;
+
+  const visibleLatency = getDisplayableTunnelLatency(tunnelLatency, connected);
+  const latencyBottleneckLabel = visibleLatency ? getLatencyBottleneckLabel(visibleLatency) : null;
+  const isLatencyBad = Boolean(visibleLatency && visibleLatency.status !== 'good');
+  const latencyToneClass = visibleLatency ? getLatencyToneClass(visibleLatency.status) : '';
 
   const memUsedPct = health ? Math.min(100, Math.max(0, Math.round(100 - health.memoryFreePercent))) : 0;
   const memBarColor =
@@ -1474,6 +1487,63 @@ export const SystemPanel: React.FC<Props> = ({
             </div>
           </div>
         </div>
+
+        {visibleLatency && (
+          <div
+            data-testid="host-card-ping-row"
+            className="pt-2.5 border-t border-slate-200/60 dark:border-white/[0.06] flex items-center justify-between gap-2"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Activity
+                className={`w-4 h-4 shrink-0 ${
+                  isLatencyBad ? latencyToneClass : 'text-slate-400 dark:text-slate-500'
+                }`}
+              />
+              <span className="text-[13px] font-medium text-slate-700 dark:text-slate-200 truncate">
+                Tunnel Ping
+              </span>
+              {latencyBottleneckLabel && (
+                <span className={`text-[12px] shrink-0 ${latencyToneClass}`}>
+                  · {latencyBottleneckLabel}
+                </span>
+              )}
+            </div>
+            <div className="flex items-baseline gap-1.5 shrink-0 tabular-nums">
+              <span
+                className={`text-[13px] ${
+                  isLatencyBad
+                    ? latencyToneClass
+                    : 'font-medium text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                {visibleLatency.rttMs}ms
+              </span>
+              <span className="text-[12px] text-slate-400 dark:text-[#687182]">
+                <span
+                  className={
+                    isLatencyBad &&
+                    (visibleLatency.bottleneck === 'network' || visibleLatency.bottleneck === 'both')
+                      ? latencyToneClass
+                      : undefined
+                  }
+                >
+                  net {visibleLatency.networkMs}
+                </span>
+                {' · '}
+                <span
+                  className={
+                    isLatencyBad &&
+                    (visibleLatency.bottleneck === 'host' || visibleLatency.bottleneck === 'both')
+                      ? latencyToneClass
+                      : undefined
+                  }
+                >
+                  host {visibleLatency.hostMs}
+                </span>
+              </span>
+            </div>
+          </div>
+        )}
 
         {keepAwake && (
           <div className="pt-2.5 border-t border-slate-200/60 dark:border-white/[0.06] flex items-center justify-between gap-2">

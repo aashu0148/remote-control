@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, Moon, Pause, Play, Sun, WifiOff, X } from 'lucide-react';
-import type { ControlStatus, GuardianLevel, HostHealth, KeepAwakeStatus } from '../types';
+import { Activity, AlertTriangle, ChevronDown, ChevronRight, Moon, Pause, Play, Sun, WifiOff, X } from 'lucide-react';
+import {
+  formatLatencyCompact,
+  getDisplayableTunnelLatency,
+  getLatencyBottleneckLabel,
+  getLatencyToneClass,
+} from '../latency';
+import type { ControlStatus, GuardianLevel, HostHealth, KeepAwakeStatus, TunnelLatency } from '../types';
 import { BottomSheet } from './BottomSheet';
 
 const GUARDIAN_DISMISS_KEY = 'steward_guardian_dismissed_v1';
@@ -43,6 +49,7 @@ interface Props {
   health: HostHealth | null;
   control: ControlStatus | null;
   keepAwake?: KeepAwakeStatus | null;
+  tunnelLatency?: TunnelLatency | null;
   connected: boolean;
   onToggleControl: () => void;
   onReconnect: () => void;
@@ -55,6 +62,7 @@ export const HostHeader: React.FC<Props> = ({
   health,
   control,
   keepAwake,
+  tunnelLatency,
   connected,
   onToggleControl,
   onReconnect,
@@ -70,6 +78,10 @@ export const HostHeader: React.FC<Props> = ({
 
   const memUsedPct = health ? Math.min(100, Math.max(0, Math.round(100 - health.memoryFreePercent))) : null;
   const hostLabel = health?.hostname ? health.hostname.replace(/\.local$/i, '') : 'Steward';
+  const visibleLatency = getDisplayableTunnelLatency(tunnelLatency, connected);
+  const latencyBottleneckLabel = visibleLatency ? getLatencyBottleneckLabel(visibleLatency) : null;
+  const isLatencyBad = Boolean(visibleLatency && visibleLatency.status !== 'good');
+  const latencyToneClass = visibleLatency ? getLatencyToneClass(visibleLatency.status) : '';
 
   const isActing = control?.state === 'active';
 
@@ -175,6 +187,14 @@ export const HostHeader: React.FC<Props> = ({
             <span className="text-[15px] font-semibold tracking-tight text-slate-950 dark:text-[#f4f6fa] truncate">
               {hostLabel}
             </span>
+            {visibleLatency && (
+              <span
+                data-testid="mobile-ping-indicator"
+                className={`text-[12px] tabular-nums shrink-0 leading-none ${latencyToneClass}`}
+              >
+                {formatLatencyCompact(visibleLatency)}
+              </span>
+            )}
             <ChevronDown className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
           </button>
 
@@ -335,6 +355,65 @@ export const HostHeader: React.FC<Props> = ({
               </div>
             </div>
           </div>
+
+          {visibleLatency && (
+            <div
+              data-testid="vitals-ping-breakdown"
+              className="rounded-2xl bg-[#f5f6f8] dark:bg-[#181c26] px-3.5 py-2.5 flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Activity
+                  className={`w-4 h-4 shrink-0 ${
+                    isLatencyBad ? latencyToneClass : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[13px] font-medium text-slate-700 dark:text-slate-200 truncate">
+                      Tunnel Ping
+                    </span>
+                    {latencyBottleneckLabel && (
+                      <span className={`text-[12px] shrink-0 ${latencyToneClass}`}>
+                        · {latencyBottleneckLabel}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[12px] text-slate-500 dark:text-[#9ba3b4] tabular-nums">
+                    <span
+                      className={
+                        isLatencyBad &&
+                        (visibleLatency.bottleneck === 'network' || visibleLatency.bottleneck === 'both')
+                          ? latencyToneClass
+                          : undefined
+                      }
+                    >
+                      Net {visibleLatency.networkMs}ms
+                    </span>
+                    <span> · </span>
+                    <span
+                      className={
+                        isLatencyBad &&
+                        (visibleLatency.bottleneck === 'host' || visibleLatency.bottleneck === 'both')
+                          ? latencyToneClass
+                          : undefined
+                      }
+                    >
+                      Host {visibleLatency.hostMs}ms
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <span
+                className={`text-[13.5px] tabular-nums shrink-0 ${
+                  isLatencyBad
+                    ? latencyToneClass
+                    : 'font-semibold text-slate-700 dark:text-slate-200'
+                }`}
+              >
+                {visibleLatency.rttMs}ms
+              </span>
+            </div>
+          )}
 
           {keepAwake && (
             <div className="rounded-2xl bg-[#f5f6f8] dark:bg-[#181c26] px-3.5 py-2.5 flex items-center justify-between gap-2">

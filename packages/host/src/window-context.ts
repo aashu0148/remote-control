@@ -42,10 +42,25 @@ function decodeFileUri(uri: string): string | null {
   }
 }
 
-function isMeaningfulProjectDir(dir: string): boolean {
+function isMeaningfulProjectDir(dir: string, allowedRoots: string[] = []): boolean {
   const home = os.homedir();
   const normalized = path.resolve(dir);
   if (normalized === '/' || normalized === home) return false;
+  // Always allow paths explicitly inside configured projectRoots (including temp test roots)
+  for (const root of allowedRoots) {
+    const resolvedRoot = path.resolve(expandHome(root));
+    if (normalized === resolvedRoot || normalized.startsWith(resolvedRoot + path.sep)) {
+      return true;
+    }
+    try {
+      const realRoot = path.resolve(resolvedRoot.replace(/^\/var\//, '/private/var/'));
+      if (normalized === realRoot || normalized.startsWith(realRoot + path.sep)) {
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+  }
   if (
     normalized.startsWith('/System') ||
     normalized.startsWith('/Applications') ||
@@ -116,7 +131,7 @@ export async function readRootEntriesFast(projectPath: string, limit = 18): Prom
   }
 }
 
-export async function findNearestProjectRoot(candidatePath: string): Promise<string | null> {
+export async function findNearestProjectRoot(candidatePath: string, allowedRoots: string[] = []): Promise<string | null> {
   let cur = path.resolve(candidatePath);
   try {
     const st = await fs.stat(cur);
@@ -127,7 +142,7 @@ export async function findNearestProjectRoot(candidatePath: string): Promise<str
 
   const home = os.homedir();
   for (let depth = 0; depth < 6; depth++) {
-    if (!isMeaningfulProjectDir(cur)) break;
+    if (!isMeaningfulProjectDir(cur, allowedRoots)) break;
     for (const marker of ['.git', 'package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod']) {
       try {
         await fs.access(path.join(cur, marker));
@@ -140,7 +155,7 @@ export async function findNearestProjectRoot(candidatePath: string): Promise<str
     if (parent === cur || parent === home || parent === '/') break;
     cur = parent;
   }
-  return isMeaningfulProjectDir(candidatePath) ? path.resolve(candidatePath) : null;
+  return isMeaningfulProjectDir(candidatePath, allowedRoots) ? path.resolve(candidatePath) : null;
 }
 
 /**
@@ -223,17 +238,21 @@ export class WindowContextEnricher {
 
     const map = new Map<string, string[]>();
     const home = os.homedir();
-    const candidates: Array<{ kind: string; storagePath: string }> =
+    // Key by EXACT lowercase app name so distinct apps (e.g. "Antigravity" vs "Antigravity IDE",
+    // "Code" vs "Code - Insiders") never cross-contaminate each other's workspace lists.
+    const candidates: Array<{ appKey: string; storagePath: string }> =
       process.platform === 'darwin'
         ? [
-            { kind: 'vscode', storagePath: path.join(home, 'Library/Application Support/Code/User/globalStorage/storage.json') },
-            { kind: 'antigravity', storagePath: path.join(home, 'Library/Application Support/Antigravity/User/globalStorage/storage.json') },
-            { kind: 'cursor', storagePath: path.join(home, 'Library/Application Support/Cursor/User/globalStorage/storage.json') },
-            { kind: 'vscode', storagePath: path.join(home, 'Library/Application Support/Windsurf/User/globalStorage/storage.json') },
+            { appKey: 'code', storagePath: path.join(home, 'Library/Application Support/Code/User/globalStorage/storage.json') },
+            { appKey: 'code - insiders', storagePath: path.join(home, 'Library/Application Support/Code - Insiders/User/globalStorage/storage.json') },
+            { appKey: 'antigravity', storagePath: path.join(home, 'Library/Application Support/Antigravity/User/globalStorage/storage.json') },
+            { appKey: 'antigravity ide', storagePath: path.join(home, 'Library/Application Support/Antigravity IDE/User/globalStorage/storage.json') },
+            { appKey: 'cursor', storagePath: path.join(home, 'Library/Application Support/Cursor/User/globalStorage/storage.json') },
+            { appKey: 'windsurf', storagePath: path.join(home, 'Library/Application Support/Windsurf/User/globalStorage/storage.json') },
           ]
         : [
-            { kind: 'vscode', storagePath: path.join(home, '.config/Code/User/globalStorage/storage.json') },
-            { kind: 'cursor', storagePath: path.join(home, '.config/Cursor/User/globalStorage/storage.json') },
+            { appKey: 'code', storagePath: path.join(home, '.config/Code/User/globalStorage/storage.json') },
+            { appKey: 'cursor', storagePath: path.join(home, '.config/Cursor/User/globalStorage/storage.json') },
           ];
 
     for (const c of candidates) {
@@ -255,14 +274,14 @@ export class WindowContextEnricher {
           if (ow.folder) uris.push(ow.folder);
           if (ow.workspaceIdentifier?.configURIPath) uris.push(ow.workspaceIdentifier.configURIPath);
         }
-        const folders = map.get(c.kind) ?? [];
+        const folders = map.get(c.appKey) ?? [];
         for (const u of uris) {
           const p = decodeFileUri(u);
           if (p && isMeaningfulProjectDir(p) && !folders.includes(p)) {
             folders.push(p);
           }
         }
-        map.set(c.kind, folders);
+        map.set(c.appKey, folders);
       } catch {
         // Storage file absent or unreadable
       }
@@ -424,16 +443,24 @@ export class WindowContextEnricher {
       this.getProcessTreeCwds(agentPids),
     ]);
 
+    const getIdeDirsForWindow = (win: WindowEntry): string[] => {
+      const exactApp = win.app.trim().toLowerCase();
+      if (ideFolders.has(exactApp)) return ideFolders.get(exactApp) ?? [];
+      if (exactApp === 'visual studio code') return ideFolders.get('code') ?? [];
+      return [];
+    };
+
     // Pass 1: strictly per-window resolution via AXDocument or window title matching
+    const allowedRoots = this.getProjectRoots();
     const pass1Roots = await Promise.all(
       windows.map(async (win): Promise<string | null> => {
         if (!win.isAgentApp && !win.documentPath) return null;
         const pidDirs = procCwds.get(win.pid) ?? [];
-        const ideDirs = ideFolders.get(win.agentKind) ?? [];
+        const ideDirs = getIdeDirsForWindow(win);
         const allCandidates = Array.from(new Set([...ideDirs, ...pidDirs, ...repos]));
 
         if (win.documentPath) {
-          const fromDoc = await findNearestProjectRoot(win.documentPath);
+          const fromDoc = await findNearestProjectRoot(win.documentPath, allowedRoots);
           if (fromDoc) return fromDoc;
         }
         return (
@@ -464,7 +491,7 @@ export class WindowContextEnricher {
         }
 
         const pidDirs = procCwds.get(win.pid) ?? [];
-        const ideDirs = ideFolders.get(win.agentKind) ?? [];
+        const ideDirs = getIdeDirsForWindow(win);
         const isMultiWindowPid = win.pid > 0 && (pidWindowCount.get(win.pid) ?? 0) > 1;
 
         let resolvedRoot: string | null = pass1Roots[idx];

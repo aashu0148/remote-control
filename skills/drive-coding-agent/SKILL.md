@@ -5,6 +5,13 @@ description: Inspect any running AI coding tool (Antigravity, VS Code Claude/Cod
 
 # drive-coding-agent
 
+## Check Before Acting (Mandatory — Never Guess)
+Before ANY outward action (`hand-task`, `ide-action`, `relay-message`, `open-app`, `paste-media`):
+1. **Confirm target app**: Resolve which exact app the repo uses from Known Projects (`memory/projects.md`) and past/active tasks first. Treat `Antigravity IDE` and `Antigravity` (or `Code` and `Code - Insiders`) as distinct apps — never silently substitute one for the other.
+2. **Confirm real workspace folder**: Check the window's actual open folder (`project=` in Open Windows or `scripts/steward-os.sh window-context <pid>`). ALWAYS pass `--repo "<abs-path>"` to `hand-task` (or `expectedProjectPath` / `expectedApp` in `ide-action send-message`). Both refuse by default when the window's project or app does not match (`--allow-project-mismatch` / `allowProjectMismatch: true` is explicit override only).
+3. **If mismatched or closed**: Open the right app on the right folder (`scripts/steward-os.sh open-app "<App>" "<repo-path>"`) and verify the new window, OR ask the user. NEVER send into a mismatched window.
+4. **Confirm branch & current state, and say what was checked**: Verify git branch and live window/chat state before sending or replying, and state concisely in your reply what you checked (app, folder, branch, current state).
+
 ## Hard Safety & Speed Rules
 - **Check saved recipes & fast scripts FIRST**: Never hand-drive an IDE with multiple slow exploratory turns when a 1-call fast script exists (`recipe run`, `hand-task`, `switch-window`, `ide-action`, `click-element`).
 - **NEVER use raw `mouse-click`, `right-click`, `type-text`, or `hotkey` to drive a coding agent** (even as a fallback for "new chat", clicking a composer, or pressing Enter). Raw coordinate clicks and keystrokes can land in the wrong window if a macOS Space flips or another app jumps in front.
@@ -28,13 +35,15 @@ Routing words from the user are instructions for **Steward** (which app/window/r
   - Good: `"Pending nudges stay stale after the user handles them. Re-check live state on load and auto-resolve completed items."`
 
 ## Fast 1-Call Flows (Prefer These!)
-1. **Hand a task to an agent in 1 call** (resolves window by query or ID, focuses it, runs the no-double-send guard, optionally opens a new chat via `ide-action new-chat`, sends the prompt + optional media, AND reads the chat back in the SAME call — returning `deliveryCheck` with `messageCount`, `messageAppearedOnce`, `agentStatus: "working" | "idle"`, and `chatTail`. **Do NOT make a separate `read-reply` or `read-window` call** when `ok: true` and `verified: true`!):
-   - Existing chat:
-     `scripts/steward-os.sh hand-task "VS Code full-stack" "<clean instruction>"`
-   - New chat first:
-     `scripts/steward-os.sh hand-task "Antigravity" "<clean instruction>" --new-chat`
+1. **Hand a task to an agent in 1 call** (resolves target app & window from Known Projects / past tasks, verifies the window's real workspace folder matches `--repo` — refusing by default on wrong app or wrong folder unless `--allow-project-mismatch` is passed — focuses it, runs the no-double-send guard, optionally opens a new chat via `ide-action new-chat`, sends the prompt + optional media, AND reads the chat back in the SAME call — returning `deliveryCheck` with `messageCount`, `messageAppearedOnce`, `agentStatus: "working" | "idle"`, and `chatTail`. **Do NOT make a separate `read-reply` or `read-window` call** when `ok: true` and `verified: true`!):
+   - Repo-verified existing chat (recommended — refuses on wrong app or wrong folder):
+     `scripts/steward-os.sh hand-task "Antigravity IDE" "<clean instruction>" --repo "/abs/path/to/repo"`
+   - Repo-verified new chat first:
+     `scripts/steward-os.sh hand-task "remote-control" "<clean instruction>" --repo "/abs/path/to/remote-control" --new-chat`
    - VS Code specific panel (`claude` or `codex`) + media:
-     `scripts/steward-os.sh hand-task "VS Code full-stack" "<clean instruction>" --new-chat --panel claude --media '["/abs/path/to/image.png"]'`
+     `scripts/steward-os.sh hand-task "VS Code full-stack" "<clean instruction>" --repo "/abs/path/to/full-stack" --new-chat --panel claude --media '["/abs/path/to/image.png"]'`
+   - Explicit override (ONLY when intentionally sending to a window open on another folder):
+     `scripts/steward-os.sh hand-task <window-id> "<clean instruction>" --repo "/abs/path/to/repo" --allow-project-mismatch`
 2. **Switch to a window in 1 call** (by app/title query or exact window ID, across macOS Desktops/Spaces):
    - `scripts/steward-os.sh switch-window "VS Code full-stack"`
    - `scripts/steward-os.sh switch-window mac-132985`
@@ -54,9 +63,9 @@ Routing words from the user are instructions for **Steward** (which app/window/r
    - Start a new chat/session (~4s verified):
      `scripts/steward-os.sh ide-action new-chat <agent-kind> <pid> "<App>" <win-id> "<bundle-id>"`
      (For a specific VS Code panel, pass `'{"panel":"claude"}'` or `'{"panel":"codex"}'` as the 7th arg.)
-   - Send a prompt directly to the verified chat composer (focus-checked before every click/paste/key, with no-double-send guard AND built-in post-send chat readback returning `deliveryCheck`: `messageCount`, `messageAppearedOnce`, `agentStatus: "working" | "idle"`, `chatTail` — skip any separate `read-reply` call when `ok: true` & `verified: true`!):
-     `scripts/steward-os.sh ide-action send-message <agent-kind> <pid> "<App>" <win-id> "<bundle-id>" '{"message":"<clean instruction>"}'`
-     (With media: `'{"message":"<clean instruction>","mediaPaths":["/abs/path/to/image.png"]}'`.)
+   - Send a prompt directly to the verified chat composer (focus-checked before every click/paste/key, refuses by default if `expectedProjectPath` or `expectedApp` doesn't match the window unless `allowProjectMismatch: true`, with no-double-send guard AND built-in post-send chat readback returning `deliveryCheck`: `messageCount`, `messageAppearedOnce`, `agentStatus: "working" | "idle"`, `chatTail` — skip any separate `read-reply` call when `ok: true` & `verified: true`!):
+     `scripts/steward-os.sh ide-action send-message <agent-kind> <pid> "<App>" <win-id> "<bundle-id>" '{"message":"<clean instruction>","expectedProjectPath":"/abs/path/to/repo","expectedApp":"<App>"}'`
+     (With media: `'{"message":"<clean instruction>","expectedProjectPath":"/abs/path/to/repo","mediaPaths":["/abs/path/to/image.png"]}'`.)
    - List past chats or switch to an existing chat:
      `scripts/steward-os.sh ide-action list-chats <agent-kind> <pid> "<App>" <win-id> "<bundle-id>"`
      `scripts/steward-os.sh ide-action switch-chat <agent-kind> <pid> "<App>" <win-id> "<bundle-id>" '{"chatTitle":"<title>"}'`

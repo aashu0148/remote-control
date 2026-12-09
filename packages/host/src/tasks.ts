@@ -2,12 +2,17 @@ import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import EventEmitter from 'node:events';
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   analyzeTaskChatOutcome,
+  chatTitlesMatch,
   computeTaskProgress,
   extractConciseTaskSummary,
+  isIdeQuickActionKind,
   matchCompletedMilestonesInText,
+  normalizeChatPanel,
+  sanitizeBoundChatTitle,
   seedMilestonesFromCriteria,
   type AgentTask,
   type ChatMessage,
@@ -30,6 +35,7 @@ import type { StewardPaths } from './config.js';
 import type { ControlManager } from './control.js';
 import type { WindowInventory, WindowTransitionEvent } from './inventory.js';
 import type { RelayEngine } from './relay.js';
+import { appsMatch, pathsMatchRepo } from './repo-context.js';
 import { computeNextCronDate } from './scheduler.js';
 
 const execFileAsync = promisify(execFile);
@@ -109,6 +115,8 @@ export interface CreateTaskInput {
   windowId?: string;
   windowApp?: string;
   windowTitle?: string;
+  chatTitle?: string;
+  chatPanel?: string;
   projectPath?: string;
   schedule?: {
     enabled?: boolean;
@@ -136,6 +144,8 @@ export interface UpdateTaskInput {
   windowId?: string | null;
   windowApp?: string | null;
   windowTitle?: string | null;
+  chatTitle?: string | null;
+  chatPanel?: string | null;
   projectPath?: string | null;
   currentBlocker?: string | null;
   nextPlannedAction?: string | null;
@@ -156,6 +166,31 @@ interface PersistedTasksFile {
 
 const MAX_ACTIVITY_ENTRIES = 80;
 const PRIORITY_RANK: Record<TaskPriority, number> = { high: 0, normal: 1, low: 2 };
+
+/**
+ * Returns a stable workspace/window label for persistence on AgentTask so we never
+ * reuse a transient active-tab title (e.g. VS Code's "<Chat Tab> — sword-game")
+ * as a chat identity or pollute sibling tasks with whichever tab was focused last.
+ */
+function stableWindowTitle(win: WindowEntry): string {
+  if (win.agentKind === 'vscode') {
+    if (win.projectName?.trim()) return win.projectName.trim();
+    if (win.projectPath?.trim()) {
+      const base = path.basename(win.projectPath.replace(/\/+$/, ''));
+      if (base) return base;
+    }
+    const segments = win.title
+      .split(/\s+[—–]\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (segments.length >= 2) {
+      const last = segments[segments.length - 1];
+      if (!/^(?:visual studio code|code(?:\s*-\s*insiders)?)$/i.test(last)) return last;
+      if (segments.length >= 3) return segments[segments.length - 2];
+    }
+  }
+  return win.title;
+}
 
 export function computeTaskNextCheckAt(schedule: TaskSchedule, from = new Date(), overrideMinutes?: number): string | undefined {
   if (!schedule.enabled) return undefined;
@@ -365,7 +400,9 @@ export class TaskOrchestrator extends EventEmitter {
 
   private windowKeyForTask(task: AgentTask): string | null {
     if (task.windowId) return `id:${task.windowId}`;
-    if (task.windowApp && task.windowTitle) return `app:${task.windowApp.toLowerCase()}::${task.windowTitle.toLowerCase()}`;
+    if (task.windowApp && task.projectPath) {
+      return `app:${task.windowApp.toLowerCase()}::proj:${task.projectPath.replace(/\/+$/, '').toLowerCase()}`;
+    }
     if (task.windowApp) return `app:${task.windowApp.toLowerCase()}`;
     return null;
   }
@@ -514,16 +551,22 @@ export class TaskOrchestrator extends EventEmitter {
     const wins = this.inventory.getWindows();
     if (criteria.windowId) {
       const exact = wins.find((w) => w.id === criteria.windowId);
-      if (exact) return exact;
+      if (exact) {
+        const appOk = !criteria.windowApp || appsMatch(criteria.windowApp, exact.app);
+        const projOk =
+          !criteria.projectPath ||
+          !exact.projectPath ||
+          pathsMatchRepo(exact.projectPath, criteria.projectPath);
+        if (appOk && projOk) return exact;
+      }
     }
 
     if (criteria.windowApp) {
-      const appLower = criteria.windowApp.toLowerCase();
-      const appMatches = wins.filter(
-        (w) => w.app.toLowerCase() === appLower || w.app.toLowerCase().includes(appLower),
-      );
+      const appMatches = wins.filter((w) => appsMatch(criteria.windowApp!, w.app));
       if (criteria.projectPath) {
-        const byProject = appMatches.find((w) => w.projectPath === criteria.projectPath);
+        const byProject = appMatches.find(
+          (w) => w.projectPath && pathsMatchRepo(w.projectPath, criteria.projectPath!),
+        );
         if (byProject) return byProject;
       }
       if (criteria.windowTitle) {
@@ -543,7 +586,9 @@ export class TaskOrchestrator extends EventEmitter {
     }
 
     if (criteria.projectPath) {
-      const projMatches = wins.filter((w) => w.projectPath === criteria.projectPath && w.isAgentApp);
+      const projMatches = wins.filter(
+        (w) => w.projectPath && pathsMatchRepo(w.projectPath, criteria.projectPath!) && w.isAgentApp,
+      );
       if (projMatches.length === 1) return projMatches[0];
     }
     return null;
@@ -632,7 +677,9 @@ export class TaskOrchestrator extends EventEmitter {
       milestones,
       windowId: resolvedWin?.id ?? input.windowId,
       windowApp: resolvedWin?.app ?? input.windowApp,
-      windowTitle: resolvedWin?.title ?? input.windowTitle,
+      windowTitle: resolvedWin ? stableWindowTitle(resolvedWin) : input.windowTitle,
+      chatTitle: sanitizeBoundChatTitle(input.chatTitle),
+      chatPanel: normalizeChatPanel(input.chatPanel),
       projectPath: resolvedWin?.projectPath ?? input.projectPath,
       isChecking: false,
       schedule,
@@ -643,11 +690,14 @@ export class TaskOrchestrator extends EventEmitter {
       updatedAt: nowIso,
     };
 
+    const chatLabel = task.chatTitle
+      ? ` [chat: "${task.chatTitle}"${task.chatPanel ? ` (${task.chatPanel})` : ''}]`
+      : '';
     this.appendActivity(task, {
       kind: 'created',
       summary: `Took ownership of "${task.title}"`,
       detail: task.windowApp
-        ? `Bound to ${task.windowApp}${task.windowTitle ? ` (${task.windowTitle})` : ''}. Cadence: ${this.describeSchedule(task.schedule)}.`
+        ? `Bound to ${task.windowApp}${task.windowTitle ? ` (${task.windowTitle})` : ''}${chatLabel}. Cadence: ${this.describeSchedule(task.schedule)}.`
         : `Cadence: ${this.describeSchedule(task.schedule)}.`,
       windowId: task.windowId,
       windowApp: task.windowApp,
@@ -656,6 +706,18 @@ export class TaskOrchestrator extends EventEmitter {
     this.tasks.unshift(task);
     this.markTaskDirty(task.id);
     await this.save();
+
+    if (task.projectPath && task.windowApp) {
+      await this.store.upsertProjectMemory({
+        name: path.basename(task.projectPath.replace(/\/+$/, '')) || task.projectPath,
+        projectPath: task.projectPath,
+        tool: task.windowApp,
+        branch: resolvedWin?.gitBranch,
+        rootEntries: resolvedWin?.rootEntries,
+        state: `task ${task.shortId}`,
+        explicit: true,
+      });
+    }
 
     await this.store.logAudit({
       actor: 'agent',
@@ -801,12 +863,14 @@ export class TaskOrchestrator extends EventEmitter {
         task.windowId = undefined;
         task.windowApp = undefined;
         task.windowTitle = undefined;
+        if (patch.chatTitle === undefined) task.chatTitle = undefined;
+        if (patch.chatPanel === undefined) task.chatPanel = undefined;
       } else {
         const win = this.inventory.getWindow(patch.windowId);
         task.windowId = patch.windowId;
         if (win) {
           task.windowApp = win.app;
-          task.windowTitle = win.title;
+          task.windowTitle = stableWindowTitle(win);
           if (win.projectPath) task.projectPath = win.projectPath;
         }
       }
@@ -816,6 +880,8 @@ export class TaskOrchestrator extends EventEmitter {
         task.windowApp = undefined;
         task.windowId = undefined;
         task.windowTitle = undefined;
+        if (patch.chatTitle === undefined) task.chatTitle = undefined;
+        if (patch.chatPanel === undefined) task.chatPanel = undefined;
       } else {
         const win = this.matchWindowByCriteria({
           windowApp: patch.windowApp,
@@ -825,7 +891,7 @@ export class TaskOrchestrator extends EventEmitter {
         task.windowApp = win?.app ?? patch.windowApp;
         if (win) {
           task.windowId = win.id;
-          task.windowTitle = win.title;
+          task.windowTitle = stableWindowTitle(win);
           if (win.projectPath) task.projectPath = win.projectPath;
         }
       }
@@ -833,6 +899,14 @@ export class TaskOrchestrator extends EventEmitter {
     }
     if (patch.windowTitle !== undefined) {
       task.windowTitle = patch.windowTitle ?? undefined;
+    }
+    if (patch.chatTitle !== undefined) {
+      task.chatTitle = patch.chatTitle === null || patch.chatTitle === '' ? undefined : sanitizeBoundChatTitle(patch.chatTitle);
+      changedParts.push('chat');
+    }
+    if (patch.chatPanel !== undefined) {
+      task.chatPanel = patch.chatPanel === null || patch.chatPanel === '' ? undefined : normalizeChatPanel(patch.chatPanel);
+      if (!changedParts.includes('chat')) changedParts.push('chat');
     }
     if (patch.projectPath !== undefined) {
       task.projectPath = patch.projectPath ?? undefined;
@@ -1019,10 +1093,14 @@ export class TaskOrchestrator extends EventEmitter {
     if (!task) return null;
 
     const selectedLabels: string[] = [];
+    const selectedValues: string[] = [];
     if (task.pendingQuestion && Array.isArray(answer.selectedOptionIds)) {
       for (const optId of answer.selectedOptionIds) {
         const match = task.pendingQuestion.options.find((o) => o.id === optId);
-        if (match) selectedLabels.push(match.label);
+        if (match) {
+          selectedLabels.push(match.label);
+          selectedValues.push((match.value ?? match.label).trim());
+        }
       }
     }
     const answerText = [
@@ -1033,6 +1111,18 @@ export class TaskOrchestrator extends EventEmitter {
       .join(' — ');
 
     if (!answerText) return this.cloneTask(task);
+
+    const isChatBindingQuestion = Boolean(task.pendingQuestion?.id.startsWith('tq_chat_'));
+    if (isChatBindingQuestion) {
+      const candidateChat =
+        answer.customAnswer?.trim() ||
+        selectedValues.find((v) => v && !v.startsWith('__')) ||
+        '';
+      const sanitizedChat = sanitizeBoundChatTitle(candidateChat);
+      if (sanitizedChat) {
+        task.chatTitle = sanitizedChat;
+      }
+    }
 
     const questionTitle = task.pendingQuestion?.question;
     task.pendingQuestion = undefined;
@@ -1281,6 +1371,8 @@ export class TaskOrchestrator extends EventEmitter {
             priority: d.priority,
             windowId: d.windowId,
             windowApp: d.windowApp,
+            chatTitle: d.chatTitle,
+            chatPanel: d.chatPanel,
             projectPath: d.projectPath,
             nextPlannedAction: d.nextPlannedAction,
             schedule: {
@@ -1382,7 +1474,7 @@ export class TaskOrchestrator extends EventEmitter {
             windowApp: target.windowApp,
             summary: 'Triggered immediate check',
           });
-        } else if (d.action === 'log_note' && (d.note || d.progress !== undefined || d.completedMilestones?.length || d.status)) {
+        } else if (d.action === 'log_note' && (d.note || d.progress !== undefined || d.completedMilestones?.length || d.status || d.chatTitle || d.chatPanel)) {
           if (d.status === 'completed' || (d.progress === 100 && !d.blocker)) {
             const completed = await this.completeTask(target.id, d.note || 'Objective completed');
             if (completed) {
@@ -1404,6 +1496,8 @@ export class TaskOrchestrator extends EventEmitter {
               progress: d.progress,
               status: d.status,
               lastSummary: d.note,
+              chatTitle: d.chatTitle,
+              chatPanel: d.chatPanel,
               currentBlocker: d.blocker,
               nextPlannedAction: d.nextPlannedAction,
             });
@@ -1469,6 +1563,8 @@ export class TaskOrchestrator extends EventEmitter {
             lastSummary: d.note,
             windowId: d.windowId,
             windowApp: d.windowApp,
+            chatTitle: d.chatTitle,
+            chatPanel: d.chatPanel,
             projectPath: d.projectPath,
             currentBlocker: d.blocker,
             nextPlannedAction: d.nextPlannedAction,
@@ -1659,6 +1755,8 @@ export class TaskOrchestrator extends EventEmitter {
       hasPendingQuestion?: boolean;
       relayedWindowId?: string;
       relayedMessage?: string;
+      relayedChatTitle?: string;
+      relayedChatPanel?: string;
     },
   ): Promise<TaskUpdateSummary | null> {
     const task = this.findTaskMutable(idOrRef);
@@ -1672,6 +1770,18 @@ export class TaskOrchestrator extends EventEmitter {
       source: 'task_chat',
     });
 
+    let chatBoundChanged = false;
+    const cleanRelayedChat = sanitizeBoundChatTitle(info.relayedChatTitle);
+    const cleanRelayedPanel = normalizeChatPanel(info.relayedChatPanel);
+    if (cleanRelayedChat && !task.chatTitle) {
+      task.chatTitle = cleanRelayedChat;
+      chatBoundChanged = true;
+    }
+    if (cleanRelayedPanel && !task.chatPanel) {
+      task.chatPanel = cleanRelayedPanel;
+      chatBoundChanged = true;
+    }
+
     // If Steward relayed an instruction to a coding window during this chat turn, bind & track ownership
     if (info.relayedWindowId) {
       const win = this.inventory.getWindow(info.relayedWindowId);
@@ -1679,7 +1789,7 @@ export class TaskOrchestrator extends EventEmitter {
         if (!task.windowId) {
           task.windowId = win.id;
           task.windowApp = win.app;
-          task.windowTitle = win.title;
+          task.windowTitle = stableWindowTitle(win);
         }
         if (win.projectPath && !task.projectPath) {
           task.projectPath = win.projectPath;
@@ -1699,7 +1809,7 @@ export class TaskOrchestrator extends EventEmitter {
     }
 
     const nowIso = new Date().toISOString();
-    let changed = Boolean(info.relayedWindowId);
+    let changed = Boolean(info.relayedWindowId || chatBoundChanged);
 
     for (const msTitle of signal.matchedMilestones) {
       const match = task.milestones.find((m) => !m.done && m.title.toLowerCase() === msTitle.toLowerCase());
@@ -1791,12 +1901,28 @@ export class TaskOrchestrator extends EventEmitter {
   public onWindowRelayed(
     windowId: string,
     message: string,
-    options?: { taskId?: string },
+    options?: { taskId?: string; chatTitle?: string; chatPanel?: string },
   ): void {
     const win = this.inventory.getWindow(windowId);
-    const targetTask = options?.taskId
-      ? this.findTaskMutable(options.taskId)
-      : this.findLeadBoundTaskForWindow(windowId);
+    const cleanChat = sanitizeBoundChatTitle(options?.chatTitle);
+    const cleanPanel = normalizeChatPanel(options?.chatPanel);
+
+    let targetTask: AgentTask | undefined;
+    if (options?.taskId) {
+      targetTask = this.findTaskMutable(options.taskId);
+    } else {
+      const boundForWin = this.findBoundTasksForWindow(windowId);
+      if (cleanChat) {
+        targetTask =
+          boundForWin.find((t) => t.chatTitle && chatTitlesMatch(t.chatTitle, cleanChat)) ??
+          (boundForWin.length === 1 && !boundForWin[0].chatTitle ? boundForWin[0] : undefined);
+      } else if (boundForWin.length === 1) {
+        targetTask = boundForWin[0];
+      } else if (boundForWin.length > 1) {
+        const busyId = this.windowBusyOwner.get(windowId)?.taskId;
+        targetTask = busyId ? boundForWin.find((t) => t.id === busyId) : undefined;
+      }
+    }
     if (!targetTask || targetTask.status === 'completed' || targetTask.status === 'failed' || targetTask.status === 'paused') {
       return;
     }
@@ -1805,11 +1931,17 @@ export class TaskOrchestrator extends EventEmitter {
       if (!targetTask.windowId) {
         targetTask.windowId = win.id;
         targetTask.windowApp = win.app;
-        targetTask.windowTitle = win.title;
+        targetTask.windowTitle = stableWindowTitle(win);
       }
       if (win.projectPath && !targetTask.projectPath) {
         targetTask.projectPath = win.projectPath;
       }
+    }
+    if (cleanChat && !targetTask.chatTitle) {
+      targetTask.chatTitle = cleanChat;
+    }
+    if (cleanPanel && !targetTask.chatPanel) {
+      targetTask.chatPanel = cleanPanel;
     }
 
     this.windowBusyOwner.set(windowId, { taskId: targetTask.id, sinceMs: Date.now() });
@@ -1905,7 +2037,17 @@ export class TaskOrchestrator extends EventEmitter {
     const hashChanged = prevHash !== output.contentHash;
     this.lastObservedContentHash.set(winId, output.contentHash);
 
-    const leadTask = this.findLeadBoundTaskForWindow(winId);
+    const boundTasks = this.findBoundTasksForWindow(winId);
+    if (boundTasks.length === 0) return;
+    // When multiple tasks share one window, only attribute passive window output when a specific
+    // task currently owns the window's active relay — never misattribute another chat's output!
+    const busyOwnerId = this.windowBusyOwner.get(winId)?.taskId;
+    const leadTask =
+      boundTasks.length === 1
+        ? boundTasks[0]
+        : busyOwnerId
+          ? boundTasks.find((t) => t.id === busyOwnerId)
+          : undefined;
     if (!leadTask) return;
 
     const nowMs = Date.now();
@@ -2081,6 +2223,146 @@ export class TaskOrchestrator extends EventEmitter {
     return next;
   }
 
+  private findSiblingTasksForWindow(task: AgentTask, win: WindowEntry | null): AgentTask[] {
+    const winKey = this.windowKeyForTask(task);
+    return this.tasks
+      .filter((t) => {
+        if (t.id === task.id || t.status === 'completed' || t.status === 'failed') return false;
+        if (win && this.resolveTaskWindow(t)?.id === win.id) return true;
+        const otherKey = this.windowKeyForTask(t);
+        return Boolean(winKey && otherKey && otherKey === winKey);
+      })
+      .map((t) => this.cloneTask(t));
+  }
+
+  private async escalateUnboundSharedWindowChat(
+    task: AgentTask,
+    targetWin: WindowEntry,
+    siblings: AgentTask[],
+  ): Promise<void> {
+    const nowIso = new Date().toISOString();
+    const winLabel = `${targetWin.app}${targetWin.projectName ? ` (${targetWin.projectName})` : ''}`;
+    const siblingSummary = siblings
+      .slice(0, 3)
+      .map((s) => `${s.shortId} "${s.title}"${s.chatTitle ? ` [chat: "${s.chatTitle}"]` : ''}`)
+      .join(', ');
+
+    // Best-effort read-only discovery of open chats (zero UI clicks) to populate quick-tap options
+    let detectedChats: string[] = [];
+    if (isIdeQuickActionKind(targetWin.agentKind)) {
+      const readRes = await this.relay
+        .runIdeQuickAction(targetWin.id, {
+          action: 'read-reply',
+          panel: task.chatPanel,
+          captureScreenshot: false,
+          actor: 'agent',
+        })
+        .catch(() => null);
+      if (Array.isArray(readRes?.availableChats)) {
+        detectedChats = readRes.availableChats
+          .map((c) => sanitizeBoundChatTitle(c))
+          .filter((c): c is string => Boolean(c));
+      } else if (readRes?.selectedChat) {
+        const clean = sanitizeBoundChatTitle(readRes.selectedChat);
+        if (clean) detectedChats = [clean];
+      }
+    }
+
+    const siblingBoundChats = siblings
+      .map((s) => s.chatTitle)
+      .filter((c): c is string => Boolean(c));
+    const candidateOptions = detectedChats.slice(0, 6).map((title, idx) => {
+      const usedBySibling = siblingBoundChats.some((sc) => chatTitlesMatch(sc, title));
+      return {
+        id: `chat_${idx + 1}`,
+        label: title.slice(0, 64),
+        value: title,
+        description: usedBySibling ? 'Currently bound to a sibling task' : 'Open chat in this window',
+        recommended: !usedBySibling && idx === 0,
+      };
+    });
+
+    if (candidateOptions.length === 0) {
+      candidateOptions.push({
+        id: 'specify_chat',
+        label: 'Reply with exact chat title',
+        value: '__specify_chat__',
+        description: `Enter the exact ${targetWin.app} chat title for ${task.shortId}`,
+        recommended: true,
+      });
+    }
+
+    const chatQuestion: InteractivePrompt = {
+      id: `tq_chat_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      question: `Which chat in ${winLabel} should "${task.title}" use?`,
+      context: `Shared window with ${siblingSummary}. Bind a specific chat so check-ins never land in the wrong conversation.`,
+      multiSelect: false,
+      allowCustom: true,
+      submitLabel: 'Bind chat',
+      taskId: task.id,
+      options: candidateOptions,
+      askedAt: nowIso,
+    };
+
+    const summary = `Paused before sending: ${task.shortId} has no bound chat in shared ${winLabel} window — asking which chat to use.`;
+    task.pendingQuestion = chatQuestion;
+    task.status = 'waiting_user';
+    task.staleNote = undefined;
+    task.schedule.nextCheckAt = undefined;
+    task.lastSummary = summary;
+    task.nextPlannedAction = `Bind ${task.shortId} to its specific chat in ${winLabel}`;
+
+    this.appendActivity(task, {
+      kind: 'question_asked',
+      summary,
+      windowId: targetWin.id,
+      windowApp: targetWin.app,
+    });
+
+    await this.store.logAudit({
+      actor: 'scheduler',
+      action: 'task_autonomous_check',
+      target: `${task.shortId}: ${task.title}`,
+      summary,
+      details: {
+        taskId: task.id,
+        refused: true,
+        reason: 'unbound_shared_window_chat',
+        windowId: targetWin.id,
+        siblingTaskIds: siblings.map((s) => s.id),
+      },
+      outcome: 'blocked',
+      controlState: this.control.getState(),
+    });
+
+    this.callbacks.onChatMessage?.({
+      id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      channel: `task:${task.id}`,
+      role: 'steward',
+      markdown: `Input Needed — **${task.shortId}: ${task.title}**\n\nThis window (${winLabel}) is shared with ${siblingSummary}, and **${task.shortId}** does not have a bound chat yet. I did not send anything so it wouldn't land in the wrong chat. Which chat should this task use?`,
+      timestamp: nowIso,
+      interactivePrompt: chatQuestion,
+      referencedTaskIds: [task.id],
+      taskUpdates: [
+        {
+          taskId: task.id,
+          shortId: task.shortId,
+          title: task.title,
+          action: 'checked',
+          status: task.status,
+          progress: task.progress,
+          windowApp: task.windowApp,
+          summary: summary.slice(0, 140),
+        },
+      ],
+    });
+
+    this.callbacks.onNotify?.('task_waiting', `${task.shortId} needs a bound chat`, chatQuestion.question, {
+      taskId: task.id,
+      windowId: targetWin.id,
+    });
+  }
+
   /**
    * Executes a single autonomous project-owner check cycle for a task.
    */
@@ -2112,7 +2394,7 @@ export class TaskOrchestrator extends EventEmitter {
     if (resolvedWin) {
       task.windowId = resolvedWin.id;
       task.windowApp = resolvedWin.app;
-      task.windowTitle = resolvedWin.title;
+      task.windowTitle = stableWindowTitle(resolvedWin);
       if (resolvedWin.projectPath && !task.projectPath) {
         task.projectPath = resolvedWin.projectPath;
       }
@@ -2226,15 +2508,118 @@ export class TaskOrchestrator extends EventEmitter {
     this.emitTaskUpdate(task, { immediate: true });
 
     try {
+      const siblingWindowTasks = this.findSiblingTasksForWindow(task, resolvedWin);
+
+      // Guard 1 (Shared window without bound chat): NEVER read/send into whatever chat happens to be active.
+      // Mark the task waiting_user asking which chat belongs to it.
+      if (
+        !isReconcile &&
+        resolvedWin &&
+        isIdeQuickActionKind(resolvedWin.agentKind) &&
+        siblingWindowTasks.length > 0 &&
+        !task.chatTitle
+      ) {
+        await this.escalateUnboundSharedWindowChat(task, resolvedWin, siblingWindowTasks);
+        return this.cloneTask(task);
+      }
+
+      // Guard 2 (Bound chat switch + verification): switch-chat to this task's bound chat BEFORE reading
+      // window output or running the check, verify the active chat title matches, and refuse on mismatch.
+      if (
+        !isReconcile &&
+        resolvedWin &&
+        isIdeQuickActionKind(resolvedWin.agentKind) &&
+        task.chatTitle
+      ) {
+        if (effectiveActing) {
+          const switchRes = await this.enqueueRelay(() =>
+            this.relay.runIdeQuickAction(resolvedWin.id, {
+              action: 'switch-chat',
+              chatTitle: task.chatTitle,
+              panel: task.chatPanel,
+              captureScreenshot: false,
+              actor: 'agent',
+            }),
+          );
+          const activeChat = switchRes.selectedChat;
+          const chatMatched = Boolean(
+            switchRes.ok &&
+              switchRes.verified &&
+              activeChat &&
+              chatTitlesMatch(task.chatTitle, activeChat),
+          );
+          if (!chatMatched) {
+            const actualChat = switchRes.actualChat || switchRes.selectedChat;
+            const refusalReason = switchRes.reason || 'chat_mismatch';
+            const refusalMsg =
+              switchRes.error ||
+              `Refused check-in for ${task.shortId}: active chat "${actualChat || 'unknown'}" in ${resolvedWin.app} does not match bound chat "${task.chatTitle}".`;
+            task.lastSummary = refusalMsg;
+            task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date());
+            this.appendActivity(task, {
+              kind: 'error',
+              summary: refusalMsg,
+              windowId: resolvedWin.id,
+              windowApp: resolvedWin.app,
+            });
+            await this.store.logAudit({
+              actor: 'scheduler',
+              action: 'task_autonomous_check',
+              target: `${task.shortId}: ${task.title}`,
+              summary: refusalMsg,
+              details: {
+                taskId: task.id,
+                triggerReason,
+                refused: true,
+                reason: refusalReason,
+                expectedChat: task.chatTitle,
+                actualChat,
+                availableChats: switchRes.availableChats,
+              },
+              outcome: 'blocked',
+              controlState: this.control.getState(),
+            });
+            this.callbacks.onChatMessage?.({
+              id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+              channel: `task:${task.id}`,
+              role: 'steward',
+              markdown: `Check-In Refused — **${task.shortId}: ${task.title}**\n\n${refusalMsg}`,
+              timestamp: new Date().toISOString(),
+              referencedTaskIds: [task.id],
+            });
+            return this.cloneTask(task);
+          }
+          if (switchRes.panel && !task.chatPanel) {
+            task.chatPanel = normalizeChatPanel(switchRes.panel);
+          }
+        } else {
+          const readRes = await this.relay
+            .runIdeQuickAction(resolvedWin.id, {
+              action: 'read-reply',
+              panel: task.chatPanel,
+              captureScreenshot: false,
+              actor: 'agent',
+            })
+            .catch(() => null);
+          const activeChat = readRes?.selectedChat;
+          if (!activeChat || !chatTitlesMatch(task.chatTitle, activeChat)) {
+            const refusalMsg = `Skipped check-in for ${task.shortId} while paused: active chat "${activeChat || 'unknown'}" in ${resolvedWin.app} does not match bound chat "${task.chatTitle}".`;
+            task.lastSummary = refusalMsg;
+            task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date());
+            this.appendActivity(task, {
+              kind: 'error',
+              summary: refusalMsg,
+              windowId: resolvedWin.id,
+              windowApp: resolvedWin.app,
+            });
+            return this.cloneTask(task);
+          }
+        }
+      }
+
       const boundWindowOutput = resolvedWin
         ? await this.inventory.readWindowOutput(resolvedWin.id).catch(() => null)
         : null;
-
-      const siblingWindowTasks = winKey
-        ? this.tasks
-            .filter((t) => t.id !== task.id && t.status !== 'completed' && t.status !== 'failed' && this.windowKeyForTask(t) === winKey)
-            .map((t) => this.cloneTask(t))
-        : [];
 
       const otherActiveTasks = this.tasks
         .filter((t) => t.id !== task.id && (t.status === 'active' || t.status === 'blocked' || t.status === 'waiting_user'))
@@ -2301,34 +2686,79 @@ export class TaskOrchestrator extends EventEmitter {
         }
 
         if (relayTargetWin) {
-          try {
-            const relayRes = await this.enqueueRelay(() =>
-              this.relay.relayToWindow(relayTargetWin.id, dir.relayInstruction!.message, {
-                liveViewActive: false,
-                actor: 'scheduler',
-                mediaPaths: dir.relayInstruction!.mediaPaths,
-              }),
-            );
-            this.windowBusyOwner.set(relayTargetWin.id, { taskId: task.id, sinceMs: Date.now() });
-            if (projKey) this.projectBusyOwner.set(projKey, { taskId: task.id, sinceMs: Date.now() });
-            relayedNote = `Instructed ${relayTargetWin.app}: "${dir.relayInstruction.message.slice(0, 140)}" (${relayRes.delivered ? 'confirmed' : 'sent'})`;
-            this.appendActivity(task, {
-              kind: 'instructed_window',
-              summary: relayedNote,
-              detail: dir.relayInstruction.message,
-              windowId: relayTargetWin.id,
-              windowApp: relayTargetWin.app,
-              screenshotUrl: relayRes.screenshotUrl,
-            });
-          } catch (err) {
-            const errMsg = err instanceof Error ? err.message : String(err);
-            relayedNote = `Could not instruct ${relayTargetWin.app}: ${errMsg}`;
+          const requestedRelayChat = sanitizeBoundChatTitle(dir.relayInstruction.chatTitle);
+          const requestedRelayPanel = normalizeChatPanel(dir.relayInstruction.chatPanel);
+          const relayTargetSiblings = this.findSiblingTasksForWindow(task, relayTargetWin);
+
+          if (task.chatTitle && requestedRelayChat && !chatTitlesMatch(task.chatTitle, requestedRelayChat)) {
+            relayedNote = `Refused relay to ${relayTargetWin.app}: requested chat "${requestedRelayChat}" does not match bound chat "${task.chatTitle}".`;
             this.appendActivity(task, {
               kind: 'error',
               summary: relayedNote,
               windowId: relayTargetWin.id,
               windowApp: relayTargetWin.app,
             });
+          } else if (
+            isIdeQuickActionKind(relayTargetWin.agentKind) &&
+            relayTargetSiblings.length > 0 &&
+            !(task.chatTitle || requestedRelayChat)
+          ) {
+            await this.escalateUnboundSharedWindowChat(task, relayTargetWin, relayTargetSiblings);
+            return this.cloneTask(task);
+          } else {
+            const effectiveChatTitle = task.chatTitle ?? requestedRelayChat;
+            const effectiveChatPanel = task.chatPanel ?? requestedRelayPanel;
+            try {
+              const relayRes = await this.enqueueRelay(() =>
+                this.relay.relayToWindow(relayTargetWin.id, dir.relayInstruction!.message, {
+                  liveViewActive: false,
+                  actor: 'scheduler',
+                  mediaPaths: dir.relayInstruction!.mediaPaths,
+                  expectedProjectPath: task.projectPath,
+                  expectedApp: task.windowApp,
+                  chatTitle: effectiveChatTitle,
+                  chatPanel: effectiveChatPanel,
+                }),
+              );
+              if (relayRes.refused) {
+                relayedNote = `Refused relay to ${relayTargetWin.app}: ${relayRes.error || relayRes.reason || 'project/chat mismatch'}`;
+                this.appendActivity(task, {
+                  kind: 'error',
+                  summary: relayedNote,
+                  windowId: relayTargetWin.id,
+                  windowApp: relayTargetWin.app,
+                });
+              } else {
+                const boundChatNow = sanitizeBoundChatTitle(relayRes.selectedChat ?? effectiveChatTitle);
+                if (boundChatNow && !task.chatTitle) {
+                  task.chatTitle = boundChatNow;
+                }
+                const boundPanelNow = normalizeChatPanel(relayRes.panel ?? effectiveChatPanel);
+                if (boundPanelNow && !task.chatPanel) {
+                  task.chatPanel = boundPanelNow;
+                }
+                this.windowBusyOwner.set(relayTargetWin.id, { taskId: task.id, sinceMs: Date.now() });
+                if (projKey) this.projectBusyOwner.set(projKey, { taskId: task.id, sinceMs: Date.now() });
+                relayedNote = `Instructed ${relayTargetWin.app}${task.chatTitle ? ` [chat: "${task.chatTitle}"]` : ''}: "${dir.relayInstruction.message.slice(0, 140)}" (${relayRes.delivered ? 'confirmed' : 'sent'})`;
+                this.appendActivity(task, {
+                  kind: 'instructed_window',
+                  summary: relayedNote,
+                  detail: dir.relayInstruction.message,
+                  windowId: relayTargetWin.id,
+                  windowApp: relayTargetWin.app,
+                  screenshotUrl: relayRes.screenshotUrl,
+                });
+              }
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              relayedNote = `Could not instruct ${relayTargetWin.app}: ${errMsg}`;
+              this.appendActivity(task, {
+                kind: 'error',
+                summary: relayedNote,
+                windowId: relayTargetWin.id,
+                windowApp: relayTargetWin.app,
+              });
+            }
           }
         }
       }
@@ -2762,6 +3192,11 @@ export class TaskOrchestrator extends EventEmitter {
         parts.push(
           `window=${t.windowApp}${t.windowId ? `(${t.windowId})` : ''}${t.queuePosition ? ` [queue #${t.queuePosition}]` : ''}`,
         );
+      }
+      if (t.chatTitle) {
+        parts.push(`chat="${t.chatTitle}"${t.chatPanel ? `[${t.chatPanel}]` : ''}`);
+      } else if (t.queuePosition) {
+        parts.push('chat=UNBOUND');
       }
       if (t.currentBlocker) parts.push(`BLOCKER="${t.currentBlocker}"`);
       if (t.pendingQuestion) parts.push(`WAITING_QUESTION="${t.pendingQuestion.question}"`);

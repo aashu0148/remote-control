@@ -9,6 +9,7 @@ export * from './audit.js';
 export * from './debug-log.js';
 export * from './scripts-runner.js';
 export * from './window-context.js';
+export * from './repo-context.js';
 export * from './inventory.js';
 export * from './relay.js';
 export * from './media.js';

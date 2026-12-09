@@ -325,7 +325,15 @@ export const IdeActionResultSchema = z.object({
   historyVisible: z.boolean().optional(),
   chats: z.array(IdeChatItemSchema).optional(),
   selectedChat: z.string().optional(),
+  expectedChat: z.string().optional(),
+  actualChat: z.string().optional(),
+  availableChats: z.array(z.string()).optional(),
   delivered: z.boolean().optional(),
+  refused: z.boolean().optional(),
+  reason: z.string().optional(),
+  expectedRepo: z.string().optional(),
+  expectedApp: z.string().optional(),
+  actualProjectPath: z.string().nullable().optional(),
   alreadyDelivered: z.boolean().optional(),
   queued: z.boolean().optional(),
   messageCount: z.number().int().nonnegative().optional(),
@@ -622,6 +630,8 @@ export const AgentTaskSchema = z.object({
   windowId: z.string().optional(),
   windowApp: z.string().optional(),
   windowTitle: z.string().optional(),
+  chatTitle: z.string().optional(),
+  chatPanel: z.string().optional(),
   projectPath: z.string().optional(),
   queuePosition: z.number().int().min(1).optional(),
   isChecking: z.boolean().default(false),
@@ -833,12 +843,32 @@ export const TaskDeltaSchema = z.object({
 });
 export type TaskDelta = z.infer<typeof TaskDeltaSchema>;
 
+export const LatencyStatusSchema = z.enum(['good', 'elevated', 'slow']);
+export type LatencyStatus = z.infer<typeof LatencyStatusSchema>;
+
+export const LatencyBottleneckSchema = z.enum(['none', 'network', 'host', 'both']);
+export type LatencyBottleneck = z.infer<typeof LatencyBottleneckSchema>;
+
+export const TunnelLatencySchema = z.object({
+  active: z.boolean(),
+  tunnelClients: z.number().int().nonnegative(),
+  rttMs: z.number().int().nonnegative().nullable(),
+  networkMs: z.number().int().nonnegative().nullable(),
+  hostMs: z.number().int().nonnegative().nullable(),
+  status: LatencyStatusSchema.nullable(),
+  bottleneck: LatencyBottleneckSchema.nullable(),
+  measuredAt: z.string().nullable(),
+});
+export type TunnelLatency = z.infer<typeof TunnelLatencySchema>;
+
 export const WsEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('snapshot'), payload: z.object({
     control: ControlStatusSchema,
     health: HostHealthSchema,
     keepAwake: KeepAwakeStatusSchema.optional(),
     stt: SttStatusSchema.optional(),
+    viaTunnel: z.boolean().optional(),
+    latency: TunnelLatencySchema.optional(),
     windows: z.array(WindowEntrySchema),
     confirmations: z.array(ConfirmationRequestSchema),
     activeRuns: z.array(ChatRunStateSchema).optional(),
@@ -846,6 +876,10 @@ export const WsEventSchema = z.discriminatedUnion('type', [
     tasks: z.array(AgentTaskSchema).optional(),
     schedules: z.array(ScheduleItemSchema).optional(),
   }) }),
+  z.object({ type: z.literal('ping'), payload: z.object({
+    id: z.string(),
+  }) }),
+  z.object({ type: z.literal('latency'), payload: TunnelLatencySchema }),
   z.object({ type: z.literal('windows'), payload: z.array(WindowEntrySchema) }),
   z.object({ type: z.literal('health'), payload: HostHealthSchema }),
   z.object({ type: z.literal('control'), payload: ControlStatusSchema }),

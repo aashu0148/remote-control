@@ -34,6 +34,7 @@ import type {
   ScheduleItem,
   SttStatus,
   TaskDelta,
+  TunnelLatency,
   WindowEntry,
 } from './types';
 
@@ -61,6 +62,7 @@ export const App: React.FC = () => {
   const [reconnectSeq, setReconnectSeq] = useState(0);
   const [control, setControl] = useState<ControlStatus | null>(null);
   const [keepAwake, setKeepAwake] = useState<KeepAwakeStatus | null>(null);
+  const [tunnelLatency, setTunnelLatency] = useState<TunnelLatency | null>(null);
   const [stt, setStt] = useState<SttStatus | null>(null);
   const [health, setHealth] = useState<HostHealth | null>(null);
   const [windows, setWindows] = useState<WindowEntry[]>([]);
@@ -77,6 +79,7 @@ export const App: React.FC = () => {
   const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const viaTunnelRef = useRef<boolean>(false);
   const lastWsMessageAtRef = useRef<number>(0);
   const toastSeqRef = useRef<number>(0);
   const hasAnyPendingRef = useRef<boolean>(false);
@@ -256,6 +259,8 @@ export const App: React.FC = () => {
                 control: ControlStatus;
                 keepAwake?: KeepAwakeStatus;
                 stt?: SttStatus;
+                viaTunnel?: boolean;
+                latency?: TunnelLatency;
                 health: HostHealth;
                 windows: WindowEntry[];
                 confirmations: ConfirmationRequest[];
@@ -267,6 +272,12 @@ export const App: React.FC = () => {
               applyControl(p.control);
               if (p.keepAwake) setKeepAwake(p.keepAwake);
               if (p.stt) setStt(p.stt);
+              viaTunnelRef.current = Boolean(p.viaTunnel);
+              if (!p.viaTunnel) {
+                setTunnelLatency(null);
+              } else if (p.latency) {
+                setTunnelLatency(p.latency.active ? p.latency : null);
+              }
               setHealth(p.health);
               setWindows(p.windows);
               setConfirmations(p.confirmations);
@@ -280,6 +291,27 @@ export const App: React.FC = () => {
                 }
                 setActiveRunsByChannel(map);
               }
+              break;
+            }
+            case 'ping': {
+              const pingId = (msg.payload as { id?: string } | undefined)?.id;
+              if (pingId && ws.readyState === WebSocket.OPEN) {
+                const hidden = document.visibilityState === 'hidden';
+                try {
+                  ws.send(
+                    JSON.stringify(
+                      hidden ? { type: 'pong', id: pingId, hidden: true } : { type: 'pong', id: pingId },
+                    ),
+                  );
+                } catch {
+                  // ignore send failure on closing socket
+                }
+              }
+              break;
+            }
+            case 'latency': {
+              const lat = msg.payload as TunnelLatency;
+              setTunnelLatency(lat && lat.active ? lat : null);
               break;
             }
             case 'tasks':
@@ -381,7 +413,9 @@ export const App: React.FC = () => {
       };
 
       ws.onclose = () => {
+        viaTunnelRef.current = false;
         setConnected(false);
+        setTunnelLatency(null);
         if (!disposed) {
           timer = window.setTimeout(connect, retryMs);
           retryMs = Math.min(8000, Math.round(retryMs * 1.6));
@@ -406,6 +440,12 @@ export const App: React.FC = () => {
       } else if (ws.readyState === WebSocket.OPEN && lastWsMessageAtRef.current > 0 && staleMs > 25_000) {
         try {
           ws.close();
+        } catch {
+          // ignore
+        }
+      } else if (ws.readyState === WebSocket.OPEN && viaTunnelRef.current) {
+        try {
+          ws.send(JSON.stringify({ type: 'ping_request' }));
         } catch {
           // ignore
         }
@@ -698,6 +738,7 @@ export const App: React.FC = () => {
           health={health}
           control={control}
           keepAwake={keepAwake}
+          tunnelLatency={tunnelLatency}
           connected={connected}
           onToggleControl={() => void handleToggleControl()}
           onReconnect={() => setReconnectSeq((n) => n + 1)}
@@ -873,6 +914,7 @@ export const App: React.FC = () => {
             health={health}
             control={control}
             keepAwake={keepAwake}
+            tunnelLatency={tunnelLatency}
             stt={stt}
             onSttChanged={setStt}
             connected={connected}

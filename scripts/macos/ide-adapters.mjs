@@ -16,6 +16,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import {
+  appsMatch,
+  loadRepoHistory,
+  verifyWindowMatchesRepo,
+} from '../lib/repo-context.mjs';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -931,8 +936,55 @@ function cleanTabLabel(raw) {
     .trim();
 }
 
+const PLACEHOLDER_CHAT_TITLE_RE =
+  /^(?:untitled(?:[-\s]*\d+)?|new\s+(?:chat|session|conversation|thread|task)|claude(?:\s+code)?|codex|cursor|conductor|chat|copilot)$/i;
+
+export function isPlaceholderChatTitle(title) {
+  const clean = normalizeLabel(title);
+  return !clean || PLACEHOLDER_CHAT_TITLE_RE.test(clean);
+}
+
+export function chatTitlesMatch(expectedRaw, actualRaw) {
+  const expected = normalizeLabel(expectedRaw);
+  const actual = normalizeLabel(actualRaw);
+  if (!expected || !actual) return false;
+  if (expected.toLowerCase() === actual.toLowerCase()) return true;
+  if (isPlaceholderChatTitle(expected) || isPlaceholderChatTitle(actual)) return false;
+
+  const expTruncated = /(?:\.\.\.|…)+$/.test(expected);
+  const actTruncated = /(?:\.\.\.|…)+$/.test(actual);
+  const expBase = expected.replace(/(?:\.\.\.|…)+$/g, '').trim().toLowerCase();
+  const actBase = actual.replace(/(?:\.\.\.|…)+$/g, '').trim().toLowerCase();
+  if (!expBase || !actBase) return false;
+  if (expBase === actBase) return true;
+
+  if (actTruncated && actBase.length >= 6 && expBase.startsWith(actBase)) return true;
+  if (expTruncated && expBase.length >= 6 && actBase.startsWith(expBase)) return true;
+
+  const isBoundary = (longer, shorter) => {
+    if (!longer.startsWith(shorter)) return false;
+    if (longer.length === shorter.length) return true;
+    return !/[a-z0-9]/i.test(longer[shorter.length]);
+  };
+  const minLen = Math.min(expBase.length, actBase.length);
+  if (minLen >= 6) {
+    if (actBase.length > expBase.length && isBoundary(actBase, expBase)) return true;
+    if (expBase.length > actBase.length && isBoundary(expBase, actBase)) return true;
+  }
+  return false;
+}
+
 export function isUntitledClaudeTabLabel(title) {
   return UNTITLED_CLAUDE_TAB_RE.test(normalizeLabel(title));
+}
+
+function getCurrentActiveChatTitle(ui, adapter, activePanel) {
+  if (adapter?.id === 'vscode') {
+    const tabs = detectVscodeClaudeTabs(ui, activePanel);
+    const activeTab = tabs.find((t) => t.active) || null;
+    if (activeTab?.title) return activeTab.title;
+  }
+  return adapter?.getActiveChatTitle ? normalizeLabel(adapter.getActiveChatTitle(ui)) : '';
 }
 
 /**
@@ -1018,18 +1070,6 @@ export function detectVscodeClaudeTabs(ui, activePanel = 'claude') {
     els.some((e) => /\b(new session|session history|claude code)\b/i.test(elementAllText(e).join(' ')));
 
   const claudeTabs = hasClaudeContext ? rawTabs : rawTabs.filter((t) => t.mentionsClaude);
-
-  // If no tab explicitly reported selected/active, infer from windowTitle prefix ("<Tab Title> — <workspace>")
-  if (claudeTabs.length > 0 && !claudeTabs.some((t) => t.active) && ui?.windowTitle) {
-    const winPrefix = normalizeForMatch(String(ui.windowTitle).split(/\s+[—–-]\s+/)[0] || '').replace(/…$/, '');
-    if (winPrefix) {
-      const matched = claudeTabs.find((t) => {
-        const tn = normalizeForMatch(t.title);
-        return tn === winPrefix || tn.startsWith(winPrefix) || winPrefix.startsWith(tn);
-      });
-      if (matched) matched.active = true;
-    }
-  }
 
   return claudeTabs;
 }
@@ -2041,8 +2081,22 @@ export async function runIdeAction(params, injectedDeps) {
     mediaPaths = [],
     allowUntitledTab = false,
     newChat = false,
+    expectedRepo = '',
+    expectedProjectPath = '',
+    expectedApp = '',
+    windowProjectPath = '',
+    windowTitle = '',
+    documentPath = '',
+    allowProjectMismatch = false,
+    stewardHome = '',
   } = params;
   const allowUntitled = Boolean(allowUntitledTab || newChat);
+  const intendedRepo = String(expectedRepo || expectedProjectPath || '').trim();
+  const intendedApp = String(expectedApp || '').trim();
+  const enforceRepoGuard =
+    (action === 'send-message' || action === 'new-chat') &&
+    Boolean(intendedRepo || intendedApp) &&
+    !allowProjectMismatch;
 
   const adapter = resolveAdapter(agentKind, app, bundleId);
   if (!adapter) {
@@ -2106,7 +2160,7 @@ export async function runIdeAction(params, injectedDeps) {
         windowId,
         app,
         selectedChat: activeTitle || undefined,
-        ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
+        ...(claudeTabs.length > 0 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
         replyText: '',
         reason: hasRawChrome ? 'chrome_only_no_chat_content' : 'no_chat_content',
         error: hasRawChrome
@@ -2132,7 +2186,7 @@ export async function runIdeAction(params, injectedDeps) {
       windowId,
       app,
       selectedChat: activeTitle || undefined,
-      ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
+      ...(claudeTabs.length > 0 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
       agentStatus: activity.status,
       agentWorking: activity.working,
       replyText: chat.text,
@@ -2140,6 +2194,75 @@ export async function runIdeAction(params, injectedDeps) {
         ? `Active chat: ${activeTitle} (agent ${activity.status})`
         : `Read latest window output (agent ${activity.status})`,
     };
+  }
+
+  // Pre-focus repo/app mismatch guard: NEVER steal focus, open a chat, or send into the wrong app or folder!
+  let preVerifiedRepoCheck = null;
+  if (enforceRepoGuard) {
+    if (intendedApp && !appsMatch(intendedApp, app)) {
+      return {
+        ok: false,
+        verified: false,
+        refused: true,
+        ...(action === 'send-message' ? { delivered: false } : {}),
+        action,
+        adapter: adapter.id,
+        windowId,
+        app,
+        reason: 'wrong_app',
+        expectedApp: intendedApp,
+        actualApp: app,
+        expectedRepo: intendedRepo || undefined,
+        error:
+          `Refused ${action}: target window is in "${app}", not "${intendedApp}"` +
+          `${intendedRepo ? ` (intended repo: ${intendedRepo})` : ''}. ` +
+          `Open "${intendedApp}" on the target repo first, or pass allowProjectMismatch: true to override.`,
+      };
+    }
+
+    if (intendedRepo && (windowProjectPath || documentPath || typeof deps.resolveWorkspace === 'function')) {
+      const history = loadRepoHistory({ stewardHome: stewardHome || undefined });
+      const resolvedWs =
+        typeof deps.resolveWorkspace === 'function'
+          ? await deps.resolveWorkspace({ id: windowId, app, pid, title: windowTitle, projectPath: windowProjectPath, documentPath })
+          : null;
+      const winForCheck = {
+        id: windowId,
+        app,
+        pid,
+        title: windowTitle,
+        projectPath: resolvedWs?.projectPath || windowProjectPath || undefined,
+        documentPath: documentPath || undefined,
+      };
+      const preCheck = await verifyWindowMatchesRepo(
+        winForCheck,
+        { expectedRepo: intendedRepo, expectedApp: intendedApp, allowProjectMismatch },
+        {
+          knownProjects: history.knownProjects,
+          candidatePaths: [intendedRepo],
+          skipDiskInspection: Boolean(injectedDeps),
+        },
+      );
+      if (!preCheck.ok) {
+        return {
+          ok: false,
+          verified: false,
+          refused: true,
+          ...(action === 'send-message' ? { delivered: false } : {}),
+          action,
+          adapter: adapter.id,
+          windowId,
+          app,
+          reason: preCheck.reason,
+          expectedRepo: preCheck.expectedRepo,
+          expectedApp: preCheck.expectedApp,
+          actualApp: app,
+          actualProjectPath: preCheck.actualProjectPath,
+          error: preCheck.detail,
+        };
+      }
+      preVerifiedRepoCheck = preCheck;
+    }
   }
 
   // Step 1: Focus exact target window & strictly verify focus + Space!
@@ -2186,6 +2309,48 @@ export async function runIdeAction(params, injectedDeps) {
       focus,
       error: `Accessibility permission is required to operate ${adapter.displayName}. Grant Accessibility access to Steward in System Settings → Privacy & Security → Accessibility.`,
     };
+  }
+
+  // Post-inspect repo guard (when workspace folder wasn't pre-supplied and we now have live beforeUi.windowTitle)
+  if (enforceRepoGuard && intendedRepo && !preVerifiedRepoCheck) {
+    const history = loadRepoHistory({ stewardHome: stewardHome || undefined });
+    const postCheck = await verifyWindowMatchesRepo(
+      {
+        id: windowId,
+        app,
+        pid,
+        title: beforeUi.windowTitle || windowTitle || '',
+        projectPath: windowProjectPath || undefined,
+        documentPath: documentPath || undefined,
+      },
+      { expectedRepo: intendedRepo, expectedApp: intendedApp, allowProjectMismatch },
+      {
+        knownProjects: history.knownProjects,
+        candidatePaths: [intendedRepo],
+        windowTitle: beforeUi.windowTitle || windowTitle || '',
+        skipDiskInspection: Boolean(injectedDeps),
+      },
+    );
+    if (!postCheck.ok) {
+      return {
+        ok: false,
+        verified: false,
+        refused: true,
+        ...(action === 'send-message' ? { delivered: false } : {}),
+        action,
+        adapter: adapter.id,
+        windowId,
+        app,
+        reason: postCheck.reason,
+        expectedRepo: postCheck.expectedRepo,
+        expectedApp: postCheck.expectedApp,
+        actualApp: app,
+        actualProjectPath: postCheck.actualProjectPath,
+        focus,
+        error: postCheck.detail,
+      };
+    }
+    preVerifiedRepoCheck = postCheck;
   }
 
   const activePanel = adapter.detectPanel ? adapter.detectPanel(beforeUi, requestedPanel) : undefined;
@@ -2249,7 +2414,7 @@ export async function runIdeAction(params, injectedDeps) {
 
   // === ACTION: NEW CHAT ===
   if (action === 'new-chat') {
-    const beforeTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(beforeUi) : '';
+    const beforeTitle = getCurrentActiveChatTitle(beforeUi, adapter, activePanel);
     const beforeRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
     const beforeComposer = findChatComposerElement(beforeUi, adapter.composerLabels);
     const beforeChat = extractChatContent(beforeRead.text || '', beforeUi, adapter, {
@@ -2368,6 +2533,7 @@ export async function runIdeAction(params, injectedDeps) {
       };
     }
 
+    const finalNewChatTitle = getCurrentActiveChatTitle(afterUi, adapter, activePanel);
     return {
       ok: true,
       verified: true,
@@ -2376,6 +2542,7 @@ export async function runIdeAction(params, injectedDeps) {
       panel: activePanel,
       windowId,
       app,
+      selectedChat: finalNewChatTitle || undefined,
       buttonClicked: clickRes.label || 'New Chat',
       method: clickRes.method,
       detail: check.titleChanged
@@ -2517,8 +2684,106 @@ export async function runIdeAction(params, injectedDeps) {
       };
     }
 
-    const beforeTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(beforeUi) : '';
+    const beforeTitle = getCurrentActiveChatTitle(beforeUi, adapter, activePanel);
     const beforeRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
+
+    // 1. If the target chat is ALREADY active, verify and return immediately without extra clicks!
+    if (wantedTitle && beforeTitle && chatTitlesMatch(wantedTitle, beforeTitle)) {
+      return {
+        ok: true,
+        verified: true,
+        action,
+        adapter: adapter.id,
+        panel: activePanel,
+        windowId,
+        app,
+        selectedChat: beforeTitle,
+        method: 'already_active',
+        replyText: beforeRead.text || '',
+        detail: `${adapter.displayName} is already on "${beforeTitle}"`,
+        focus,
+      };
+    }
+
+    // 2. For VS Code with open Claude tabs, switch directly via the tab strip before falling back to history!
+    const openClaudeTabs = adapter.id === 'vscode' ? detectVscodeClaudeTabs(beforeUi, activePanel) : [];
+    if (wantedTitle && openClaudeTabs.length > 0) {
+      const matchedTab =
+        openClaudeTabs.find((t) => t.title.toLowerCase() === wantedTitle.toLowerCase()) ||
+        openClaudeTabs.find((t) => chatTitlesMatch(wantedTitle, t.title));
+      if (matchedTab) {
+        if (matchedTab.active) {
+          return {
+            ok: true,
+            verified: true,
+            action,
+            adapter: adapter.id,
+            panel: activePanel,
+            windowId,
+            app,
+            selectedChat: matchedTab.title,
+            availableChats: openClaudeTabs.map((t) => t.title),
+            method: 'already_active',
+            replyText: beforeRead.text || '',
+            detail: `${adapter.displayName} is already on "${matchedTab.title}"`,
+            focus,
+          };
+        }
+        const preTabRefusal = await assertFocusBeforeInput(`switching to Claude tab "${matchedTab.title}"`);
+        if (preTabRefusal) return preTabRefusal;
+        const safeTabX = matchedTab.x + Math.min(matchedTab.width * 0.35, Math.max(16, matchedTab.width - 34));
+        const safeTabY = matchedTab.y + matchedTab.height * 0.5;
+        const tabClickRes = await deps.mouseClick(safeTabX, safeTabY, inputTarget);
+        if (tabClickRes?.refused || tabClickRes?.clicked === false) {
+          return makeRefusal(
+            `switching to Claude tab "${matchedTab.title}"`,
+            tabClickRes?.error || `Refused clicking Claude tab "${matchedTab.title}" in ${app}.`,
+          );
+        }
+        await deps.sleep(350);
+        const postFocus = await deps.verifyFocus(pid, windowId).catch(() => focus);
+        const afterUi = await deps.inspectUI(pid, windowId, true).catch(() => ({ elements: [] }));
+        const afterTitle = getCurrentActiveChatTitle(afterUi, adapter, activePanel);
+        const afterRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
+        const focusOk = postFocus?.verified !== false && postFocus?.focused !== false;
+        const matchedAfter = Boolean(afterTitle && chatTitlesMatch(wantedTitle, afterTitle));
+        if (!focusOk || !matchedAfter) {
+          return {
+            ok: false,
+            verified: false,
+            refused: true,
+            reason: 'tab_switch_failed',
+            action,
+            adapter: adapter.id,
+            panel: activePanel,
+            windowId,
+            app,
+            expectedChat: wantedTitle,
+            actualChat: afterTitle || beforeTitle || undefined,
+            selectedChat: afterTitle || beforeTitle || undefined,
+            availableChats: openClaudeTabs.map((t) => t.title),
+            focus: postFocus,
+            error: `Clicked Claude tab "${matchedTab.title}" in ${app}, but active chat is "${afterTitle || beforeTitle || 'unknown'}" (expected "${wantedTitle}").`,
+          };
+        }
+        return {
+          ok: true,
+          verified: true,
+          action,
+          adapter: adapter.id,
+          panel: activePanel,
+          windowId,
+          app,
+          selectedChat: afterTitle,
+          availableChats: openClaudeTabs.map((t) => t.title),
+          buttonClicked: matchedTab.title,
+          method: 'tab_click',
+          replyText: afterRead.text || '',
+          detail: `Switched ${adapter.displayName} to "${afterTitle}"`,
+          focus: postFocus,
+        };
+      }
+    }
 
     // Determine whether the history list/sidebar/popover is ALREADY open in beforeUi.
     // Never mistake the active chat's top header/rename title button (yRatio < 0.14) for a history list item!
@@ -2547,12 +2812,8 @@ export async function runIdeAction(params, injectedDeps) {
       if (wantedTitle) {
         const exact = items.find((c) => c.title.toLowerCase() === wantedTitle.toLowerCase());
         if (exact) return exact;
-        const partial = items.find(
-          (c) =>
-            c.title.toLowerCase().includes(wantedTitle.toLowerCase()) ||
-            wantedTitle.toLowerCase().includes(c.title.toLowerCase()),
-        );
-        if (partial) return partial;
+        const matched = items.find((c) => chatTitlesMatch(wantedTitle, c.title));
+        if (matched) return matched;
       }
       if (wantedIdx >= 0 && wantedIdx < items.length) return items[wantedIdx];
       return null;
@@ -2625,14 +2886,23 @@ export async function runIdeAction(params, injectedDeps) {
     }
 
     if (!clickRes.clicked) {
+      const avail = Array.from(
+        new Set([...openClaudeTabs.map((t) => t.title), ...currentItems.map((c) => c.title)].filter(Boolean)),
+      );
       return {
         ok: false,
         verified: false,
+        refused: true,
+        reason: 'requested_chat_not_found',
         action,
         adapter: adapter.id,
         panel: activePanel,
         windowId,
         app,
+        expectedChat: wantedTitle || undefined,
+        actualChat: beforeTitle || undefined,
+        selectedChat: beforeTitle || undefined,
+        ...(avail.length > 0 ? { availableChats: avail } : {}),
         focus,
         error: `Could not locate chat "${wantedTitle || `#${wantedIdx + 1}`}" inside ${adapter.displayName}'s history list.`,
       };
@@ -2641,24 +2911,33 @@ export async function runIdeAction(params, injectedDeps) {
     await deps.sleep(600);
     let postFocus = await deps.verifyFocus(pid, windowId).catch(() => focus);
     let afterUi = await deps.inspectUI(pid, windowId, true).catch(() => ({ elements: [] }));
-    let afterTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(afterUi) : '';
+    let afterTitle = getCurrentActiveChatTitle(afterUi, adapter, activePanel);
     let afterRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
 
     const chosenLabel = targetItem?.title || wantedTitle || clickRes.label || 'selected chat';
     const checkSwitched = () => {
       const focusOk = postFocus?.verified !== false && postFocus?.focused !== false;
-      const chosenPrefix = chosenLabel.toLowerCase().slice(0, 18);
-      const titleMatchesChosen =
-        Boolean(afterTitle) &&
-        (afterTitle.toLowerCase().includes(chosenPrefix) ||
-          chosenLabel.toLowerCase().includes(afterTitle.toLowerCase().slice(0, 18)));
+      const expectedCheck = wantedTitle || chosenLabel;
+      const titleMatchesChosen = Boolean(afterTitle && chatTitlesMatch(expectedCheck, afterTitle));
       const titleChanged = Boolean(afterTitle && afterTitle !== beforeTitle);
       const beforeNorm = (beforeRead.text || '').trim();
       const afterNorm = (afterRead.text || '').trim();
       const textChanged = Boolean(afterNorm && afterNorm !== beforeNorm);
+      if (wantedTitle) {
+        // Strict verification: if active title is observable, it MUST match wantedTitle!
+        if (afterTitle) {
+          return { focusOk, verified: focusOk && titleMatchesChosen, mismatch: !titleMatchesChosen };
+        }
+        return {
+          focusOk,
+          verified: focusOk && Boolean(targetItem && chatTitlesMatch(wantedTitle, targetItem.title) && textChanged),
+          mismatch: false,
+        };
+      }
       return {
         focusOk,
         verified: focusOk && (titleMatchesChosen || titleChanged || textChanged),
+        mismatch: false,
       };
     };
 
@@ -2671,7 +2950,7 @@ export async function runIdeAction(params, injectedDeps) {
         await deps.sleep(650);
         postFocus = await deps.verifyFocus(pid, windowId).catch(() => focus);
         afterUi = await deps.inspectUI(pid, windowId, true).catch(() => afterUi);
-        afterTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(afterUi) : '';
+        afterTitle = getCurrentActiveChatTitle(afterUi, adapter, activePanel);
         afterRead = await deps.readText(pid, app, windowId).catch(() => afterRead);
         sw = checkSwitched();
       }
@@ -2694,7 +2973,7 @@ export async function runIdeAction(params, injectedDeps) {
             .catch(() => undefined);
           await deps.sleep(350);
           afterUi = await deps.inspectUI(pid, windowId, true).catch(() => afterUi);
-          afterTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(afterUi) : '';
+          afterTitle = getCurrentActiveChatTitle(afterUi, adapter, activePanel);
           afterRead = await deps.readText(pid, app, windowId).catch(() => afterRead);
           sw = checkSwitched();
         }
@@ -2705,14 +2984,20 @@ export async function runIdeAction(params, injectedDeps) {
       return {
         ok: false,
         verified: false,
+        refused: true,
+        reason: sw.mismatch ? 'chat_mismatch' : 'chat_switch_failed',
         action,
         adapter: adapter.id,
         panel: activePanel,
         windowId,
         app,
-        selectedChat: chosenLabel,
+        expectedChat: wantedTitle || chosenLabel,
+        actualChat: afterTitle || beforeTitle || undefined,
+        selectedChat: afterTitle || beforeTitle || undefined,
         focus: postFocus,
-        error: `Clicked "${chosenLabel}" in ${adapter.displayName}, but could not verify that the chat switched.`,
+        error: sw.mismatch
+          ? `Clicked "${chosenLabel}" in ${adapter.displayName}, but active chat is "${afterTitle}" (expected "${wantedTitle || chosenLabel}").`
+          : `Clicked "${chosenLabel}" in ${adapter.displayName}, but could not verify that the chat switched.`,
       };
     }
 
@@ -2790,18 +3075,10 @@ export async function runIdeAction(params, injectedDeps) {
       const refreshedUi = await deps.inspectUI(pid, windowId, true).catch(() => beforeUi);
       const refreshedTabs = detectVscodeClaudeTabs(refreshedUi, activePanel);
       const refreshedActive = refreshedTabs.find((t) => t.active) || null;
-      const targetNorm = normalizeForMatch(targetTab.title);
-      const headerTitle = normalizeForMatch(adapter.getActiveChatTitle ? adapter.getActiveChatTitle(refreshedUi) : '');
-      const winPrefix = normalizeForMatch(String(refreshedUi?.windowTitle || '').split(/\s+[—–-]\s+/)[0] || '').replace(
-        /…$/,
-        '',
-      );
-      const matchesTarget = (candidate) =>
-        Boolean(candidate) && (candidate === targetNorm || candidate.includes(targetNorm) || targetNorm.includes(candidate));
+      const headerTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(refreshedUi) : '';
       const switched = Boolean(
-        (refreshedActive && matchesTarget(normalizeForMatch(refreshedActive.title))) ||
-          matchesTarget(headerTitle) ||
-          matchesTarget(winPrefix),
+        (refreshedActive && chatTitlesMatch(targetTab.title, refreshedActive.title)) ||
+          (headerTitle && chatTitlesMatch(targetTab.title, headerTitle)),
       );
       if (switched) {
         beforeUi = refreshedUi;
@@ -2818,21 +3095,23 @@ export async function runIdeAction(params, injectedDeps) {
 
     if (adapter.id === 'vscode' && claudeTabs.length > 0) {
       if (requestedChatTitle) {
-        const reqLower = requestedChatTitle.toLowerCase();
         const matchedTab =
-          claudeTabs.find((t) => t.title.toLowerCase() === reqLower) ||
-          claudeTabs.find((t) => t.title.toLowerCase().includes(reqLower) || reqLower.includes(t.title.toLowerCase()));
+          claudeTabs.find((t) => t.title.toLowerCase() === requestedChatTitle.toLowerCase()) ||
+          claudeTabs.find((t) => chatTitlesMatch(requestedChatTitle, t.title));
         if (!matchedTab) {
           return {
             ok: false,
             verified: false,
             delivered: false,
+            refused: true,
             action,
             adapter: adapter.id,
             panel: activePanel,
             windowId,
             app,
             reason: 'requested_chat_not_found',
+            expectedChat: requestedChatTitle,
+            actualChat: activeTab?.title || undefined,
             selectedChat: activeTab?.title || undefined,
             availableChats: claudeTabs.map((t) => t.title),
             focus,
@@ -2848,12 +3127,15 @@ export async function runIdeAction(params, injectedDeps) {
               ok: false,
               verified: false,
               delivered: false,
+              refused: true,
               action,
               adapter: adapter.id,
               panel: activePanel,
               windowId,
               app,
               reason: 'tab_switch_failed',
+              expectedChat: requestedChatTitle,
+              actualChat: prevTitle || undefined,
               selectedChat: prevTitle || undefined,
               availableChats: claudeTabs.map((t) => t.title),
               focus,
@@ -2873,6 +3155,7 @@ export async function runIdeAction(params, injectedDeps) {
               ok: false,
               verified: false,
               delivered: false,
+              refused: true,
               action,
               adapter: adapter.id,
               panel: activePanel,
@@ -2891,6 +3174,7 @@ export async function runIdeAction(params, injectedDeps) {
             ok: false,
             verified: false,
             delivered: false,
+            refused: true,
             action,
             adapter: adapter.id,
             panel: activePanel,
@@ -2904,14 +3188,86 @@ export async function runIdeAction(params, injectedDeps) {
           };
         }
       }
+    } else if (requestedChatTitle) {
+      // Non-tab chat switching (Antigravity, Cursor, Conductor, Claude, Codex, or VS Code session history):
+      // switch-chat first and verify active chat title matches before touching the composer!
+      const currentActiveTitle = getCurrentActiveChatTitle(beforeUi, adapter, activePanel);
+      if (!chatTitlesMatch(requestedChatTitle, currentActiveTitle)) {
+        const switchRes = await runIdeAction(
+          {
+            action: 'switch-chat',
+            agentKind,
+            pid,
+            app,
+            windowId,
+            bundleId,
+            panel: activePanel,
+            chatTitle: requestedChatTitle,
+            allowProjectMismatch: true,
+          },
+          deps,
+        );
+        const switchedOk = Boolean(
+          switchRes?.ok &&
+            switchRes?.verified &&
+            switchRes?.selectedChat &&
+            chatTitlesMatch(requestedChatTitle, switchRes.selectedChat),
+        );
+        if (!switchedOk) {
+          return {
+            ok: false,
+            verified: false,
+            delivered: false,
+            refused: true,
+            action,
+            adapter: adapter.id,
+            panel: activePanel,
+            windowId,
+            app,
+            reason: switchRes?.reason || 'chat_mismatch',
+            expectedChat: requestedChatTitle,
+            actualChat: switchRes?.actualChat || switchRes?.selectedChat || currentActiveTitle || undefined,
+            selectedChat: switchRes?.actualChat || switchRes?.selectedChat || currentActiveTitle || undefined,
+            ...(switchRes?.availableChats ? { availableChats: switchRes.availableChats } : {}),
+            focus: switchRes?.focus || focus,
+            error:
+              switchRes?.error ||
+              `Refused to send: active chat "${switchRes?.actualChat || currentActiveTitle || 'unknown'}" in ${app} does not match requested chat "${requestedChatTitle}".`,
+          };
+        }
+        switchedFromTab = currentActiveTitle || '';
+        beforeUi = await deps.inspectUI(pid, windowId, true).catch(() => beforeUi);
+        beforeRead = await deps.readText(pid, app, windowId).catch(() => ({ text: '' }));
+        initialComposer = findChatComposerElement(beforeUi, adapter.composerLabels);
+        beforeChat = extractChatContent(beforeRead.text || '', beforeUi, adapter, {
+          excludeComposerValue: initialComposer?.value,
+        });
+      }
     }
 
-    const selectedChatLabel =
-      activeTab?.title ||
-      (adapter.getActiveChatTitle ? adapter.getActiveChatTitle(beforeUi) : '') ||
-      (adapter.id === 'vscode' && beforeUi?.windowTitle
-        ? String(beforeUi.windowTitle).split(/\s+[—–-]\s+/)[0].trim()
-        : '');
+    const selectedChatLabel = getCurrentActiveChatTitle(beforeUi, adapter, activePanel);
+
+    // Final defense-in-depth active chat verification before touching composer or typing
+    if (requestedChatTitle && (!selectedChatLabel || !chatTitlesMatch(requestedChatTitle, selectedChatLabel))) {
+      return {
+        ok: false,
+        verified: false,
+        delivered: false,
+        refused: true,
+        action,
+        adapter: adapter.id,
+        panel: activePanel,
+        windowId,
+        app,
+        reason: 'chat_mismatch',
+        expectedChat: requestedChatTitle,
+        actualChat: selectedChatLabel || undefined,
+        selectedChat: selectedChatLabel || undefined,
+        ...(claudeTabs.length > 0 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
+        focus,
+        error: `Refused to send: active chat "${selectedChatLabel || 'unknown'}" in ${app} does not match requested chat "${requestedChatTitle}".`,
+      };
+    }
 
     const chatDetailSuffix = selectedChatLabel
       ? ` (chat: "${selectedChatLabel}"${switchedFromTab ? `, switched from "${switchedFromTab}"` : ''})`
@@ -3307,6 +3663,12 @@ export async function runIdeAction(params, injectedDeps) {
           ? `warning: seen ${deliveryCheck.messageCount}x in chat`
           : `seen ${deliveryCheck.messageCount}x in chat`;
 
+    const postSendChatLabel = getCurrentActiveChatTitle(finalUi, adapter, activePanel);
+    const finalSelectedChatLabel =
+      postSendChatLabel && (!isPlaceholderChatTitle(postSendChatLabel) || !selectedChatLabel)
+        ? postSendChatLabel
+        : selectedChatLabel;
+
     return {
       ok: true,
       verified: true,
@@ -3318,7 +3680,7 @@ export async function runIdeAction(params, injectedDeps) {
       delivered: true,
       ...(isQueuedOnly ? { queued: true } : {}),
       ...(focusLostAfterSend ? { focusLostAfterSend: true } : {}),
-      selectedChat: selectedChatLabel || undefined,
+      selectedChat: finalSelectedChatLabel || undefined,
       ...(switchedFromTab ? { switchedFromTab } : {}),
       ...(claudeTabs.length > 1 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
       buttonClicked: sendButtonUsed || undefined,

@@ -254,6 +254,19 @@ describe('Autonomous Task Ownership, Multi-Window Orchestration & Interactive Co
     });
 
     const relayedMessages: Array<{ windowId: string; message: string }> = [];
+    vi.spyOn(host.relay, 'runIdeQuickAction').mockImplementation(async (windowId, params) => {
+      const win = mockWindows.find((w) => w.id === windowId);
+      return {
+        ok: true,
+        verified: true,
+        action: params.action,
+        adapter: win?.agentKind ?? 'cursor',
+        panel: params.panel,
+        windowId,
+        app: win?.app ?? 'Cursor',
+        selectedChat: params.chatTitle,
+      };
+    });
     vi.spyOn(host.relay, 'relayToWindow').mockImplementation(async (windowId, message) => {
       relayedMessages.push({ windowId, message });
       // Mark window as actively working once relayed
@@ -336,10 +349,11 @@ describe('Autonomous Task Ownership, Multi-Window Orchestration & Interactive Co
       },
     });
 
-    // Create 2 tasks on SAME window (Cursor mac-101) + 1 task on DIFFERENT window (Antigravity mac-202)
+    // Create 2 tasks on SAME window (Cursor mac-101), each with its own bound chat + 1 task on DIFFERENT window (Antigravity mac-202)
     const t1 = await host.tasks.createTask({
       title: 'Game combat loop',
       windowId: 'mac-101',
+      chatTitle: 'Game combat loop',
       priority: 'high',
       milestones: ['Core loop', 'Damage tests'],
       schedule: { mode: 'interval', intervalMinutes: 10 },
@@ -347,6 +361,7 @@ describe('Autonomous Task Ownership, Multi-Window Orchestration & Interactive Co
     const t2 = await host.tasks.createTask({
       title: 'Game sound effects',
       windowId: 'mac-101',
+      chatTitle: 'Game sound effects',
       priority: 'normal',
       schedule: { mode: 'interval', intervalMinutes: 10 },
     });

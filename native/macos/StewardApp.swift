@@ -122,6 +122,21 @@ struct KeepAwakeStatusDTO: Codable {
     let lastError: String?
 }
 
+struct TunnelLatencyDTO: Codable, Equatable {
+    let active: Bool
+    let tunnelClients: Int
+    let rttMs: Int?
+    let networkMs: Int?
+    let hostMs: Int?
+    let status: String?
+    let bottleneck: String?
+    let measuredAt: String?
+
+    var isDisplayable: Bool {
+        active && tunnelClients > 0 && rttMs != nil && networkMs != nil && hostMs != nil
+    }
+}
+
 struct SttConfigDTO: Codable {
     let enabled: Bool?
     let activeModelId: String?
@@ -181,6 +196,7 @@ struct StewardConfigDTO: Codable {
 struct DashboardResponseDTO: Codable {
     let control: ControlStatusDTO
     let keepAwake: KeepAwakeStatusDTO?
+    let tunnelLatency: TunnelLatencyDTO?
     let stt: SttStatusDTO?
     let health: HostHealthDTO
     let windows: [WindowEntryDTO]
@@ -289,6 +305,7 @@ final class StewardStore: ObservableObject {
     @Published var selectedTab: SidebarTab = .dashboard
     @Published var control: ControlStatusDTO?
     @Published var keepAwake: KeepAwakeStatusDTO?
+    @Published var tunnelLatency: TunnelLatencyDTO?
     @Published var stt: SttStatusDTO?
     @Published var sttBusy: Bool = false
     @Published var health: HostHealthDTO?
@@ -727,6 +744,7 @@ final class StewardStore: ObservableObject {
         let p = launchNode(scriptRelPath: hostEntryRelPath, logFileName: "host.log") { [weak self] code in
             guard let self = self, !self.isQuitting else { return }
             self.hostRunning = false
+            self.tunnelLatency = nil
             // Only treat exit 0 as an intentional remote Quit if the host actually ran (> 2s).
             if code == 0 && Date().timeIntervalSince(startedAt) > 2.0 {
                 self.isQuitting = true
@@ -757,6 +775,7 @@ final class StewardStore: ObservableObject {
                 let prevKaMode = self.keepAwake?.mode
                 self.control = decoded.control
                 self.keepAwake = decoded.keepAwake
+                self.tunnelLatency = decoded.tunnelLatency
                 if let sttStatus = decoded.stt {
                     self.stt = sttStatus
                 }
@@ -1285,6 +1304,7 @@ final class StewardStore: ObservableObject {
                     self.cloudflareProcess = nil
                     self.cloudflareRunning = false
                     self.cloudflareConnected = false
+                    self.tunnelLatency = nil
                     self.cloudflareBusy = false
                     self.syncTunnelStateToHost()
                     if self.cloudflareSubMode == "named" &&
@@ -1384,6 +1404,7 @@ final class StewardStore: ObservableObject {
         cloudflareProcess = nil
         cloudflareRunning = false
         cloudflareConnected = false
+        tunnelLatency = nil
         cloudflareBusy = false
         cloudflareQuickUrl = nil
         cloudflareMessage = nil
@@ -1894,6 +1915,86 @@ struct StatusPill: View {
     }
 }
 
+private func tunnelPingTint(status: String?, neutral: Color) -> Color {
+    switch status {
+    case "slow": return .red
+    case "elevated": return .orange
+    default: return neutral
+    }
+}
+
+struct TunnelPingInlineView: View {
+    let latency: TunnelLatencyDTO
+
+    var body: some View {
+        if latency.isDisplayable,
+           let rtt = latency.rttMs,
+           let net = latency.networkMs,
+           let host = latency.hostMs {
+            let isBad = latency.status == "elevated" || latency.status == "slow"
+            let alertColor = tunnelPingTint(status: latency.status, neutral: .white.opacity(0.56))
+            let netSlow = isBad && (latency.bottleneck == "network" || latency.bottleneck == "both")
+            let hostSlow = isBad && (latency.bottleneck == "host" || latency.bottleneck == "both")
+            HStack(spacing: 5) {
+                Text("\(rtt)ms")
+                    .font(.system(size: 11.5, weight: isBad ? .semibold : .medium, design: .monospaced))
+                    .foregroundColor(alertColor)
+                Text("·")
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.24))
+                HStack(spacing: 4) {
+                    Text("net \(net)")
+                        .foregroundColor(netSlow ? alertColor : .white.opacity(0.38))
+                    Text("host \(host)")
+                        .foregroundColor(hostSlow ? alertColor : .white.opacity(0.38))
+                }
+                .font(.system(size: 11, design: .monospaced))
+            }
+            .help("Phone ↔ Mac round trip: \(rtt)ms (Tunnel/network \(net)ms · Mac host \(host)ms)")
+        }
+    }
+}
+
+struct TunnelPingSidebarRow: View {
+    let latency: TunnelLatencyDTO
+
+    var body: some View {
+        if latency.isDisplayable,
+           let rtt = latency.rttMs,
+           let net = latency.networkMs,
+           let host = latency.hostMs {
+            let isBad = latency.status == "elevated" || latency.status == "slow"
+            let alertColor = tunnelPingTint(status: latency.status, neutral: .white.opacity(0.45))
+            let dotColor = tunnelPingTint(status: latency.status, neutral: .white.opacity(0.32))
+            let netSlow = isBad && (latency.bottleneck == "network" || latency.bottleneck == "both")
+            let hostSlow = isBad && (latency.bottleneck == "host" || latency.bottleneck == "both")
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Circle().fill(dotColor).frame(width: 6, height: 6)
+                    Text("Phone Ping")
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.55))
+                    Spacer()
+                    Text("\(rtt)ms")
+                        .font(.system(size: 11, weight: isBad ? .semibold : .regular, design: .monospaced))
+                        .foregroundColor(alertColor)
+                }
+                HStack(spacing: 4) {
+                    Text("net \(net)ms")
+                        .foregroundColor(netSlow ? alertColor : .white.opacity(0.34))
+                    Text("·")
+                        .foregroundColor(.white.opacity(0.22))
+                    Text("host \(host)ms")
+                        .foregroundColor(hostSlow ? alertColor : .white.opacity(0.34))
+                }
+                .font(.system(size: 10, design: .monospaced))
+                .padding(.leading, 12)
+            }
+            .help("Phone ↔ Mac round trip: \(rtt)ms (Tunnel/network \(net)ms · Mac host \(host)ms)")
+        }
+    }
+}
+
 // MARK: - Top Nudge Banners (Claude CLI Issue + Missing Permissions)
 
 struct TopNudgesView: View {
@@ -2134,6 +2235,9 @@ struct DashboardView: View {
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(.white)
                             Spacer()
+                            if let lat = store.tunnelLatency, lat.isDisplayable {
+                                TunnelPingInlineView(latency: lat)
+                            }
                             StatusPill(
                                 text: store.cloudflareConnected ? "Connected" : store.cloudflareRunning ? "Connecting…" : "Off",
                                 color: store.cloudflareConnected ? Theme.accent : store.cloudflareRunning ? .orange : .gray
@@ -3295,6 +3399,10 @@ struct MainContentView: View {
                         Spacer()
                         Text(store.watchdogRunning ? "Running" : "Starting").font(.system(size: 11)).foregroundColor(.white.opacity(0.4))
                     }
+                    if let lat = store.tunnelLatency, lat.isDisplayable {
+                        TunnelPingSidebarRow(latency: lat)
+                            .padding(.top, 2)
+                    }
                 }
                 .padding(16)
                 .background(Color.white.opacity(0.03))
@@ -3749,7 +3857,13 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
             menuKeepAwakeItem.title = "☾ Keep-Awake: Standby"
         }
 
-        menuTunnelItem.title = store.cloudflareConnected ? "✓ Cloudflare Tunnel: ON" : store.cloudflareRunning ? "Cloudflare Tunnel: Connecting…" : "Cloudflare Tunnel: OFF"
+        let pingSuffix: String = {
+            if let lat = store.tunnelLatency, lat.isDisplayable, let rtt = lat.rttMs {
+                return " · \(rtt)ms"
+            }
+            return ""
+        }()
+        menuTunnelItem.title = store.cloudflareConnected ? "✓ Cloudflare Tunnel: ON\(pingSuffix)" : store.cloudflareRunning ? "Cloudflare Tunnel: Connecting…" : "Cloudflare Tunnel: OFF"
         if !store.pairingCode.isEmpty {
             menuPairItem.title = "Copy Pairing Code (\(store.pairingCode))"
         }

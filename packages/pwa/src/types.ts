@@ -6,6 +6,19 @@ export type ThermalState = 'nominal' | 'fair' | 'serious' | 'critical' | 'unknow
 export type KeepAwakeMode = 'off' | 'idle_only' | 'full' | 'safety_released';
 export type KeepAwakeWhen = 'tunnel' | 'always' | 'control';
 export type KeepAwakeSafetyReason = 'low_battery' | 'thermal_lid_closed' | 'thermal_critical';
+export type LatencyStatus = 'good' | 'elevated' | 'slow';
+export type LatencyBottleneck = 'none' | 'network' | 'host' | 'both';
+
+export interface TunnelLatency {
+  active: boolean;
+  tunnelClients: number;
+  rttMs: number | null;
+  networkMs: number | null;
+  hostMs: number | null;
+  status: LatencyStatus | null;
+  bottleneck: LatencyBottleneck | null;
+  measuredAt: string | null;
+}
 
 export interface KeepAwakeStatus {
   enabled: boolean;
@@ -482,6 +495,8 @@ export interface AgentTask {
   windowId?: string;
   windowApp?: string;
   windowTitle?: string;
+  chatTitle?: string;
+  chatPanel?: string;
   projectPath?: string;
   queuePosition?: number;
   isChecking: boolean;

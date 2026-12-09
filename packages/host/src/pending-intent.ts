@@ -8,6 +8,8 @@ export interface PendingChannelIntent {
   targetQuery: string;
   resolvedWindowId?: string;
   resolvedWindowLabel?: string;
+  expectedRepo?: string;
+  expectedApp?: string;
   panelHint?: 'claude' | 'codex';
   newChat?: boolean;
   sourceMessage: string;
@@ -110,6 +112,11 @@ const APP_ALIASES: AppAliasDef[] = [
       w.app.toLowerCase() === 'code' ||
       w.app.toLowerCase().includes('visual studio code') ||
       (w.bundleId?.toLowerCase().includes('vscode') ?? false),
+  },
+  {
+    id: 'antigravity-ide',
+    patterns: [/\bantigravity\s+ide\b/i, /\bagy\s+ide\b/i],
+    matchesWindow: (w) => w.app.trim().toLowerCase() === 'antigravity ide',
   },
   {
     id: 'antigravity',
@@ -277,8 +284,13 @@ export function matchWindowsByQuery(windows: WindowEntry[], rawQuery: string): W
     if (matchedAliases.length > 0) {
       if (matchedAlias) {
         score += 45;
+        // Exact app name match gets a clear bonus so querying "Antigravity" when both
+        // "Antigravity" and "Antigravity IDE" are open doesn't conflate them.
+        if (win.app.trim().toLowerCase() === query.trim().toLowerCase()) {
+          score += 15;
+        }
       } else {
-        // Query explicitly named an app (e.g., "VS Code") and this window is a different app -> skip
+        // Query explicitly named an app (e.g., "VS Code" or "Antigravity IDE") and this window is a different app -> skip
         continue;
       }
     }
@@ -671,7 +683,7 @@ export function parseHandTaskIntent(text: string): ParsedHandTaskIntent | null {
 
   // Pattern 2: "tell/ask <target> [in a new chat] to <message>"
   const tellMatch = trimmed.match(
-    /^(?:please\s+)?(?:tell|ask)\s+([^\n:]{2,70}?)\s+to\s+([\s\S]+)$/i,
+    /^(?:please\s+)?(?:tell|ask)\s+([^\n:]{2,220}?)\s+to\s+([\s\S]+)$/i,
   );
   if (tellMatch) {
     const { query, newChat, panelHint } = cleanTargetQuery(tellMatch[1]);
@@ -685,7 +697,7 @@ export function parseHandTaskIntent(text: string): ParsedHandTaskIntent | null {
   // Pattern 3: "hand/pass/send/forward/relay [this/these/the items/this task] to <target>[:\n]+<message>"
   // Also handles "here are the items to pass to <target>:\n<message>"
   const colonOrNewlineMatch = trimmed.match(
-    /^(?:please\s+)?(?:(?:here\s+(?:are|is|'s)\s+(?:the\s+|some\s+)?(?:items|tasks|fixes|list|notes)\s+(?:to\s+)?)?(?:hand(?:\s+off)?|pass|send|forward|relay)\s+(?:(?:this|these|the)\s+(?:task|items|list|fixes|notes|instructions|message|following)\s+)?(?:over\s+)?to\s+)([^\n:]{2,70}?)\s*(?::\s*|\n+)([\s\S]+)$/i,
+    /^(?:please\s+)?(?:(?:here\s+(?:are|is|'s)\s+(?:the\s+|some\s+)?(?:items|tasks|fixes|list|notes)\s+(?:to\s+)?)?(?:hand(?:\s+off)?|pass|send|forward|relay)\s+(?:(?:this|these|the)\s+(?:task|items|list|fixes|notes|instructions|message|following)\s+)?(?:over\s+)?to\s+)([^\n:]{2,220}?)\s*(?::\s*|\n+)([\s\S]+)$/i,
   );
   if (colonOrNewlineMatch) {
     const { query, newChat, panelHint } = cleanTargetQuery(colonOrNewlineMatch[1]);

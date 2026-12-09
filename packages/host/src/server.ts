@@ -61,6 +61,11 @@ import { ScriptRunner } from './scripts-runner.js';
 import { ScreenStreamManager, type CaptureBackendFactory } from './screen-stream.js';
 import { SttManager } from './stt.js';
 import { TaskOrchestrator, type CreateTaskInput, type UpdateTaskInput } from './tasks.js';
+import {
+  isTunnelUpgradeRequest,
+  TunnelLatencyMonitor,
+  type TunnelLatencyMonitorOptions,
+} from './tunnel-latency.js';
 import { VncProxyManager } from './vnc-proxy.js';
 import { WindowContextEnricher } from './window-context.js';
 
@@ -77,6 +82,7 @@ export interface StewardHostOptions {
   keepAwakeBackend?: KeepAwakeBackend;
   sttBinPath?: string | null;
   pendingRecheckCooldownMs?: number;
+  tunnelLatencyOptions?: TunnelLatencyMonitorOptions;
 }
 
 export interface StewardHostRuntime {
@@ -104,6 +110,7 @@ export interface StewardHostRuntime {
   push: PushNotificationManager;
   vncProxy: VncProxyManager;
   screenStream: ScreenStreamManager;
+  tunnelLatency: TunnelLatencyMonitor;
   listen: () => Promise<{ port: number; url: string }>;
   close: (options?: { drainTimeoutMs?: number }) => Promise<void>;
 }
@@ -328,13 +335,14 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   const inventory = new WindowInventory(runner, {
     contextEnricher,
     onProjectObserved: (win) => {
-      if (!win.projectPath) return;
+      if (!win.projectPath || !win.isAgentApp) return;
       void store.upsertProjectMemory({
         name: win.projectName ?? path.basename(win.projectPath),
         projectPath: win.projectPath,
         tool: win.app,
         branch: win.gitBranch,
         rootEntries: win.rootEntries,
+        explicit: false,
       });
     },
   });
@@ -345,6 +353,14 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   let latestHealth: HostHealth = defaultHealth();
   const wsClients = new Set<WebSocket>();
+  const wsAlive = new WeakMap<WebSocket, boolean>();
+  const tunnelLatency = new TunnelLatencyMonitor({
+    ...options.tunnelLatencyOptions,
+    onClientActivity: (ws) => {
+      wsAlive.set(ws as WebSocket, true);
+      options.tunnelLatencyOptions?.onClientActivity?.(ws);
+    },
+  });
 
   const broadcast = (event: WsEvent) => {
     const payload = JSON.stringify(event);
@@ -845,6 +861,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       memoryFreePercent: latestHealth.memoryFreePercent,
       guardianLevel: latestHealth.guardianLevel,
       keepAwake: keepAwake.getStatus(),
+      tunnelLatency: tunnelLatency.getSummary(),
       activeRunCount: activeRuns.length,
       activeRuns: activeRuns.map((r) => ({
         runId: r.runId,
@@ -888,6 +905,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     res.json({
       control: control.getStatus(),
       keepAwake: keepAwake.getStatus(),
+      tunnelLatency: tunnelLatency.getSummary(),
       stt: stt.getStatus(),
       health: latestHealth,
       windows: inventory.getWindows(),
@@ -1020,6 +1038,9 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       chatIndex?: number;
       message?: string;
       captureScreenshot?: boolean;
+      expectedProjectPath?: string;
+      expectedApp?: string;
+      allowProjectMismatch?: boolean;
     };
     if (!body.action) {
       res.status(400).json({ ok: false, verified: false, error: 'action required' });
@@ -1033,6 +1054,9 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         chatIndex: body.chatIndex,
         message: body.message,
         captureScreenshot: body.captureScreenshot,
+        expectedProjectPath: body.expectedProjectPath,
+        expectedApp: body.expectedApp,
+        allowProjectMismatch: body.allowProjectMismatch,
         actor: 'phone',
       });
       res.status(result.ok && result.verified ? 200 : 422).json(result);
@@ -1368,6 +1392,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     res.json({
       control: control.getStatus(),
       keepAwake: keepAwake.getStatus(),
+      tunnelLatency: tunnelLatency.getSummary(),
       stt: stt.getStatus(),
       health: latestHealth,
       windows,
@@ -1640,15 +1665,45 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         return;
       }
 
+      const { expectedProjectPath, expectedApp, allowProjectMismatch, chatTitle, chatPanel, panel, taskId } = (req.body ?? {}) as {
+        expectedProjectPath?: string;
+        expectedApp?: string;
+        allowProjectMismatch?: boolean;
+        chatTitle?: string;
+        chatPanel?: string;
+        panel?: string;
+        taskId?: string;
+      };
+      const effectivePanel = chatPanel ?? panel;
       const shotIntent = trimmedMessage ? detectScreenshotIntent(trimmedMessage) : 'none';
       const result = await relay.relayToWindow(id, trimmedMessage, {
         liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
         actor: 'phone',
         mediaPaths: mediaPaths.length > 0 ? mediaPaths : undefined,
+        expectedProjectPath,
+        expectedApp,
+        allowProjectMismatch,
+        chatTitle,
+        chatPanel: effectivePanel,
         // For window chat, if the user asked for a single screenshot, watchForAgentReply
         // attaches the fresh screenshot once the agent responds; before/after captures immediately.
         screenshotMode: shotIntent === 'before_after' ? 'before_after' : 'none',
       });
+
+      if (result.refused) {
+        const refusalReply: ChatMessage = {
+          id: `msg_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+          channel: `window:${id}`,
+          role: 'steward',
+          markdown: `**Refused to send:** ${result.error || result.reason || 'Window project mismatch.'}`,
+          timestamp: new Date().toISOString(),
+          deliveryConfirmed: false,
+        };
+        agent.appendMessage(refusalReply);
+        broadcast({ type: 'chat_message', payload: refusalReply });
+        res.status(409).json(result);
+        return;
+      }
 
       const mediaLabel =
         mediaPaths.length > 0
@@ -1669,7 +1724,11 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       agent.appendMessage(stewardReply);
       broadcast({ type: 'chat_message', payload: stewardReply });
 
-      tasks.onWindowRelayed(id, trimmedMessage);
+      tasks.onWindowRelayed(id, trimmedMessage, {
+        taskId,
+        chatTitle: result.selectedChat ?? chatTitle,
+        chatPanel: result.panel ?? effectivePanel,
+      });
 
       // J5.3: watch target window asynchronously and stream the agent's reply once it responds
       const wantsScreenshot = shotIntent === 'single';
@@ -1746,6 +1805,10 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       message?: string;
       attachmentIds?: string[];
       captureScreenshot?: boolean;
+      expectedProjectPath?: string;
+      expectedApp?: string;
+      allowProjectMismatch?: boolean;
+      taskId?: string;
     };
     const allowedActions = new Set(['new-chat', 'list-chats', 'switch-chat', 'send-message', 'read-reply']);
     if (!body.action || !allowedActions.has(body.action)) {
@@ -1767,6 +1830,9 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         message: body.message,
         mediaPaths: mediaPaths.length > 0 ? mediaPaths : undefined,
         captureScreenshot: body.captureScreenshot,
+        expectedProjectPath: body.expectedProjectPath,
+        expectedApp: body.expectedApp,
+        allowProjectMismatch: body.allowProjectMismatch,
         actor: 'phone',
       });
 
@@ -1799,7 +1865,11 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         agent.appendMessage(confirmMsg);
         broadcast({ type: 'chat_message', payload: confirmMsg });
 
-        tasks.onWindowRelayed(id, (body.message ?? '').trim());
+        tasks.onWindowRelayed(id, (body.message ?? '').trim(), {
+          taskId: body.taskId,
+          chatTitle: result.selectedChat ?? body.chatTitle,
+          chatPanel: result.panel ?? body.panel,
+        });
 
         relay.watchForAgentReply(id, result.output?.contentHash, false, (output) => {
           const agentFollowup: ChatMessage = {
@@ -1815,6 +1885,19 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
           if (liveWin) {
             tasks.onWindowOutputObserved(liveWin, output, 'watch_reply');
           }
+        });
+      }
+
+      if (
+        (body.action === 'new-chat' || body.action === 'switch-chat') &&
+        body.taskId &&
+        result.ok &&
+        result.verified &&
+        (result.selectedChat || result.panel || body.chatTitle || body.panel)
+      ) {
+        await tasks.updateTask(body.taskId, {
+          ...(result.selectedChat || body.chatTitle ? { chatTitle: result.selectedChat ?? body.chatTitle } : {}),
+          ...(result.panel || body.panel ? { chatPanel: result.panel ?? body.panel } : {}),
         });
       }
 
@@ -2205,6 +2288,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         proactiveAlerts: turn.proactiveAlerts,
         taskUpdates: turn.taskUpdates,
         referencedTaskIds: turn.referencedTaskIds,
+        deliveryConfirmed: turn.deliveryConfirmed,
       };
       agent.appendMessage(replyMsg);
       broadcast({ type: 'chat_message', payload: replyMsg });
@@ -2508,7 +2592,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   });
 
   app.post('/api/tasks', requireAuth, async (req, res) => {
-    const body = (req.body ?? {}) as Partial<CreateTaskInput> & { runImmediately?: boolean };
+    const body = (req.body ?? {}) as Partial<CreateTaskInput> & { runImmediately?: boolean; panel?: string };
     if (!body.title?.trim() && !body.objective?.trim()) {
       res.status(400).json({ error: 'title or objective is required' });
       return;
@@ -2523,6 +2607,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       windowId: body.windowId,
       windowApp: body.windowApp,
       windowTitle: body.windowTitle,
+      chatTitle: body.chatTitle,
+      chatPanel: body.chatPanel ?? body.panel,
       projectPath: body.projectPath,
       schedule: body.schedule,
       nextPlannedAction: body.nextPlannedAction,
@@ -2916,7 +3002,6 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   const vncWss = new WebSocketServer({ noServer: true });
   const streamWss = new WebSocketServer({ noServer: true });
   const sttWss = new WebSocketServer({ noServer: true });
-  const wsAlive = new WeakMap<WebSocket, boolean>();
   let wsHeartbeatTimer: NodeJS.Timeout | null = null;
 
   server.on('upgrade', (req, socket, head) => {
@@ -2939,17 +3024,34 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     }
 
     if (url.pathname === '/ws/events') {
+      const viaTunnel = isTunnelUpgradeRequest({
+        remoteAddress: remoteIp,
+        headers: req.headers,
+        allowCloudflareTunnel: Boolean(config.remoteAccess?.allowCloudflareTunnel),
+        tunnelActive: keepAwake.isTunnelActive(),
+        cloudflareHostname: config.remoteAccess?.cloudflareHostname,
+      });
       eventsWss.handleUpgrade(req, socket, head, (ws) => {
         wsClients.add(ws);
         wsAlive.set(ws, true);
         ws.on('pong', () => wsAlive.set(ws, true));
-        ws.on('close', () => wsClients.delete(ws));
+        ws.on('message', (data, isBinary) => {
+          if (isBinary) return;
+          tunnelLatency.handleClientMessage(ws, data.toString('utf8'));
+        });
+        const cleanupClient = () => {
+          wsClients.delete(ws);
+          tunnelLatency.detachClient(ws);
+        };
+        ws.on('close', cleanupClient);
+        ws.on('error', cleanupClient);
         const snap: WsEvent = {
           type: 'snapshot',
           payload: {
             control: control.getStatus(),
             keepAwake: keepAwake.getStatus(),
             stt: stt.getStatus(),
+            viaTunnel,
             health: latestHealth,
             windows: inventory.getWindows(),
             confirmations: store.listConfirmations(true),
@@ -2960,6 +3062,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
           },
         };
         ws.send(JSON.stringify(snap));
+        tunnelLatency.attachClient(ws, viaTunnel);
       });
       return;
     }
@@ -3160,6 +3263,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         for (const ws of wsClients) {
           if (wsAlive.get(ws) === false) {
             wsClients.delete(ws);
+            tunnelLatency.detachClient(ws);
             try {
               ws.terminate();
             } catch {
@@ -3225,6 +3329,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     stt.dispose();
     vncProxy.closeAll();
     screenStream.closeAll();
+    tunnelLatency.dispose();
     for (const ws of wsClients) {
       try {
         ws.terminate();
@@ -3266,6 +3371,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     push,
     vncProxy,
     screenStream,
+    tunnelLatency,
     listen,
     close,
   };

@@ -21,6 +21,16 @@ import {
   messageNewlyAppearedInChat,
   stripRoutingPreamble,
 } from '../macos/ide-adapters.mjs';
+import {
+  appsMatch,
+  isSameAppFamily,
+  loadRepoHistory,
+  normalizeRepoPath,
+  resolveRepoHandoffTarget,
+  resolveRepoPreference,
+  resolveWindowWorkspacePath,
+  verifyWindowMatchesRepo,
+} from './repo-context.mjs';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -47,6 +57,11 @@ const APP_ALIASES = [
       String(w.app || '').toLowerCase() === 'code' ||
       String(w.app || '').toLowerCase().includes('visual studio code') ||
       String(w.bundleId || '').toLowerCase().includes('vscode'),
+  },
+  {
+    id: 'antigravity-ide',
+    patterns: [/\bantigravity\s+ide\b/i, /\bagy\s+ide\b/i],
+    matches: (w) => String(w.app || '').trim().toLowerCase() === 'antigravity ide',
   },
   {
     id: 'antigravity',
@@ -178,8 +193,14 @@ export function resolveWindowFromList(windows, rawQuery) {
     let score = 0;
     const matchedAlias = matchedAliases.length > 0 && matchedAliases.some((a) => a.matches(win));
     if (matchedAliases.length > 0) {
-      if (matchedAlias) score += 45;
-      else continue;
+      if (matchedAlias) {
+        score += 45;
+        if (String(win.app || '').trim().toLowerCase() === query.trim().toLowerCase()) {
+          score += 15;
+        }
+      } else {
+        continue;
+      }
     }
     if (matchedAliases.length === 0 && String(win.app || '').toLowerCase() === query.toLowerCase()) {
       score += 60;
@@ -260,7 +281,35 @@ function summarizeWin(w) {
     title: w.title,
     bundleId: w.bundleId || '',
     agentKind: w.agentKind || classifyKind(w),
+    ...(w.projectPath ? { projectPath: w.projectPath } : {}),
+    ...(w.gitBranch ? { gitBranch: w.gitBranch } : {}),
   };
+}
+
+function detectExplicitAppInQuery(query) {
+  const q = String(query || '').trim();
+  if (!q) return '';
+  if (/\b(?:antigravity\s+ide|agy\s+ide)\b/i.test(q)) return 'Antigravity IDE';
+  if (/\b(?:code\s*-\s*insiders|vs\s*code\s+insiders|vscode\s+insiders)\b/i.test(q)) return 'Code - Insiders';
+  if (/\b(?:vs\s*code|vscode|visual\s+studio\s+code)\b/i.test(q)) return 'Code';
+  if (/\bcursor\b/i.test(q)) return 'Cursor';
+  if (/\bconductor\b/i.test(q)) return 'Conductor';
+  if (/\bwindsurf\b/i.test(q)) return 'Windsurf';
+  if (/\bclaude(?:\s+code)?\b/i.test(q)) return 'Claude';
+  if (/\bcodex\b/i.test(q)) return 'Codex';
+  if (/\bchatgpt\b/i.test(q)) return 'ChatGPT';
+  if (/\b(?:antigravity|agy)\b/i.test(q)) return 'Antigravity';
+  return '';
+}
+
+function stripAppTokensFromQuery(query) {
+  let rem = String(query || '').trim();
+  for (const alias of APP_ALIASES) {
+    for (const pat of alias.patterns) {
+      rem = rem.replace(new RegExp(pat.source, 'gi'), ' ');
+    }
+  }
+  return rem.replace(/\s+/g, ' ').trim();
 }
 
 async function cmdSwitchWindow(args) {
@@ -315,11 +364,14 @@ async function cmdSwitchWindow(args) {
   process.exit(ok ? 0 : 1);
 }
 
-async function cmdHandTask(args) {
+export async function executeHandTask(args, injectedDeps = null) {
   let newChat = false;
   let panel = '';
   let chatTitle = '';
   let mediaJson = '';
+  let repoFlag = '';
+  let appFlag = '';
+  let allowProjectMismatch = false;
   const positional = [];
 
   for (let i = 0; i < args.length; i++) {
@@ -332,6 +384,12 @@ async function cmdHandTask(args) {
       chatTitle = args[++i];
     } else if (a === '--media' && i + 1 < args.length) {
       mediaJson = args[++i];
+    } else if ((a === '--repo' || a === '--project') && i + 1 < args.length) {
+      repoFlag = args[++i];
+    } else if (a === '--app' && i + 1 < args.length) {
+      appFlag = args[++i];
+    } else if (a === '--allow-project-mismatch' || a === '--force-project-mismatch') {
+      allowProjectMismatch = true;
     } else {
       positional.push(a);
     }
@@ -348,54 +406,258 @@ async function cmdHandTask(args) {
   }
 
   if (!targetQuery || (!rawMessage && mediaPaths.length === 0)) {
-    console.log(
-      JSON.stringify({
+    return {
+      exitCode: 1,
+      payload: {
         ok: false,
         verified: false,
         delivered: false,
-        error: 'Usage: hand-task <target-query-or-window-id> <message> [--new-chat] [--panel <claude|codex|auto>] [--chat <title>] [--media <json-array>]',
-      }),
-    );
-    process.exit(1);
+        error: 'Usage: hand-task <target-query-or-window-id> <message> [--repo <path-or-name>] [--app <app-name>] [--allow-project-mismatch] [--new-chat] [--panel <claude|codex|auto>] [--chat <title>] [--media <json-array>]',
+      },
+    };
   }
 
-  const windows = await listLiveWindows();
-  const resolved = resolveWindowFromList(windows, targetQuery);
-  if (!resolved.best) {
-    console.log(
-      JSON.stringify({
-        ok: false,
-        verified: false,
-        delivered: false,
-        ambiguous: resolved.ambiguous,
-        query: targetQuery,
-        matches: resolved.matches.map(summarizeWin),
-        error: resolved.ambiguous
-          ? `Multiple windows match "${targetQuery}". Specify a window ID or more specific title.`
-          : `No open window matched "${targetQuery}".`,
-      }),
-    );
-    process.exit(1);
+  const runScript = injectedDeps?.runPlatformScript || runPlatformScript;
+  const getWindows = injectedDeps?.listLiveWindows || listLiveWindows;
+  const stewardHome = injectedDeps?.stewardHome || STEWARD_HOME;
+  const history = injectedDeps?.history || loadRepoHistory({ stewardHome });
+  const skipDiskInspection = Boolean(injectedDeps?.skipDiskInspection);
+
+  const windows = await getWindows();
+  const exactIdWin = windows.find((w) => String(w.id || '').toLowerCase() === targetQuery.toLowerCase()) || null;
+
+  // Determine intended repo from explicit --repo flag OR from a targetQuery that names a known repo/path
+  const queryWithoutApp = stripAppTokensFromQuery(targetQuery);
+  const queryRepoPref = !exactIdWin
+    ? resolveRepoPreference(targetQuery, history) || (queryWithoutApp ? resolveRepoPreference(queryWithoutApp, history) : null)
+    : null;
+  const explicitRepoPref = repoFlag ? resolveRepoPreference(repoFlag, history) : null;
+  const intendedRepo = repoFlag
+    ? explicitRepoPref?.repoPath || normalizeRepoPath(repoFlag)
+    : queryRepoPref?.repoPath || '';
+  const activeRepoPref = explicitRepoPref || queryRepoPref;
+
+  const queryExplicitApp = !exactIdWin ? detectExplicitAppInQuery(targetQuery) : '';
+  // Respect remembered app from Known Projects / past tasks when the query only gave a generic family name
+  // (e.g. "Antigravity" when Known Projects says this repo uses "Antigravity IDE"), while honoring a truly
+  // different explicit app (e.g. --app Cursor or "Cursor remote-control").
+  let expectedApp = '';
+  if (appFlag) {
+    expectedApp = appFlag.trim();
+  } else if (activeRepoPref?.preferredApp) {
+    if (queryExplicitApp && !isSameAppFamily(activeRepoPref.preferredApp, queryExplicitApp)) {
+      expectedApp = queryExplicitApp;
+    } else if (queryExplicitApp && appsMatch(queryExplicitApp, activeRepoPref.preferredApp)) {
+      expectedApp = activeRepoPref.preferredApp;
+    } else if (queryExplicitApp && queryExplicitApp.toLowerCase() === 'antigravity ide') {
+      expectedApp = 'Antigravity IDE';
+    } else {
+      expectedApp = activeRepoPref.preferredApp;
+    }
+  } else if (queryExplicitApp) {
+    expectedApp = queryExplicitApp;
   }
 
-  const win = resolved.best;
+  let win = null;
+  let resolvedPanelHint;
+  let checkedWorkspace = null;
+
+  if (intendedRepo) {
+    if (exactIdWin) {
+      // Explicit window ID + --repo: strictly verify THIS exact window matches expected repo (and expected app if set)
+      const check = await verifyWindowMatchesRepo(
+        exactIdWin,
+        {
+          expectedRepo: intendedRepo,
+          expectedApp: appFlag || activeRepoPref?.preferredApp || '',
+          allowProjectMismatch,
+        },
+        {
+          windows,
+          knownProjects: history.knownProjects,
+          candidatePaths: [intendedRepo],
+          skipDiskInspection,
+        },
+      );
+      if (!check.ok) {
+        return {
+          exitCode: 1,
+          payload: {
+            ok: false,
+            verified: false,
+            delivered: false,
+            refused: true,
+            reason: check.reason,
+            expectedRepo: check.expectedRepo,
+            expectedApp: check.expectedApp,
+            actualApp: check.actualApp,
+            actualProjectPath: check.actualProjectPath,
+            window: summarizeWin(exactIdWin),
+            openApp: check.expectedApp || exactIdWin.app
+              ? { app: check.expectedApp || exactIdWin.app, folder: check.expectedRepo || intendedRepo }
+              : undefined,
+            recommendedAction: 'open_app',
+            error: check.detail,
+          },
+        };
+      }
+      win = exactIdWin;
+      checkedWorkspace = {
+        app: win.app,
+        folder: check.actualProjectPath || win.projectPath || undefined,
+        branch: check.actualBranch || win.gitBranch || undefined,
+        windowId: win.id,
+        overridden: check.overridden || undefined,
+      };
+    } else {
+      // Query + intended repo: resolve target app & window from Known Projects / past tasks + real workspace folder!
+      const handoffRes = await resolveRepoHandoffTarget({
+        repoQuery: intendedRepo,
+        explicitApp: expectedApp || undefined,
+        windows,
+        history,
+        stewardHome,
+        resolveWorkspace: injectedDeps?.resolveWorkspace,
+        skipDiskInspection,
+      });
+
+      if (handoffRes.status === 'matched' && handoffRes.window) {
+        win = handoffRes.window;
+        checkedWorkspace = {
+          app: win.app,
+          folder: handoffRes.actualProjectPath || win.projectPath || undefined,
+          branch: handoffRes.actualBranch || win.gitBranch || undefined,
+          windowId: win.id,
+        };
+      } else if (allowProjectMismatch) {
+        const fallback = resolveWindowFromList(windows, targetQuery);
+        win = fallback.best;
+        resolvedPanelHint = fallback.panelHint;
+        if (!win) {
+          return {
+            exitCode: 1,
+            payload: {
+              ok: false,
+              verified: false,
+              delivered: false,
+              refused: true,
+              reason: handoffRes.status === 'no_window' ? 'no_window' : 'no_matching_window',
+              expectedRepo: handoffRes.expectedRepo,
+              expectedApp: handoffRes.expectedApp,
+              mismatchedWindows: handoffRes.mismatchedWindows,
+              error: handoffRes.detail,
+            },
+          };
+        }
+        const ws = await resolveWindowWorkspacePath(win, { windows, knownProjects: history.knownProjects, skipDiskInspection });
+        checkedWorkspace = {
+          app: win.app,
+          folder: ws.projectPath || undefined,
+          branch: ws.branch || undefined,
+          windowId: win.id,
+          overridden: true,
+        };
+      } else {
+        return {
+          exitCode: 1,
+          payload: {
+            ok: false,
+            verified: false,
+            delivered: false,
+            refused: true,
+            reason: handoffRes.status,
+            ambiguous: handoffRes.status === 'ambiguous' ? true : undefined,
+            expectedRepo: handoffRes.expectedRepo,
+            expectedApp: handoffRes.expectedApp,
+            appSource: handoffRes.appSource,
+            actualApp: handoffRes.actualApp,
+            actualProjectPath: handoffRes.actualProjectPath,
+            mismatchedWindows: handoffRes.mismatchedWindows,
+            openApp: handoffRes.openApp,
+            recommendedAction: handoffRes.recommendedAction,
+            error: handoffRes.detail,
+          },
+        };
+      }
+    }
+  } else {
+    // No intended repo specified — resolve window normally, while still enforcing strict app matching
+    // (e.g. "Antigravity IDE" MUST NOT match plain "Antigravity"!)
+    const resolved = resolveWindowFromList(windows, targetQuery);
+    resolvedPanelHint = resolved.panelHint;
+    if (!resolved.best) {
+      // Check if an explicit app variant (like "Antigravity IDE") missed because only a sibling app ("Antigravity") is open
+      const siblingWin =
+        expectedApp
+          ? windows.find((w) => isSameAppFamily(expectedApp, w.app) && !appsMatch(expectedApp, w.app))
+          : null;
+      return {
+        exitCode: 1,
+        payload: {
+          ok: false,
+          verified: false,
+          delivered: false,
+          refused: Boolean(siblingWin) || undefined,
+          reason: siblingWin ? 'wrong_app' : resolved.ambiguous ? 'ambiguous' : 'no_window',
+          ambiguous: resolved.ambiguous,
+          query: targetQuery,
+          expectedApp: siblingWin ? expectedApp : undefined,
+          actualApp: siblingWin ? siblingWin.app : undefined,
+          matches: resolved.matches.map(summarizeWin),
+          error: siblingWin
+            ? `Refused to send: "${expectedApp}" is not open; found "${siblingWin.app}" ("${siblingWin.title}") instead.`
+            : resolved.ambiguous
+              ? `Multiple windows match "${targetQuery}". Specify a window ID or more specific title.`
+              : `No open window matched "${targetQuery}".`,
+        },
+      };
+    }
+    win = resolved.best;
+    if (appFlag && !allowProjectMismatch && !appsMatch(appFlag, win.app)) {
+      return {
+        exitCode: 1,
+        payload: {
+          ok: false,
+          verified: false,
+          delivered: false,
+          refused: true,
+          reason: 'wrong_app',
+          expectedApp: appFlag,
+          actualApp: win.app,
+          window: summarizeWin(win),
+          error: `Refused to send: window ${win.id} is in "${win.app}", not "${appFlag}".`,
+        },
+      };
+    }
+  }
+
+  const effectiveProjectPath = checkedWorkspace?.folder || win.projectPath || win.documentPath || undefined;
   const message = rawMessage
     ? stripRoutingPreamble(rawMessage, {
-        targetProjectPath: win.projectPath || win.documentPath || undefined,
-        targetProjectName: win.projectName || undefined,
+        targetProjectPath: effectiveProjectPath,
+        targetProjectName: win.projectName || (effectiveProjectPath ? path.basename(effectiveProjectPath) : undefined),
         targetWindowTitle: win.title || undefined,
       }).text
     : '';
   const agentKind = win.agentKind || classifyKind(win);
-  const effectivePanel = panel || resolved.panelHint || '';
-  const supportsIde = process.platform === 'darwin' && IDE_QUICK_KINDS.has(agentKind);
+  const effectivePanel = panel || resolvedPanelHint || '';
+  const supportsIde = (injectedDeps?.platform || process.platform) === 'darwin' && IDE_QUICK_KINDS.has(agentKind);
+
+  const repoGuardExtra = {};
+  if (intendedRepo) repoGuardExtra.expectedProjectPath = intendedRepo;
+  if (expectedApp) repoGuardExtra.expectedApp = expectedApp;
+  if (effectiveProjectPath) repoGuardExtra.windowProjectPath = effectiveProjectPath;
+  if (win.documentPath) repoGuardExtra.documentPath = win.documentPath;
+  if (win.title) repoGuardExtra.windowTitle = win.title;
+  if (allowProjectMismatch) repoGuardExtra.allowProjectMismatch = true;
+  if (stewardHome) repoGuardExtra.stewardHome = stewardHome;
 
   let newChatOpened = false;
   if (newChat && supportsIde) {
-    const extra = effectivePanel ? { panel: effectivePanel } : {};
+    const extra = { ...repoGuardExtra, ...(effectivePanel ? { panel: effectivePanel } : {}) };
     let ncOut = '';
     try {
-      ncOut = await runPlatformScript(
+      ncOut = await runScript(
         'ide-action',
         ['new-chat', agentKind, String(win.pid), win.app, String(win.id), win.bundleId || '', JSON.stringify(extra)],
         20000,
@@ -404,46 +666,51 @@ async function cmdHandTask(args) {
       if (ncJson.ok && ncJson.verified) {
         newChatOpened = true;
       } else {
-        console.log(
-          JSON.stringify({
+        return {
+          exitCode: 1,
+          payload: {
             ok: false,
             verified: false,
             delivered: false,
+            refused: ncJson.refused || undefined,
+            reason: ncJson.reason || undefined,
             newChatOpened: false,
             window: summarizeWin(win),
             error: ncJson.error || `Failed to open new chat in ${win.app}`,
-          }),
-        );
-        process.exit(1);
+          },
+        };
       }
     } catch (err) {
       let detail = String(err.stderr || err.message || 'new-chat failed').trim();
+      let parsed = {};
       try {
-        const parsed = parseJsonLine(err.stdout || '');
+        parsed = parseJsonLine(err.stdout || '');
         if (parsed.error) detail = parsed.error;
       } catch {}
-      console.log(
-        JSON.stringify({
+      return {
+        exitCode: 1,
+        payload: {
           ok: false,
           verified: false,
           delivered: false,
+          refused: parsed.refused || undefined,
+          reason: parsed.reason || undefined,
           newChatOpened: false,
           window: summarizeWin(win),
           error: detail,
-        }),
-      );
-      process.exit(1);
+        },
+      };
     }
   }
 
   if (supportsIde) {
-    const extra = { message };
+    const extra = { message, ...repoGuardExtra };
     if (effectivePanel) extra.panel = effectivePanel;
     if (chatTitle) extra.chatTitle = chatTitle;
     if (newChatOpened) extra.allowUntitledTab = true;
     if (mediaPaths.length > 0) extra.mediaPaths = mediaPaths;
     try {
-      const sendOut = await runPlatformScript(
+      const sendOut = await runScript(
         'ide-action',
         ['send-message', agentKind, String(win.pid), win.app, String(win.id), win.bundleId || '', JSON.stringify(extra)],
         25000,
@@ -454,18 +721,23 @@ async function cmdHandTask(args) {
         typeof sendJson.replyText === 'string' && sendJson.replyText.length > 2000
           ? sendJson.replyText.slice(-2000)
           : sendJson.replyText || undefined;
-      console.log(
-        JSON.stringify({
+      return {
+        exitCode: ok ? 0 : 1,
+        payload: {
           ok,
           verified: ok,
           delivered: Boolean(sendJson.delivered ?? ok),
+          refused: sendJson.refused || undefined,
           alreadyDelivered: sendJson.alreadyDelivered || undefined,
           queued: sendJson.queued || undefined,
           focusLostAfterSend: sendJson.focusLostAfterSend || undefined,
           partialPaste: sendJson.partialPaste || undefined,
           newChatOpened,
           method: sendJson.method || 'ide-action:send-message',
+          panel: sendJson.panel || effectivePanel || undefined,
           selectedChat: sendJson.selectedChat || undefined,
+          expectedChat: sendJson.expectedChat || undefined,
+          actualChat: sendJson.actualChat || undefined,
           switchedFromTab: sendJson.switchedFromTab || undefined,
           availableChats: sendJson.availableChats || undefined,
           messageCount: sendJson.messageCount,
@@ -475,14 +747,17 @@ async function cmdHandTask(args) {
           agentWorking: sendJson.agentWorking,
           chatTail: sendJson.chatTail || undefined,
           deliveryCheck: sendJson.deliveryCheck || undefined,
+          checked: checkedWorkspace || undefined,
           replyText: ok ? replyText : undefined,
           reason: ok ? undefined : sendJson.reason || undefined,
+          expectedRepo: sendJson.expectedRepo || undefined,
+          expectedApp: sendJson.expectedApp || undefined,
+          actualProjectPath: sendJson.actualProjectPath || undefined,
           window: summarizeWin(win),
           detail: ok ? sendJson.detail || `Delivered task to ${win.app} (${win.title})` : undefined,
           error: ok ? undefined : sendJson.error || 'Delivery verification failed',
-        }),
-      );
-      process.exit(ok ? 0 : 1);
+        },
+      };
     } catch (err) {
       let detail = String(err.stderr || err.message || 'send-message failed').trim();
       let parsed = {};
@@ -498,6 +773,8 @@ async function cmdHandTask(args) {
         'ambiguous_claude_tabs',
         'requested_chat_not_found',
         'tab_switch_failed',
+        'chat_mismatch',
+        'chat_switch_failed',
         'composer_not_found',
         'stuck_in_composer',
         'focus_lost_after_paste_in_composer',
@@ -505,11 +782,15 @@ async function cmdHandTask(args) {
         'chat_unreadable_empty',
         'message_not_seen_in_chat',
         'missing_target_window',
+        'wrong_app',
+        'wrong_folder',
+        'project_unverified',
+        'project_mismatch',
       ]);
       if (message && (!parsed.reason || !alreadyVerifiedReasons.has(parsed.reason))) {
         try {
           const readExtra = effectivePanel ? { panel: effectivePanel } : {};
-          const readOut = await runPlatformScript(
+          const readOut = await runScript(
             'ide-action',
             ['read-reply', agentKind, String(win.pid), win.app, String(win.id), win.bundleId || '', JSON.stringify(readExtra)],
             10000,
@@ -527,8 +808,9 @@ async function cmdHandTask(args) {
             const agentWorking = typeof readJson.agentWorking === 'boolean' ? readJson.agentWorking : recoveryCheck.agentWorking;
             recoveryCheck.agentStatus = agentStatus;
             recoveryCheck.agentWorking = agentWorking;
-            console.log(
-              JSON.stringify({
+            return {
+              exitCode: 0,
+              payload: {
                 ok: true,
                 verified: true,
                 delivered: true,
@@ -543,40 +825,47 @@ async function cmdHandTask(args) {
                 agentWorking,
                 chatTail: recoveryCheck.chatTail,
                 deliveryCheck: recoveryCheck,
+                checked: checkedWorkspace || undefined,
                 window: summarizeWin(win),
                 detail: `Message confirmed in ${win.app}${readJson.selectedChat ? ` (chat: "${readJson.selectedChat}")` : ''} (${recoveryCheck.messageCount}x, agent ${agentStatus}) after script error — not retrying.`,
-              }),
-            );
-            process.exit(0);
+              },
+            };
           }
         } catch {
           // Chat read also failed or did not contain message — report original error honestly
         }
       }
 
-      console.log(
-        JSON.stringify({
+      return {
+        exitCode: 1,
+        payload: {
           ok: false,
           verified: false,
           delivered: false,
+          refused: parsed.refused || undefined,
           partialPaste: parsed.partialPaste || undefined,
           newChatOpened,
           reason: parsed.reason || undefined,
+          expectedRepo: parsed.expectedRepo || undefined,
+          expectedApp: parsed.expectedApp || undefined,
+          actualProjectPath: parsed.actualProjectPath || undefined,
+          panel: parsed.panel || effectivePanel || undefined,
           selectedChat: parsed.selectedChat || undefined,
+          expectedChat: parsed.expectedChat || undefined,
+          actualChat: parsed.actualChat || undefined,
           switchedFromTab: parsed.switchedFromTab || undefined,
           availableChats: parsed.availableChats || undefined,
           window: summarizeWin(win),
           error: detail,
-        }),
-      );
-      process.exit(1);
+        },
+      };
     }
   }
 
   // Fallback for terminals & non-IDE apps: idempotency check + relay-message + post-send verification
   const readWindowText = async () => {
     try {
-      const out = await runPlatformScript('read-window', [String(win.pid), win.app, String(win.id), '--no-ocr'], 8000);
+      const out = await runScript('read-window', [String(win.pid), win.app, String(win.id), '--no-ocr'], 8000);
       const parsed = out ? parseJsonLine(out) : {};
       return String(parsed.text || '');
     } catch {
@@ -594,8 +883,9 @@ async function cmdHandTask(args) {
       message,
       alreadyDelivered: true,
     });
-    console.log(
-      JSON.stringify({
+    return {
+      exitCode: 0,
+      payload: {
         ok: true,
         verified: true,
         delivered: true,
@@ -609,17 +899,17 @@ async function cmdHandTask(args) {
         agentWorking: deliveryCheck.agentWorking,
         chatTail: deliveryCheck.chatTail,
         deliveryCheck,
+        checked: checkedWorkspace || undefined,
         window: summarizeWin(win),
         detail: `Message is already present in ${win.app} (${win.title}) (${deliveryCheck.messageCount}x, agent ${deliveryCheck.agentStatus}) — skipped resend (already delivered).`,
-      }),
-    );
-    process.exit(0);
+      },
+    };
   }
 
   try {
     const relayArgs = [String(win.pid), win.app, message, String(win.id), win.bundleId || ''];
     if (mediaPaths.length > 0) relayArgs.push(JSON.stringify(mediaPaths));
-    const relayOut = await runPlatformScript('relay-message', relayArgs, 20000);
+    const relayOut = await runScript('relay-message', relayArgs, 20000);
     const relayJson = relayOut ? parseJsonLine(relayOut) : {};
     if (relayJson.alreadyDelivered) {
       const checkRaw = await readWindowText();
@@ -631,8 +921,9 @@ async function cmdHandTask(args) {
         message,
         alreadyDelivered: true,
       });
-      console.log(
-        JSON.stringify({
+      return {
+        exitCode: 0,
+        payload: {
           ok: true,
           verified: true,
           delivered: true,
@@ -646,11 +937,11 @@ async function cmdHandTask(args) {
           agentWorking: deliveryCheck.agentWorking,
           chatTail: deliveryCheck.chatTail,
           deliveryCheck,
+          checked: checkedWorkspace || undefined,
           window: summarizeWin(win),
           detail: `Message is already present in ${win.app} (${win.title}) (${deliveryCheck.messageCount}x, agent ${deliveryCheck.agentStatus}) — skipped resend (already delivered).`,
-        }),
-      );
-      process.exit(0);
+        },
+      };
     }
 
     const scriptOk = relayJson.sent !== false && !relayJson.refused;
@@ -691,8 +982,9 @@ async function cmdHandTask(args) {
       }
     }
 
-    console.log(
-      JSON.stringify({
+    return {
+      exitCode: verifiedDelivery ? 0 : 1,
+      payload: {
         ok: verifiedDelivery,
         verified: verifiedDelivery,
         delivered: verifiedDelivery,
@@ -709,6 +1001,7 @@ async function cmdHandTask(args) {
               deliveryCheck,
             }
           : {}),
+        checked: checkedWorkspace || undefined,
         reason: verifiedDelivery ? undefined : scriptOk ? 'message_not_seen_in_window' : relayJson.reason || 'relay_failed',
         window: summarizeWin(win),
         detail: verifiedDelivery
@@ -719,9 +1012,8 @@ async function cmdHandTask(args) {
           : scriptOk
             ? `Relayed message to ${win.app}, but could not confirm it appeared in the window.`
             : relayJson.error || 'relay-message failed',
-      }),
-    );
-    process.exit(verifiedDelivery ? 0 : 1);
+      },
+    };
   } catch (err) {
     let detail = String(err.stderr || err.message || 'relay-message failed').trim();
     let parsed = {};
@@ -736,24 +1028,26 @@ async function cmdHandTask(args) {
       const afterRaw = await readWindowText();
       const afterChat = { allNonChromeLines: afterRaw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean), allNonChromeText: afterRaw, text: afterRaw };
       if (messageNewlyAppearedInChat(beforeChat, afterChat, message)) {
-        console.log(
-          JSON.stringify({
+        return {
+          exitCode: 0,
+          payload: {
             ok: true,
             verified: true,
             delivered: true,
             recoveredAfterError: true,
             newChatOpened,
             method: 'post_error_window_verified',
+            checked: checkedWorkspace || undefined,
             window: summarizeWin(win),
             detail: `Message confirmed in ${win.app} (${win.title}) after relay error — not retrying.`,
-          }),
-        );
-        process.exit(0);
+          },
+        };
       }
     }
 
-    console.log(
-      JSON.stringify({
+    return {
+      exitCode: 1,
+      payload: {
         ok: false,
         verified: false,
         delivered: false,
@@ -761,10 +1055,15 @@ async function cmdHandTask(args) {
         reason: parsed.reason || undefined,
         window: summarizeWin(win),
         error: detail,
-      }),
-    );
-    process.exit(1);
+      },
+    };
   }
+}
+
+async function cmdHandTask(args) {
+  const res = await executeHandTask(args);
+  console.log(JSON.stringify(res.payload));
+  process.exit(res.exitCode);
 }
 
 // === Reusable Recipes CLI ===
