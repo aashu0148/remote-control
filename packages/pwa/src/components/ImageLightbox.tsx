@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Download, RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-react';
 
@@ -16,6 +16,17 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ src, caption, onCl
     lastSingle: { x: number; y: number } | null;
     lastTap: number;
   }>({ lastDist: null, lastSingle: null, lastTap: 0 });
+
+  useEffect(() => {
+    if (!src) return;
+    setScale(1);
+    setPan({ x: 0, y: 0 });
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [src, onClose]);
 
   if (!src) return null;
 

@@ -6,6 +6,7 @@ import {
   getLatencyBottleneckLabel,
   getLatencyToneClass,
 } from '../latency';
+import { useAppRoute, useRouter } from '../router';
 import type { ControlStatus, GuardianLevel, HostHealth, KeepAwakeStatus, TunnelLatency } from '../types';
 import { BottomSheet } from './BottomSheet';
 
@@ -70,7 +71,9 @@ export const HostHeader: React.FC<Props> = ({
   toggling,
   liveActivity,
 }) => {
-  const [showVitalsSheet, setShowVitalsSheet] = useState(false);
+  const router = useRouter();
+  const route = useAppRoute();
+  const showVitalsSheet = route.sheet?.kind === 'vitals';
   const [dismissedSafetyKey, setDismissedSafetyKey] = useState<string | null>(null);
   const [dismissedGuardian, setDismissedGuardian] = useState<DismissedGuardianState | null>(() =>
     readDismissedGuardian(),
@@ -169,7 +172,7 @@ export const HostHeader: React.FC<Props> = ({
           {/* Whisper-quiet Hostname + Connection Dot -> Opens Quick Vitals Sheet */}
           <button
             type="button"
-            onClick={() => setShowVitalsSheet(true)}
+            onClick={() => router.openSheet({ kind: 'vitals' })}
             className="flex items-center gap-2 min-w-0 min-h-[44px] -ml-1.5 px-2 rounded-xl active:bg-slate-200/70 dark:active:bg-white/[0.06] transition text-left"
             aria-label="View Mac health and connection"
           >
@@ -311,7 +314,7 @@ export const HostHeader: React.FC<Props> = ({
       {/* Quick Host Vitals Bottom Sheet */}
       <BottomSheet
         open={showVitalsSheet}
-        onClose={() => setShowVitalsSheet(false)}
+        onClose={() => router.closeSheet()}
         title={hostLabel}
         subtitle={
           connected
@@ -449,7 +452,7 @@ export const HostHeader: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => {
-                setShowVitalsSheet(false);
+                router.closeSheet();
                 onToggleControl();
               }}
               className="h-12 rounded-2xl bg-[#f5f6f8] active:bg-slate-200 text-slate-900 dark:bg-[#181c26] dark:active:bg-[#222836] dark:text-white font-semibold text-[14px] transition"
@@ -459,7 +462,6 @@ export const HostHeader: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => {
-                setShowVitalsSheet(false);
                 onOpenHost();
               }}
               className="h-12 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[14px] transition"

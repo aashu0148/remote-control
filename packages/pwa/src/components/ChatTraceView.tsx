@@ -19,7 +19,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react';
-import type { ChatRunState, ChatTraceItem } from '../types';
+import type { ChatMessage, ChatRunState, ChatTraceItem } from '../types';
 import { BottomSheet } from './BottomSheet';
 import { MarkdownView } from './MarkdownView';
 
@@ -285,6 +285,45 @@ interface MessageTraceDrawerProps {
   onInspectItem: (item: ChatTraceItem) => void;
 }
 
+export function resolveMessageTraceItems(trace?: ChatTraceItem[], steps?: string[]): ChatTraceItem[] {
+  if (trace && trace.length > 0) return trace;
+  return (steps ?? [])
+    .filter((s) => s !== 'invoke-claude-cli')
+    .map((s, idx) => ({
+      id: `step_${idx}`,
+      kind: s.startsWith('script:') || s.includes(':') ? ('tool' as const) : ('status' as const),
+      title: s,
+      status: 'done' as const,
+      startedAt: new Date(0).toISOString(),
+    }));
+}
+
+export function findTraceItemInChannel(
+  messages: ChatMessage[],
+  activeRun: ChatRunState | null,
+  traceId: string,
+  traceMsgId?: string,
+): ChatTraceItem | null {
+  if (activeRun && (!traceMsgId || traceMsgId === 'live')) {
+    const inRun = activeRun.trace.find((t) => t.id === traceId);
+    if (inRun) return inRun;
+  }
+  if (traceMsgId && traceMsgId !== 'live') {
+    const msg = messages.find((m) => m.id === traceMsgId);
+    if (msg) {
+      const items = resolveMessageTraceItems(msg.trace, msg.steps);
+      return items.find((t) => t.id === traceId) ?? null;
+    }
+    return null;
+  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const items = resolveMessageTraceItems(messages[i].trace, messages[i].steps);
+    const found = items.find((t) => t.id === traceId);
+    if (found) return found;
+  }
+  return null;
+}
+
 export const MessageTraceDrawer: React.FC<MessageTraceDrawerProps> = ({
   trace,
   steps,
@@ -294,18 +333,7 @@ export const MessageTraceDrawer: React.FC<MessageTraceDrawerProps> = ({
 }) => {
   const [expanded, setExpanded] = useState(false);
 
-  const items: ChatTraceItem[] =
-    trace && trace.length > 0
-      ? trace
-      : (steps ?? [])
-          .filter((s) => s !== 'invoke-claude-cli')
-          .map((s, idx) => ({
-            id: `step_${idx}`,
-            kind: s.startsWith('script:') || s.includes(':') ? ('tool' as const) : ('status' as const),
-            title: s,
-            status: 'done' as const,
-            startedAt: new Date().toISOString(),
-          }));
+  const items: ChatTraceItem[] = resolveMessageTraceItems(trace, steps);
 
   if (items.length === 0) return null;
 

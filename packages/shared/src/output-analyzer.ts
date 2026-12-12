@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import type { WindowConversation, WindowStatus } from './types.js';
 import {
+  detectConversationWorkspaceMismatch,
+  sanitizeBoundChatTitle,
+} from './chat-binding.js';
+import {
   parseWindowConversation,
   type ParseConversationContext,
 } from './output-conversation.js';
@@ -11,6 +15,10 @@ export interface AnalyzedOutput {
   conversation?: WindowConversation;
   status: WindowStatus;
   oneLineStatus: string;
+  chatTitle?: string;
+  conversationWorkspace?: string;
+  workspaceMismatch?: boolean;
+  workspaceMismatchReason?: string;
   waitingPrompt?: string;
   errorSummary?: string;
   contentHash: string;
@@ -119,6 +127,44 @@ export function analyzeAgentOutput(
   const cleanText = conversation?.cleanText || fallbackMarkdown;
   const markdown = cleanText || fallbackMarkdown;
   const contentHash = hashContent(markdown);
+  const wsMismatch = detectConversationWorkspaceMismatch({
+    rawText,
+    uiElements: context?.uiElements,
+    windowProjectPath: context?.projectPath,
+    windowProjectName: context?.projectName,
+    windowTitle: context?.title,
+    conversationWorkspace: conversation?.conversationWorkspace,
+  });
+  const chatTitle =
+    sanitizeBoundChatTitle(context?.activeChatTitle) ??
+    sanitizeBoundChatTitle(conversation?.chatTitle);
+  const chatPrefix = chatTitle ? `[${chatTitle}] ` : '';
+  const chatMeta = {
+    ...(chatTitle ? { chatTitle } : {}),
+    ...(wsMismatch.conversationWorkspace ? { conversationWorkspace: wsMismatch.conversationWorkspace } : {}),
+    ...(wsMismatch.mismatch
+      ? {
+          workspaceMismatch: true,
+          workspaceMismatchReason: wsMismatch.reason,
+        }
+      : {}),
+  };
+
+  // Cross-workspace guard: NEVER attribute a conversation from a different workspace
+  // as working/waiting/error status on this window!
+  if (wsMismatch.mismatch) {
+    const wsLabel = wsMismatch.conversationWorkspace || 'different workspace';
+    return {
+      markdown,
+      cleanText,
+      conversation,
+      status: 'idle',
+      oneLineStatus: `Workspace mismatch${chatTitle ? ` [${chatTitle}]` : ''} — conversation is in ${wsLabel}`,
+      ...chatMeta,
+      contentHash,
+    };
+  }
+
   const tail = markdown.slice(-1500);
   const nonEmptyLines = tail
     .split('\n')
@@ -145,8 +191,9 @@ export function analyzeAgentOutput(
         cleanText,
         conversation,
         status: 'waiting_for_input',
-        oneLineStatus: `Waiting: ${promptLine.slice(0, 80)}`,
+        oneLineStatus: `Waiting${chatTitle ? ` [${chatTitle}]` : ''}: ${promptLine.slice(0, 80)}`,
         waitingPrompt: promptLine.slice(0, 200),
+        ...chatMeta,
         contentHash,
       };
     }
@@ -160,8 +207,9 @@ export function analyzeAgentOutput(
       cleanText,
       conversation,
       status: 'waiting_for_input',
-      oneLineStatus: `Possibly stuck (${mins}m no change): ${lastNonEmptyLine.slice(0, 60)}`,
+      oneLineStatus: `Possibly stuck (${mins}m no change)${chatTitle ? ` [${chatTitle}]` : ''}: ${lastNonEmptyLine.slice(0, 60)}`,
       waitingPrompt: `Agent appears stuck — no output change for ${mins} minutes while showing "${lastNonEmptyLine.slice(0, 100)}"`,
+      ...chatMeta,
       contentHash,
     };
   }
@@ -181,8 +229,9 @@ export function analyzeAgentOutput(
           cleanText,
           conversation,
           status: 'error',
-          oneLineStatus: `Error: ${errLine.slice(0, 80)}`,
+          oneLineStatus: `Error${chatTitle ? ` [${chatTitle}]` : ''}: ${errLine.slice(0, 80)}`,
           errorSummary: errLine.slice(0, 200),
+          ...chatMeta,
           contentHash,
         };
       }
@@ -196,7 +245,12 @@ export function analyzeAgentOutput(
       cleanText,
       conversation,
       status: 'working',
-      oneLineStatus: lastNonEmptyLine ? `Working — ${lastNonEmptyLine.slice(0, 72)}` : 'Working…',
+      oneLineStatus: lastNonEmptyLine
+        ? `Working${chatTitle ? ` [${chatTitle}]` : ''} — ${lastNonEmptyLine.slice(0, 72)}`
+        : chatTitle
+          ? `Working [${chatTitle}]…`
+          : 'Working…',
+      ...chatMeta,
       contentHash,
     };
   }
@@ -207,7 +261,8 @@ export function analyzeAgentOutput(
     cleanText,
     conversation,
     status: 'idle',
-    oneLineStatus: lastNonEmptyLine ? lastNonEmptyLine.slice(0, 84) : 'Idle',
+    oneLineStatus: lastNonEmptyLine ? `${chatPrefix}${lastNonEmptyLine.slice(0, 84)}` : chatTitle ? `[${chatTitle}] Idle` : 'Idle',
+    ...chatMeta,
     contentHash,
   };
 }

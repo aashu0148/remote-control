@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -36,6 +36,12 @@ import {
   getLatencyBottleneckLabel,
   getLatencyToneClass,
 } from '../latency';
+import {
+  type AuditActorFilter,
+  type SkillsMemorySection,
+  useAppRoute,
+  useRouter,
+} from '../router';
 import { useTheme } from '../theme';
 import type {
   AuditEntry,
@@ -95,13 +101,20 @@ export const SystemPanel: React.FC<Props> = ({
   onLoggedOut,
 }) => {
   const { preference, resolved } = useTheme();
-  const [showThemeSheet, setShowThemeSheet] = useState(false);
+  const router = useRouter();
+  const route = useAppRoute();
+  const hostRoute = route.page.kind === 'host' ? route.page : null;
+  const auditFilter: AuditActorFilter = hostRoute?.auditFilter ?? 'all';
+  const expandedMemory: SkillsMemorySection = hostRoute?.expandedMemory ?? null;
+  const showThemeSheet = route.sheet?.kind === 'theme';
+  const showRollbackConfirm = route.sheet?.kind === 'rollback-review';
+  const showQuitConfirm = route.sheet?.kind === 'quit-host';
+  const deletePasskeyId = route.sheet?.kind === 'delete-passkey' ? route.sheet.passkeyId ?? null : null;
+  const deleteSttModelId = route.sheet?.kind === 'delete-stt-model' ? route.sheet.modelId ?? null : null;
 
-  const [auditFilter, setAuditFilter] = useState<string>('all');
   const [skills, setSkills] = useState<SkillMetadata[]>([]);
   const [reviews, setReviews] = useState<Array<{ filename: string; content: string; createdAt: string }>>([]);
   const [memory, setMemory] = useState<{ working: string; projects: string }>({ working: '', projects: '' });
-  const [expandedMemory, setExpandedMemory] = useState<'working' | 'projects' | 'review' | null>(null);
 
   const [claudeModel, setClaudeModel] = useState('opus');
   const [claudeProvider, setClaudeProvider] = useState<'anthropic' | 'bedrock' | 'vertex' | 'custom'>('anthropic');
@@ -119,12 +132,31 @@ export const SystemPanel: React.FC<Props> = ({
   const [keepAwakeThermalLidClosed, setKeepAwakeThermalLidClosed] = useState<boolean>(true);
 
   const [busy, setBusy] = useState(false);
-  const [showRollbackConfirm, setShowRollbackConfirm] = useState(false);
-  const [showQuitConfirm, setShowQuitConfirm] = useState(false);
   const [passkeyInfo, setPasskeyInfo] = useState<PasskeyListResponse | null>(null);
-  const [passkeyToDelete, setPasskeyToDelete] = useState<PasskeySummary | null>(null);
   const [sttBusy, setSttBusy] = useState(false);
-  const [sttModelToDelete, setSttModelToDelete] = useState<SttModelEntry | null>(null);
+
+  const passkeyToDelete: PasskeySummary | null = useMemo(() => {
+    if (!deletePasskeyId || !passkeyInfo) return null;
+    return passkeyInfo.passkeys.find((p) => p.id === deletePasskeyId) ?? null;
+  }, [deletePasskeyId, passkeyInfo]);
+
+  const sttModelToDelete: SttModelEntry | null = useMemo(() => {
+    if (!deleteSttModelId || !stt) return null;
+    const found = stt.models.find((m) => m.id === deleteSttModelId) ?? null;
+    return found && found.installed && found.canDelete ? found : null;
+  }, [deleteSttModelId, stt]);
+
+  useEffect(() => {
+    if (deletePasskeyId && passkeyInfo && !passkeyToDelete) {
+      router.closeSheet({ replace: true });
+    }
+  }, [deletePasskeyId, passkeyInfo, passkeyToDelete, router]);
+
+  useEffect(() => {
+    if (deleteSttModelId && stt && !sttModelToDelete) {
+      router.closeSheet({ replace: true });
+    }
+  }, [deleteSttModelId, stt, sttModelToDelete, router]);
 
   useEffect(() => {
     if (control?.startupState) setStartupState(control.startupState);
@@ -227,11 +259,11 @@ export const SystemPanel: React.FC<Props> = ({
     setBusy(true);
     try {
       const res = await api.rollbackReview();
-      setShowRollbackConfirm(false);
+      router.closeSheet();
       onNotify('Rolled Back', res.message);
       await loadEvolution();
     } catch (err) {
-      setShowRollbackConfirm(false);
+      router.closeSheet();
       onNotify('Rollback Failed', err instanceof Error ? err.message : 'Could not roll back');
     } finally {
       setBusy(false);
@@ -295,11 +327,11 @@ export const SystemPanel: React.FC<Props> = ({
     setBusy(true);
     try {
       await api.deletePasskey(passkeyToDelete.id);
-      setPasskeyToDelete(null);
+      router.closeSheet();
       onNotify('Passkey Removed', 'Removed from Steward host.');
       await loadPasskeys();
     } catch (err) {
-      setPasskeyToDelete(null);
+      router.closeSheet();
       onNotify('Remove Failed', err instanceof Error ? err.message : 'Could not remove passkey');
     } finally {
       setBusy(false);
@@ -319,10 +351,10 @@ export const SystemPanel: React.FC<Props> = ({
     setBusy(true);
     try {
       await api.quitHost();
-      setShowQuitConfirm(false);
+      router.closeSheet();
       onNotify('Steward Stopping', 'Quit signal sent. Remote access is shutting down.');
     } catch (err) {
-      setShowQuitConfirm(false);
+      router.closeSheet();
       onNotify('Quit Failed', err instanceof Error ? err.message : 'Failed to quit host');
     } finally {
       setBusy(false);
@@ -553,7 +585,7 @@ export const SystemPanel: React.FC<Props> = ({
       try {
         const fresh = await api.deleteSttModel(target.id);
         onSttChanged?.(fresh);
-        setSttModelToDelete(null);
+        router.closeSheet();
         onNotify('Model Removed', `Deleted ${target.name} from Steward storage.`);
       } catch (err) {
         onNotify('Delete Failed', err instanceof Error ? err.message : 'Could not delete model');
@@ -778,7 +810,7 @@ export const SystemPanel: React.FC<Props> = ({
                         {model.installed && model.canDelete && !isDownloading && (
                           <button
                             type="button"
-                            onClick={() => setSttModelToDelete(model)}
+                            onClick={() => router.openSheet({ kind: 'delete-stt-model', modelId: model.id })}
                             disabled={sttBusy}
                             aria-label={`Delete ${model.name}`}
                             className="w-11 h-11 rounded-xl bg-rose-50 active:bg-rose-100 text-rose-600 dark:bg-rose-500/12 dark:active:bg-rose-500/20 dark:text-rose-400 flex items-center justify-center shrink-0 transition active:scale-95"
@@ -797,7 +829,7 @@ export const SystemPanel: React.FC<Props> = ({
 
         <ConfirmSheet
           open={Boolean(sttModelToDelete)}
-          onClose={() => setSttModelToDelete(null)}
+          onClose={() => router.closeSheet()}
           onConfirm={() => void handleDeleteSttConfirmed()}
           title={`Delete ${sttModelToDelete?.name ?? 'model'}?`}
           description="This removes the model downloaded by Steward from your Mac to free disk space. Models belonging to Hex or other apps are never touched."
@@ -896,7 +928,11 @@ export const SystemPanel: React.FC<Props> = ({
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => setAuditFilter(opt.id)}
+                onClick={() =>
+                  router.updatePageMinor((page) =>
+                    page.kind === 'host' ? { ...page, auditFilter: opt.id } : page,
+                  )
+                }
                 className={`min-h-[38px] rounded-[10px] text-[13px] font-semibold transition ${
                   auditFilter === opt.id
                     ? 'bg-white text-slate-950 shadow-xs dark:bg-[#232938] dark:text-[#f4f6fa] dark:shadow-none'
@@ -1060,7 +1096,13 @@ export const SystemPanel: React.FC<Props> = ({
                 <div key={sec.key}>
                   <button
                     type="button"
-                    onClick={() => setExpandedMemory(open ? null : sec.key)}
+                    onClick={() =>
+                      router.updatePageMinor((page) =>
+                        page.kind === 'host'
+                          ? { ...page, expandedMemory: open ? null : sec.key }
+                          : page,
+                      )
+                    }
                     className="w-full min-h-[52px] px-4 py-3 flex items-center justify-between text-left active:bg-slate-100/80 dark:active:bg-[#1a1f2b]"
                   >
                     <span className="text-[14.5px] font-medium text-slate-950 dark:text-[#f4f6fa]">{sec.label}</span>
@@ -1082,7 +1124,7 @@ export const SystemPanel: React.FC<Props> = ({
 
           <button
             type="button"
-            onClick={() => setShowRollbackConfirm(true)}
+            onClick={() => router.openSheet({ kind: 'rollback-review' })}
             disabled={busy}
             className="w-full h-12 rounded-2xl bg-white border border-slate-200/70 active:bg-slate-100 text-slate-700 dark:bg-[#12151c] dark:border-white/[0.07] dark:text-slate-300 font-semibold text-[14.5px] flex items-center justify-center gap-2"
           >
@@ -1093,7 +1135,7 @@ export const SystemPanel: React.FC<Props> = ({
 
         <ConfirmSheet
           open={showRollbackConfirm}
-          onClose={() => setShowRollbackConfirm(false)}
+          onClose={() => router.closeSheet()}
           onConfirm={() => void handleRollbackConfirmed()}
           title="Roll Back Last Review?"
           description="This reverts Steward's ~/.steward skills and memory folder to the previous git commit."
@@ -1203,7 +1245,7 @@ export const SystemPanel: React.FC<Props> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setPasskeyToDelete(pk)}
+                      onClick={() => router.openSheet({ kind: 'delete-passkey', passkeyId: pk.id })}
                       aria-label={`Remove ${pk.label} passkey`}
                       className="w-11 h-11 rounded-xl active:bg-rose-500/10 text-slate-400 active:text-rose-600 dark:text-[#687182] dark:active:text-rose-400 flex items-center justify-center shrink-0"
                     >
@@ -1218,7 +1260,7 @@ export const SystemPanel: React.FC<Props> = ({
 
         <ConfirmSheet
           open={Boolean(passkeyToDelete)}
-          onClose={() => setPasskeyToDelete(null)}
+          onClose={() => router.closeSheet()}
           onConfirm={() => void handleDeletePasskeyConfirmed()}
           title="Remove Passkey?"
           description={
@@ -1723,7 +1765,7 @@ export const SystemPanel: React.FC<Props> = ({
 
           <button
             type="button"
-            onClick={() => setShowThemeSheet(true)}
+            onClick={() => router.openSheet({ kind: 'theme' })}
             className="w-full min-h-[54px] px-4 py-3 flex items-center justify-between gap-3 text-left active:bg-slate-100/80 dark:active:bg-[#1a1f2b]"
           >
             <span className="text-[15px] font-medium text-slate-950 dark:text-[#f4f6fa]">Appearance</span>
@@ -1748,7 +1790,7 @@ export const SystemPanel: React.FC<Props> = ({
 
         <button
           type="button"
-          onClick={() => setShowQuitConfirm(true)}
+          onClick={() => router.openSheet({ kind: 'quit-host' })}
           className="w-full min-h-[52px] px-4 py-3 flex items-center justify-center gap-2 text-[15px] font-semibold text-rose-600 active:bg-rose-50 dark:text-rose-400 dark:active:bg-rose-500/10"
         >
           <Power className="w-4 h-4" />
@@ -1756,11 +1798,11 @@ export const SystemPanel: React.FC<Props> = ({
         </button>
       </section>
 
-      <ThemeSheet open={showThemeSheet} onClose={() => setShowThemeSheet(false)} />
+      <ThemeSheet open={showThemeSheet} onClose={() => router.closeSheet()} />
 
       <ConfirmSheet
         open={showQuitConfirm}
-        onClose={() => setShowQuitConfirm(false)}
+        onClose={() => router.closeSheet()}
         onConfirm={() => void handleQuitConfirmed()}
         title="Quit Steward Host?"
         description="All remote access to your Mac will end immediately. You will need to reopen Steward on your Mac to reconnect."

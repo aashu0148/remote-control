@@ -1,7 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Compass, Laptop, ListChecks, MessageSquare, RefreshCw, WifiOff } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Compass,
+  Laptop,
+  ListChecks,
+  Loader2,
+  MessageSquare,
+  RefreshCw,
+  WifiOff,
+} from 'lucide-react';
 import { api } from './api';
 import { mergeControlStatus } from './controlSync';
+import {
+  type PrimaryTab,
+  getActiveTabForPage,
+  useAppRoute,
+  useRouter,
+} from './router';
 import {
   applyTasksDelta,
   applyTaskUpdate,
@@ -38,25 +54,26 @@ import type {
   WindowEntry,
 } from './types';
 
-type Tab = 'now' | 'tasks' | 'chat' | 'host';
+type Tab = PrimaryTab;
 
 export const App: React.FC = () => {
+  const router = useRouter();
+  const route = useAppRoute();
+  const page = route.page;
+
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
-  const [tab, setTab] = useState<Tab>('now');
-  const [hostDrilldown, setHostDrilldown] = useState<HostDrilldown>(null);
-  const [selectedWindowId, setSelectedWindowId] = useState<string | null>(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('window');
-  });
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(() => {
-    const params = new URLSearchParams(window.location.search);
-    return params.get('task');
-  });
-  const [activeTaskContextId, setActiveTaskContextId] = useState<string | null>(null);
-  const [liveViewOpen, setLiveViewOpen] = useState(false);
-  const [liveWindow, setLiveWindow] = useState<WindowEntry | null>(null);
+  const [snapshotLoaded, setSnapshotLoaded] = useState(false);
+  const [chatLoadedByChannel, setChatLoadedByChannel] = useState<Record<string, boolean>>({});
+
+  const tab: Tab = getActiveTabForPage(page);
+  const hostDrilldown: HostDrilldown = page.kind === 'host' ? page.drilldown : null;
+  const selectedWindowId: string | null = page.kind === 'window' ? page.windowId : null;
+  const selectedTaskId: string | null = page.kind === 'task' ? page.taskId : null;
+  const activeTaskContextId: string | null = page.kind === 'chat' ? page.contextTaskId : null;
+  const liveViewOpen = page.kind === 'live';
+  const liveWindowId: string | null = page.kind === 'live' ? page.windowId : null;
 
   const [screenBounds, setScreenBounds] = useState<{ width: number; height: number }>({ width: 1440, height: 900 });
   const [reconnectSeq, setReconnectSeq] = useState(0);
@@ -76,7 +93,6 @@ export const App: React.FC = () => {
   const [refreshing, setRefreshing] = useState(false);
   const [toggling, setToggling] = useState(false);
   const [toast, setToast] = useState<ToastData | null>(null);
-  const [lightbox, setLightbox] = useState<{ url: string; caption?: string } | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const viaTunnelRef = useRef<boolean>(false);
@@ -171,8 +187,10 @@ export const App: React.FC = () => {
     if (Array.isArray(snap.tasks)) setTasks((prev) => reconcileTasksSnapshot(prev, snap.tasks!));
     if (Array.isArray(snap.schedules)) setSchedules(snap.schedules);
     if (snap.chatQueues) setQueuedByChannel(snap.chatQueues);
+    setSnapshotLoaded(true);
     const generalChat = await api.getChat('general');
     setMessagesByChannel((prev) => ({ ...prev, general: generalChat.messages }));
+    setChatLoadedByChannel((prev) => ({ ...prev, general: true }));
     if (Array.isArray(generalChat.queue)) {
       setQueuedByChannel((prev) => ({ ...prev, general: generalChat.queue! }));
     }
@@ -211,6 +229,7 @@ export const App: React.FC = () => {
           .getChat('general')
           .then((r) => {
             setMessagesByChannel((prev) => ({ ...prev, general: r.messages }));
+            setChatLoadedByChannel((prev) => ({ ...prev, general: true }));
             if (Array.isArray(r.queue)) {
               setQueuedByChannel((prev) => ({ ...prev, general: r.queue! }));
             }
@@ -232,6 +251,7 @@ export const App: React.FC = () => {
             .getChat(ch)
             .then((r) => {
               setMessagesByChannel((prev) => ({ ...prev, [ch]: r.messages }));
+              setChatLoadedByChannel((prev) => ({ ...prev, [ch]: true }));
               if (Array.isArray(r.queue)) {
                 setQueuedByChannel((prev) => ({ ...prev, [ch]: r.queue! }));
               }
@@ -284,6 +304,7 @@ export const App: React.FC = () => {
               if (Array.isArray(p.tasks)) setTasks((prev) => reconcileTasksSnapshot(prev, p.tasks!));
               if (Array.isArray(p.schedules)) setSchedules(p.schedules);
               if (p.chatQueues) setQueuedByChannel(p.chatQueues);
+              setSnapshotLoaded(true);
               if (Array.isArray(p.activeRuns)) {
                 const map: Record<string, ChatRunState> = {};
                 for (const run of p.activeRuns) {
@@ -556,6 +577,7 @@ export const App: React.FC = () => {
       .getChat(channel)
       .then((r) => {
         setMessagesByChannel((prev) => ({ ...prev, [channel]: r.messages }));
+        setChatLoadedByChannel((prev) => ({ ...prev, [channel]: true }));
         if (Array.isArray(r.queue)) {
           setQueuedByChannel((prev) => ({ ...prev, [channel]: r.queue! }));
         }
@@ -577,9 +599,45 @@ export const App: React.FC = () => {
     loadChannelHistory(`task:${selectedTaskId}`);
   }, [authStatus?.authenticated, selectedTaskId, loadChannelHistory]);
 
+  useEffect(() => {
+    if (!authStatus?.authenticated || !selectedWindowId) return;
+    void api
+      .getChat(`window:${selectedWindowId}`)
+      .then((r) => {
+        setMessagesByChannel((prev) => ({ ...prev, [`window:${selectedWindowId}`]: r.messages }));
+        setChatLoadedByChannel((prev) => ({ ...prev, [`window:${selectedWindowId}`]: true }));
+      })
+      .catch(() => undefined);
+  }, [authStatus?.authenticated, selectedWindowId]);
+
   const selectedWindow = selectedWindowId ? windows.find((w) => w.id === selectedWindowId) ?? null : null;
   const selectedTask = selectedTaskId ? tasks.find((t) => t.id === selectedTaskId) ?? null : null;
   const activeTaskContext = activeTaskContextId ? tasks.find((t) => t.id === activeTaskContextId) ?? null : null;
+  const liveWindow = liveWindowId ? windows.find((w) => w.id === liveWindowId) ?? null : null;
+
+  // Clean up async deep-link targets that no longer exist once snapshot has loaded
+  useEffect(() => {
+    if (!authStatus?.authenticated || !snapshotLoaded) return;
+    if (page.kind === 'live' && page.windowId && !liveWindow) {
+      router.navigatePage({ ...page, windowId: null, modeOverride: null }, { replace: true });
+      showToast('Window Closed', 'Showing full desktop live view instead.');
+    } else if (page.kind === 'chat' && page.contextTaskId && !activeTaskContext) {
+      router.updatePageMinor((p) => (p.kind === 'chat' ? { ...p, contextTaskId: null } : p));
+    }
+  }, [authStatus?.authenticated, snapshotLoaded, page, liveWindow, activeTaskContext, router, showToast]);
+
+  // Clean up ephemeral blob lightbox param if page was reloaded
+  useEffect(() => {
+    if (route.lightbox?.url === 'local' && !router.getEphemeralLightboxUrl()) {
+      router.closeLightbox({ replace: true });
+    }
+  }, [route.lightbox, router]);
+
+  const lightboxSrc = route.lightbox
+    ? route.lightbox.url === 'local'
+      ? router.getEphemeralLightboxUrl()
+      : route.lightbox.url
+    : null;
   const managedWindowTask = useMemo(() => {
     if (!selectedWindow) return null;
     return findManagedTaskForWindow(tasks, selectedWindow);
@@ -599,13 +657,77 @@ export const App: React.FC = () => {
   }, [activeRunsByChannel, selectedTaskId]);
   const checkingTask = useMemo(() => tasks.find((t) => t.isChecking) ?? null, [tasks]);
 
+  const openTaskDetail = useCallback(
+    (taskId: string) => {
+      router.navigatePage({ kind: 'task', taskId, tab: 'thread' });
+    },
+    [router],
+  );
+
+  const handleSelectTaskObject = useCallback(
+    (t: AgentTask) => {
+      router.navigatePage({ kind: 'task', taskId: t.id, tab: 'thread' });
+    },
+    [router],
+  );
+
+  const handleSelectTaskFromGlance = useCallback(
+    (t: AgentTask) => {
+      openTaskDetail(t.id);
+    },
+    [openTaskDetail],
+  );
+
+  const discussTaskInChat = useCallback(
+    (task: AgentTask) => {
+      router.navigatePage({ kind: 'chat', contextTaskId: task.id });
+    },
+    [router],
+  );
+
+  const openWindowDetail = useCallback(
+    (win: WindowEntry) => {
+      router.navigatePage({ kind: 'window', windowId: win.id, vsCodePanel: 'auto' });
+    },
+    [router],
+  );
+
+  const openLiveView = useCallback(
+    (win: WindowEntry | null) => {
+      router.navigatePage({
+        kind: 'live',
+        windowId: win?.id ?? null,
+        modeOverride: null,
+        quality: 'auto',
+        transport: 'adaptive',
+      });
+    },
+    [router],
+  );
+
+  const openHostOverview = useCallback(() => {
+    router.navigatePage({
+      kind: 'host',
+      drilldown: null,
+      auditFilter: 'all',
+      expandedMemory: null,
+    });
+  }, [router]);
+
+  const handlePreviewImage = useCallback(
+    (url: string, caption?: string) => {
+      router.openLightbox(url, caption);
+    },
+    [router],
+  );
+
   const liveActivity: LiveActivitySummary | null = useMemo(() => {
     if (generalActiveRun && tab !== 'chat') {
       return {
         title: generalActiveRun.statusText || 'Steward is working…',
         subtitle: 'Running in Chat',
         actionLabel: 'Watch',
-        onPress: () => setTab('chat'),
+        onPress: () => router.navigatePage({ kind: 'chat', contextTaskId: null }),
       };
     }
     if (activeTaskChatRun) {
@@ -614,11 +736,7 @@ export const App: React.FC = () => {
         title: activeTaskChatRun.run.statusText || `Working on ${target?.title ?? 'task'}…`,
         subtitle: target ? `${target.title} · Task thread` : 'Running in task thread',
         actionLabel: 'Open',
-        onPress: () => {
-          setSelectedWindowId(null);
-          setSelectedTaskId(activeTaskChatRun.taskId);
-          setTab('tasks');
-        },
+        onPress: () => openTaskDetail(activeTaskChatRun.taskId),
       };
     }
     if (checkingTask && tab !== 'tasks') {
@@ -626,52 +744,11 @@ export const App: React.FC = () => {
         title: `Checking ${checkingTask.title}`,
         subtitle: `${checkingTask.shortId} · ${checkingTask.progress}%${checkingTask.windowApp ? ` · ${checkingTask.windowApp}` : ''}`,
         actionLabel: 'View',
-        onPress: () => {
-          setSelectedWindowId(null);
-          setSelectedTaskId(checkingTask.id);
-          setTab('tasks');
-        },
+        onPress: () => openTaskDetail(checkingTask.id),
       };
     }
     return null;
-  }, [generalActiveRun, activeTaskChatRun, checkingTask, tab, tasks]);
-
-  const openTaskDetail = useCallback((taskId: string) => {
-    setLiveViewOpen(false);
-    setSelectedWindowId(null);
-    setSelectedTaskId(taskId);
-    setTab('tasks');
-  }, []);
-
-  const handleSelectTaskObject = useCallback((t: AgentTask) => {
-    setSelectedTaskId(t.id);
-  }, []);
-
-  const handleSelectTaskFromGlance = useCallback((t: AgentTask) => {
-    openTaskDetail(t.id);
-  }, [openTaskDetail]);
-
-  const discussTaskInChat = useCallback((task: AgentTask) => {
-    setLiveViewOpen(false);
-    setSelectedTaskId(null);
-    setSelectedWindowId(null);
-    setActiveTaskContextId(task.id);
-    setTab('chat');
-  }, []);
-
-  const openWindowDetail = useCallback((win: WindowEntry) => {
-    setLiveViewOpen(false);
-    setSelectedTaskId(null);
-    setSelectedWindowId(win.id);
-    void api.getChat(`window:${win.id}`).then((r) =>
-      setMessagesByChannel((prev) => ({ ...prev, [`window:${win.id}`]: r.messages })),
-    );
-  }, []);
-
-  const openLiveView = useCallback((win: WindowEntry | null) => {
-    setLiveWindow(win);
-    setLiveViewOpen(true);
-  }, []);
+  }, [generalActiveRun, activeTaskChatRun, checkingTask, tab, tasks, router, openTaskDetail]);
 
   // Connecting / Offline Boot State
   if (!authStatus) {
@@ -727,9 +804,13 @@ export const App: React.FC = () => {
   const taskAttention = tasks.some((t) => t.status === 'waiting_user' || t.status === 'blocked');
   const anyTaskChecking = Boolean(checkingTask);
 
-  const isDetailScreen = liveViewOpen || Boolean(selectedWindow) || Boolean(selectedTask) || (tab === 'host' && hostDrilldown !== null);
+  const isDetailScreen =
+    liveViewOpen ||
+    page.kind === 'window' ||
+    page.kind === 'task' ||
+    (page.kind === 'host' && hostDrilldown !== null);
   const showTopHeader = !isDetailScreen;
-  const showBottomNav = !liveViewOpen && !selectedWindow && !selectedTask;
+  const showBottomNav = !liveViewOpen && page.kind !== 'window' && page.kind !== 'task';
 
   return (
     <div className="h-[100dvh] w-full max-w-[430px] mx-auto flex flex-col overflow-hidden bg-[#f5f6f8] dark:bg-[#090b0f] relative">
@@ -742,12 +823,7 @@ export const App: React.FC = () => {
           connected={connected}
           onToggleControl={() => void handleToggleControl()}
           onReconnect={() => setReconnectSeq((n) => n + 1)}
-          onOpenHost={() => {
-            setSelectedWindowId(null);
-            setSelectedTaskId(null);
-            setHostDrilldown(null);
-            setTab('host');
-          }}
+          onOpenHost={openHostOverview}
           toggling={toggling}
           liveActivity={liveActivity}
         />
@@ -760,92 +836,205 @@ export const App: React.FC = () => {
       <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {liveViewOpen ? (
           <LiveView
-            targetWindow={liveWindow ?? selectedWindow}
+            targetWindow={liveWindow}
             windows={windows}
-            onSelectWindow={(w) => setLiveWindow(w)}
+            onSelectWindow={(w) => {
+              if (page.kind === 'live') {
+                router.navigatePage({
+                  ...page,
+                  windowId: w?.id ?? null,
+                  modeOverride: null,
+                });
+              }
+            }}
             screenBounds={screenBounds}
-            onBack={() => setLiveViewOpen(false)}
+            onBack={() => router.goBackFromDetail({ kind: 'now', showBackground: false })}
           />
-        ) : selectedWindow ? (
-          <WindowDetail
-            windowEntry={selectedWindow}
-            windows={windows}
-            messages={messagesByChannel[`window:${selectedWindow.id}`] ?? []}
-            control={control}
-            managedTask={managedWindowTask}
-            onOpenTask={openTaskDetail}
-            onSelectWindow={(w) => openWindowDetail(w)}
-            onResumeControl={() => void handleResumeControl()}
-            onBack={() => setSelectedWindowId(null)}
-            onOpenLiveView={(w) => openLiveView(w)}
-            onClosed={() => {
-              setSelectedWindowId(null);
-              void handleRefreshWindows();
-            }}
-            onPreviewImage={(url, caption) => setLightbox({ url, caption })}
-            onNotify={showToast}
-            voiceEnabled={Boolean(stt?.active)}
-          />
-        ) : selectedTask ? (
-          <TaskDetailView
-            task={selectedTask}
-            allTasks={tasks}
-            windows={windows}
-            messages={messagesByChannel[`task:${selectedTask.id}`] ?? []}
-            activeRun={activeRunsByChannel[`task:${selectedTask.id}`] ?? null}
-            queue={queuedByChannel[`task:${selectedTask.id}`] ?? []}
-            connected={connected}
-            control={control}
-            confirmations={confirmations}
-            onSyncChat={(messages, activeRun, queue) => {
-              const ch = `task:${selectedTask.id}`;
-              setMessagesByChannel((prev) => ({ ...prev, [ch]: messages }));
-              if (Array.isArray(queue)) {
-                setQueuedByChannel((prev) => ({ ...prev, [ch]: queue }));
-              }
-              setActiveRunsByChannel((prev) => {
-                const next = { ...prev };
-                if (activeRun && activeRun.status === 'running') {
-                  next[ch] = activeRun;
-                } else {
-                  delete next[ch];
+        ) : page.kind === 'window' ? (
+          selectedWindow ? (
+            <WindowDetail
+              windowEntry={selectedWindow}
+              windows={windows}
+              messages={messagesByChannel[`window:${selectedWindow.id}`] ?? []}
+              control={control}
+              managedTask={managedWindowTask}
+              onOpenTask={openTaskDetail}
+              onSelectWindow={(w) => openWindowDetail(w)}
+              onResumeControl={() => void handleResumeControl()}
+              onBack={() => router.goBackFromDetail({ kind: 'now', showBackground: false })}
+              onOpenLiveView={(w) => openLiveView(w)}
+              onClosed={() => {
+                router.goBackFromDetail({ kind: 'now', showBackground: false });
+                void handleRefreshWindows();
+              }}
+              onPreviewImage={handlePreviewImage}
+              onNotify={showToast}
+              voiceEnabled={Boolean(stt?.active)}
+            />
+          ) : (
+            <div className="flex-1 min-h-0 flex flex-col bg-[#f5f6f8] dark:bg-[#090b0f]">
+              <header className="safe-top shrink-0 px-3 pb-2.5 bg-[#f5f6f8]/92 dark:bg-[#090b0f]/92 backdrop-blur-xl border-b border-slate-200/70 dark:border-white/[0.06] flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => router.goBackFromDetail({ kind: 'now', showBackground: false })}
+                  aria-label="Back to Now"
+                  className="w-11 h-11 -ml-1 rounded-xl active:bg-slate-200/70 dark:active:bg-white/[0.06] text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+                <h2 className="text-[16px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
+                  {snapshotLoaded ? 'Window Not Open' : 'Loading Window…'}
+                </h2>
+              </header>
+              <div className="flex-1 flex flex-col items-center justify-center px-6 text-center gap-4">
+                {!snapshotLoaded ? (
+                  <>
+                    <Loader2 className="w-7 h-7 animate-spin text-emerald-600 dark:text-emerald-400" />
+                    <div className="text-[14px] text-slate-500 dark:text-[#9ba3b4]">
+                      Loading window details from your Mac…
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="w-12 h-12 rounded-2xl bg-white border border-slate-200/80 dark:bg-[#12151c] dark:border-white/[0.08] text-slate-500 dark:text-[#9ba3b4] flex items-center justify-center">
+                      <AlertCircle className="w-6 h-6" />
+                    </div>
+                    <div className="space-y-1 max-w-[260px]">
+                      <div className="text-[16px] font-semibold text-slate-950 dark:text-white">
+                        Window no longer open
+                      </div>
+                      <p className="text-[13.5px] text-slate-500 dark:text-[#9ba3b4] leading-relaxed">
+                        This window may have been closed or restarted on your Mac.
+                      </p>
+                    </div>
+                    <div className="flex flex-col w-full max-w-[240px] gap-2">
+                      <button
+                        type="button"
+                        onClick={() => router.navigatePage({ kind: 'now', showBackground: false }, { replace: true })}
+                        className="h-12 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[15px]"
+                      >
+                        Back to Now
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRefreshWindows()}
+                        disabled={refreshing}
+                        className="h-11 rounded-2xl bg-white border border-slate-200/80 active:bg-slate-100 text-slate-800 dark:bg-[#12151c] dark:border-white/[0.08] dark:text-slate-200 font-medium text-[14px] flex items-center justify-center gap-2 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin' : ''}`} />
+                        <span>Refresh Windows</span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          )
+        ) : page.kind === 'task' ? (
+          selectedTask ? (
+            <TaskDetailView
+              task={selectedTask}
+              allTasks={tasks}
+              windows={windows}
+              messages={messagesByChannel[`task:${selectedTask.id}`] ?? []}
+              chatLoaded={Boolean(chatLoadedByChannel[`task:${selectedTask.id}`])}
+              activeRun={activeRunsByChannel[`task:${selectedTask.id}`] ?? null}
+              queue={queuedByChannel[`task:${selectedTask.id}`] ?? []}
+              connected={connected}
+              control={control}
+              confirmations={confirmations}
+              onSyncChat={(messages, activeRun, queue) => {
+                const ch = `task:${selectedTask.id}`;
+                setMessagesByChannel((prev) => ({ ...prev, [ch]: messages }));
+                setChatLoadedByChannel((prev) => ({ ...prev, [ch]: true }));
+                if (Array.isArray(queue)) {
+                  setQueuedByChannel((prev) => ({ ...prev, [ch]: queue }));
                 }
-                return next;
-              });
-            }}
-            onQueueChanged={(queue) => {
-              const ch = `task:${selectedTask.id}`;
-              setQueuedByChannel((prev) => ({ ...prev, [ch]: queue }));
-            }}
-            onResumeControl={() => void handleResumeControl()}
-            onResolveConfirmation={(id, approve) => void handleResolveConfirmation(id, approve)}
-            onRecheckPending={recheckPendingItems}
-            onBack={() => setSelectedTaskId(null)}
-            onDiscussInChat={discussTaskInChat}
-            onOpenWindow={(winId) => {
-              const target = windows.find((w) => w.id === winId);
-              if (target) {
-                openWindowDetail(target);
-              } else {
-                setSelectedTaskId(null);
-                setSelectedWindowId(winId);
-              }
-            }}
-            onPreviewImage={(url, caption) => setLightbox({ url, caption })}
-            onTaskChanged={handleTaskUpdated}
-            onTaskDeleted={(deletedId) => {
-              setSelectedTaskId(null);
-              if (activeTaskContextId === deletedId) setActiveTaskContextId(null);
-              setTasks((prev) => prev.filter((t) => t.id !== deletedId));
-            }}
-            onNotify={showToast}
-            voiceEnabled={Boolean(stt?.active)}
-          />
+                setActiveRunsByChannel((prev) => {
+                  const next = { ...prev };
+                  if (activeRun && activeRun.status === 'running') {
+                    next[ch] = activeRun;
+                  } else {
+                    delete next[ch];
+                  }
+                  return next;
+                });
+              }}
+              onQueueChanged={(queue) => {
+                const ch = `task:${selectedTask.id}`;
+                setQueuedByChannel((prev) => ({ ...prev, [ch]: queue }));
+              }}
+              onResumeControl={() => void handleResumeControl()}
+              onResolveConfirmation={(id, approve) => void handleResolveConfirmation(id, approve)}
+              onRecheckPending={recheckPendingItems}
+              onBack={() => router.goBackFromDetail({ kind: 'tasks', segment: 'active' })}
+              onDiscussInChat={discussTaskInChat}
+              onOpenWindow={(winId) => {
+                router.navigatePage({ kind: 'window', windowId: winId, vsCodePanel: 'auto' });
+              }}
+              onPreviewImage={handlePreviewImage}
+              onTaskChanged={handleTaskUpdated}
+              onTaskDeleted={(deletedId) => {
+                setTasks((prev) => prev.filter((t) => t.id !== deletedId));
+                router.goBackFromDetail({ kind: 'tasks', segment: 'active' });
+              }}
+              onNotify={showToast}
+              voiceEnabled={Boolean(stt?.active)}
+            />
+          ) : (
+            <div className="flex-1 min-h-0 flex flex-col bg-[#f5f6f8] dark:bg-[#090b0f]">
+              <header className="safe-top shrink-0 px-3 pb-2.5 bg-[#f5f6f8]/92 dark:bg-[#090b0f]/92 backdrop-blur-xl border-b border-slate-200/70 dark:border-white/[0.06] flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => router.goBackFromDetail({ kind: 'tasks', segment: 'active' })}
+                  aria-label="Back to Tasks"
+                  className="w-11 h-11 -ml-1 rounded-xl active:bg-slate-200/70 dark:active:bg-white/[0.06] text-slate-700 dark:text-slate-300 flex items-center justify-center shrink-0"
+                >
+                  <ArrowLeft className="w-5 h-5" />
+                </button>
+                <h2 className="text-[16px] font-semibold text-slate-950 dark:text-[#f4f6fa] truncate">
+                  {snapshotLoaded ? 'Task Not Found' : 'Loading Task…'}
+                </h2>
+              </header>
+              <div className="flex-1 flex flex-col items-center justify-center px-6 text-center gap-4">
+                {!snapshotLoaded ? (
+                  <>
+                    <Loader2 className="w-7 h-7 animate-spin text-emerald-600 dark:text-emerald-400" />
+                    <div className="text-[14px] text-slate-500 dark:text-[#9ba3b4]">
+                      Loading task thread and plan…
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="w-12 h-12 rounded-2xl bg-white border border-slate-200/80 dark:bg-[#12151c] dark:border-white/[0.08] text-slate-500 dark:text-[#9ba3b4] flex items-center justify-center">
+                      <AlertCircle className="w-6 h-6" />
+                    </div>
+                    <div className="space-y-1 max-w-[260px]">
+                      <div className="text-[16px] font-semibold text-slate-950 dark:text-white">
+                        Task not found
+                      </div>
+                      <p className="text-[13.5px] text-slate-500 dark:text-[#9ba3b4] leading-relaxed">
+                        This task may have been deleted or no longer exists on your Mac.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => router.navigatePage({ kind: 'tasks', segment: 'active' }, { replace: true })}
+                      className="h-12 px-6 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[15px]"
+                    >
+                      Go to Tasks
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          )
         ) : tab === 'now' ? (
           <GlanceView
             windows={windows}
             confirmations={confirmations}
             tasks={tasks}
+            snapshotLoaded={snapshotLoaded}
             control={control}
             onSelectWindow={openWindowDetail}
             onOpenLiveView={openLiveView}
@@ -855,7 +1044,7 @@ export const App: React.FC = () => {
             refreshing={refreshing}
             onResolveConfirmation={(id, approve) => void handleResolveConfirmation(id, approve)}
             onRecheckPending={recheckPendingItems}
-            onPreviewImage={(url, caption) => setLightbox({ url, caption })}
+            onPreviewImage={handlePreviewImage}
             onNotify={showToast}
           />
         ) : tab === 'tasks' ? (
@@ -863,6 +1052,7 @@ export const App: React.FC = () => {
             tasks={tasks}
             schedules={schedules}
             windows={windows}
+            snapshotLoaded={snapshotLoaded}
             onSelectTask={handleSelectTaskObject}
             onDiscussTask={discussTaskInChat}
             onTasksChanged={setTasks}
@@ -874,6 +1064,7 @@ export const App: React.FC = () => {
         ) : tab === 'chat' ? (
           <GeneralChat
             messages={messagesByChannel.general ?? []}
+            chatLoaded={Boolean(chatLoadedByChannel.general)}
             activeRun={generalActiveRun}
             queue={queuedByChannel.general ?? []}
             connected={connected}
@@ -881,10 +1072,16 @@ export const App: React.FC = () => {
             control={control}
             tasks={tasks}
             activeTaskContext={activeTaskContext}
-            onSelectTaskContext={(t) => setActiveTaskContextId(t?.id ?? null)}
+            onSelectTaskContext={(t) => {
+              router.navigatePage(
+                { kind: 'chat', contextTaskId: t?.id ?? null },
+                { replace: !route.sheet },
+              );
+            }}
             onOpenTask={openTaskDetail}
             onSyncChat={(messages, activeRun, queue) => {
               setMessagesByChannel((prev) => ({ ...prev, general: messages }));
+              setChatLoadedByChannel((prev) => ({ ...prev, general: true }));
               if (Array.isArray(queue)) {
                 setQueuedByChannel((prev) => ({ ...prev, general: queue }));
               }
@@ -904,13 +1101,29 @@ export const App: React.FC = () => {
             onResumeControl={() => void handleResumeControl()}
             onResolveConfirmation={(id, approve) => void handleResolveConfirmation(id, approve)}
             onRecheckPending={recheckPendingItems}
-            onPreviewImage={(url, caption) => setLightbox({ url, caption })}
+            onPreviewImage={handlePreviewImage}
             voiceEnabled={Boolean(stt?.active)}
           />
         ) : (
           <SystemPanel
             drilldown={hostDrilldown}
-            onChangeDrilldown={setHostDrilldown}
+            onChangeDrilldown={(next) => {
+              if (next === null) {
+                router.goBackFromDetail({
+                  kind: 'host',
+                  drilldown: null,
+                  auditFilter: 'all',
+                  expandedMemory: null,
+                });
+              } else {
+                router.navigatePage({
+                  kind: 'host',
+                  drilldown: next,
+                  auditFilter: 'all',
+                  expandedMemory: null,
+                });
+              }
+            }}
             health={health}
             control={control}
             keepAwake={keepAwake}
@@ -920,12 +1133,12 @@ export const App: React.FC = () => {
             connected={connected}
             auditEntries={auditEntries}
             onRefreshAudit={() => void handleRefreshAudit()}
-            onPreviewImage={(url, caption) => setLightbox({ url, caption })}
+            onPreviewImage={handlePreviewImage}
             onNotify={showToast}
             onLoggedOut={() => {
-              setSelectedWindowId(null);
-              setSelectedTaskId(null);
-              setHostDrilldown(null);
+              setSnapshotLoaded(false);
+              setChatLoadedByChannel({});
+              router.resetTo({ kind: 'now', showBackground: false });
               void checkAuth();
             }}
           />
@@ -963,8 +1176,15 @@ export const App: React.FC = () => {
                 key={item.id}
                 type="button"
                 onClick={() => {
-                  if (item.id === 'host') setHostDrilldown(null);
-                  setTab(item.id);
+                  if (item.id === 'now') {
+                    router.navigatePage({ kind: 'now', showBackground: false });
+                  } else if (item.id === 'tasks') {
+                    router.navigatePage({ kind: 'tasks', segment: 'active' });
+                  } else if (item.id === 'chat') {
+                    router.navigatePage({ kind: 'chat', contextTaskId: null });
+                  } else {
+                    openHostOverview();
+                  }
                 }}
                 className={`min-h-[52px] py-1.5 flex flex-col items-center justify-center gap-1 rounded-2xl transition active:scale-95 ${
                   active
@@ -992,9 +1212,9 @@ export const App: React.FC = () => {
 
       {/* Full-Screen Zoomable Screenshot Lightbox */}
       <ImageLightbox
-        src={lightbox?.url ?? null}
-        caption={lightbox?.caption}
-        onClose={() => setLightbox(null)}
+        src={lightboxSrc}
+        caption={route.lightbox?.caption}
+        onClose={() => router.closeLightbox()}
       />
     </div>
   );

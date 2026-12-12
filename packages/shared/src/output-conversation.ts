@@ -4,6 +4,13 @@ import type {
   ReaderSource,
   WindowConversation,
 } from './types.js';
+import {
+  DIFFERENT_WORKSPACE_BANNER_RE,
+  detectConversationWorkspaceMismatch,
+  extractActiveChatTitleFromText,
+  sanitizeBoundChatTitle,
+  type WorkspaceUiElementHint,
+} from './chat-binding.js';
 import type { AgentKind } from './output-analyzer.js';
 
 export interface ParseConversationContext {
@@ -11,6 +18,10 @@ export interface ParseConversationContext {
   title?: string;
   agentKind?: AgentKind;
   source?: ReaderSource;
+  projectPath?: string;
+  projectName?: string;
+  activeChatTitle?: string;
+  uiElements?: WorkspaceUiElementHint[];
 }
 
 const CLOCK_TIME_RE = /^\d{1,2}:\d{2}\s*(?:AM|PM)$/i;
@@ -40,6 +51,7 @@ const ANTIGRAVITY_CHROME_RE: RegExp[] = [
   /^(?:New Conversation|Automations|Plugins|Running|Idle|Settings|Archive conversation|More options|Open IDE|Hide Seasonal Touches|Message input|Add context|Record voice memo|Start Voice mode)$/i,
   /^Good to see you,\s+.+What's next\??$/i,
   /^(?:Where the agent runs|Select project|Branch|Select model|Agent permissions preset selector),\s*current:/i,
+  DIFFERENT_WORKSPACE_BANNER_RE,
 ];
 
 const VSCODE_CHROME_RE: RegExp[] = [
@@ -1011,7 +1023,13 @@ function parseAntigravityConversation(
   flushTurn();
 
   const chatTitle =
-    ctx.title && ctx.title.toLowerCase() !== 'antigravity' ? ctx.title : undefined;
+    sanitizeBoundChatTitle(ctx.activeChatTitle) ??
+    extractActiveChatTitleFromText(lines.join('\n'), {
+      app: ctx.app,
+      windowTitle: ctx.title,
+      projectName: ctx.projectName,
+      projectPath: ctx.projectPath,
+    });
   return finalizeConversation('chat', messages, stripped, chatTitle);
 }
 
@@ -1323,7 +1341,14 @@ function parseIdeChatConversation(
 
   flushTurn();
 
-  const chatTitle = ctx.title?.split(/\s+[—–]\s+/)[0]?.trim() || undefined;
+  const chatTitle =
+    sanitizeBoundChatTitle(ctx.activeChatTitle) ??
+    extractActiveChatTitleFromText(lines.join('\n'), {
+      app: ctx.app,
+      windowTitle: ctx.title,
+      projectName: ctx.projectName,
+      projectPath: ctx.projectPath,
+    });
   return finalizeConversation('chat', messages, stripped, chatTitle);
 }
 
@@ -1561,16 +1586,34 @@ export function parseWindowConversation(
   const appLower = (ctx.app ?? '').toLowerCase();
   const kind = ctx.agentKind;
 
+  const attachWorkspaceMeta = (conv: WindowConversation): WindowConversation => {
+    const wsMismatch = detectConversationWorkspaceMismatch({
+      rawText: normalized,
+      uiElements: ctx.uiElements,
+      windowProjectPath: ctx.projectPath,
+      windowProjectName: ctx.projectName,
+      windowTitle: ctx.title,
+    });
+    if (!wsMismatch.mismatch && !wsMismatch.conversationWorkspace) {
+      return conv;
+    }
+    return {
+      ...conv,
+      ...(wsMismatch.conversationWorkspace ? { conversationWorkspace: wsMismatch.conversationWorkspace } : {}),
+      ...(wsMismatch.mismatch ? { workspaceMismatch: true, workspaceMismatchReason: wsMismatch.reason } : {}),
+    };
+  };
+
   if (kind === 'terminal' || ctx.source === 'terminal' || /\b(terminal|iterm2?|warp|ghostty|alacritty|kitty|wezterm)\b/.test(appLower)) {
     return parseTerminalConversation(lines, ctx);
   }
 
   if (kind === 'conductor' || appLower.includes('conductor')) {
-    return parseConductorConversation(lines, ctx);
+    return attachWorkspaceMeta(parseConductorConversation(lines, ctx));
   }
 
   if (kind === 'antigravity' || appLower.includes('antigravity')) {
-    return parseAntigravityConversation(lines, ctx);
+    return attachWorkspaceMeta(parseAntigravityConversation(lines, ctx));
   }
 
   if (
@@ -1581,7 +1624,7 @@ export function parseWindowConversation(
     kind === 'chatgpt' ||
     /\b(code|claude|codex|cursor|chatgpt)\b/.test(appLower)
   ) {
-    return parseIdeChatConversation(lines, ctx);
+    return attachWorkspaceMeta(parseIdeChatConversation(lines, ctx));
   }
 
   // Generic / other window: clean prose & code blocks without fake role labels

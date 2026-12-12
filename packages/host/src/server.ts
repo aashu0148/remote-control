@@ -395,10 +395,10 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       payload: { kind, title, body, windowId, taskId, timestamp: new Date().toISOString() },
     });
     const url = taskId
-      ? `/?task=${encodeURIComponent(taskId)}`
+      ? `/tasks/${encodeURIComponent(taskId)}`
       : windowId
-        ? `/?window=${encodeURIComponent(windowId)}`
-        : '/';
+        ? `/windows/${encodeURIComponent(windowId)}`
+        : '/now';
     void push.send({ kind, title, body, windowId, url });
   };
 

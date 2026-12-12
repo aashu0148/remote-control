@@ -3,13 +3,16 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type {
-  AgentTask,
-  ChatMessage,
-  ConfirmationRequest,
-  InteractivePrompt,
-  StructuredOutput,
-  WindowEntry,
+import {
+  chatTitlesMatch,
+  isIdeQuickActionKind,
+  sanitizeBoundChatTitle,
+  type AgentTask,
+  type ChatMessage,
+  type ConfirmationRequest,
+  type InteractivePrompt,
+  type StructuredOutput,
+  type WindowEntry,
 } from '@steward/shared';
 import type { StewardAgent } from './agent.js';
 import type { AuditAndJournalStore } from './audit.js';
@@ -881,7 +884,18 @@ export class PendingRecheckEngine {
         .readWindowOutput(boundWin.id, { allowOcr: false })
         .catch(() => prevCachedOutput ?? null);
       const freshWin = this.deps.inventory.getWindow(boundWin.id) ?? boundWin;
-      const liveStatus = liveOutput?.status ?? freshWin.status;
+      const observedChat = sanitizeBoundChatTitle(
+        liveOutput?.chatTitle ?? liveOutput?.conversation?.chatTitle ?? freshWin.activeChatTitle,
+      );
+      const isCrossWorkspace = Boolean(liveOutput?.workspaceMismatch || freshWin.workspaceMismatch);
+      const isChatMismatch = Boolean(
+        freshTask.chatTitle &&
+          ((observedChat && !chatTitlesMatch(freshTask.chatTitle, observedChat)) ||
+            (!observedChat && isIdeQuickActionKind(freshWin.agentKind))),
+      );
+
+      // Never auto-resolve a task using a cross-workspace conversation or a different chat on screen!
+      const liveStatus = isCrossWorkspace || isChatMismatch ? null : (liveOutput?.status ?? freshWin.status);
 
       // 3a. Bound coding agent window is actively working again -> user unblocked/answered it directly!
       if (liveStatus === 'working') {

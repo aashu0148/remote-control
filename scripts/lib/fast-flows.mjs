@@ -753,6 +753,9 @@ export async function executeHandTask(args, injectedDeps = null) {
           expectedRepo: sendJson.expectedRepo || undefined,
           expectedApp: sendJson.expectedApp || undefined,
           actualProjectPath: sendJson.actualProjectPath || undefined,
+          workspaceMismatch: sendJson.workspaceMismatch || undefined,
+          workspaceMismatchReason: sendJson.workspaceMismatchReason || undefined,
+          conversationWorkspace: sendJson.conversationWorkspace || undefined,
           window: summarizeWin(win),
           detail: ok ? sendJson.detail || `Delivered task to ${win.app} (${win.title})` : undefined,
           error: ok ? undefined : sendJson.error || 'Delivery verification failed',
@@ -786,6 +789,7 @@ export async function executeHandTask(args, injectedDeps = null) {
         'wrong_folder',
         'project_unverified',
         'project_mismatch',
+        'conversation_workspace_mismatch',
       ]);
       if (message && (!parsed.reason || !alreadyVerifiedReasons.has(parsed.reason))) {
         try {

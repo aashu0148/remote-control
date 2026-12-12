@@ -116,6 +116,10 @@ export interface WindowEntry {
   agentKind: 'antigravity' | 'claude' | 'codex' | 'chatgpt' | 'cursor' | 'vscode' | 'conductor' | 'terminal' | 'other';
   status: WindowStatus;
   oneLineStatus: string;
+  activeChatTitle?: string;
+  workspaceMismatch?: boolean;
+  workspaceMismatchReason?: string;
+  conversationWorkspace?: string;
   lastChangedAt: string;
   readerSource: ReaderSource;
   needsAttention: boolean;
@@ -163,6 +167,9 @@ export interface ConversationMessage {
 export interface WindowConversation {
   mode: 'chat' | 'terminal' | 'document';
   chatTitle?: string;
+  conversationWorkspace?: string;
+  workspaceMismatch?: boolean;
+  workspaceMismatchReason?: string;
   messages: ConversationMessage[];
   cleanText: string;
   strippedChromeLines?: number;
@@ -180,6 +187,10 @@ export interface StructuredOutput {
   capturedAt: string;
   status: WindowStatus;
   oneLineStatus: string;
+  chatTitle?: string;
+  conversationWorkspace?: string;
+  workspaceMismatch?: boolean;
+  workspaceMismatchReason?: string;
   waitingPrompt?: string;
   errorSummary?: string;
   contentHash: string;
@@ -241,6 +252,9 @@ export interface IdeActionResult {
   historyVisible?: boolean;
   chats?: IdeChatItem[];
   selectedChat?: string;
+  workspaceMismatch?: boolean;
+  workspaceMismatchReason?: string;
+  conversationWorkspace?: string;
   delivered?: boolean;
   replyText?: string;
   screenshotUrl?: string;

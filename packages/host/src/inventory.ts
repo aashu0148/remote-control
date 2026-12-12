@@ -6,10 +6,13 @@ import WebSocket from 'ws';
 import {
   analyzeAgentOutput,
   classifyAgentApp,
+  isIdeQuickActionKind,
+  sanitizeBoundChatTitle,
   type ReaderSource,
   type StructuredOutput,
   type WindowEntry,
   type WindowStatus,
+  type WorkspaceUiElementHint,
 } from '@steward/shared';
 import type { ScriptRunner } from './scripts-runner.js';
 import type { WindowContextEnricher } from './window-context.js';
@@ -465,6 +468,9 @@ export class WindowInventory extends EventEmitter {
     let source: ReaderSource = 'none';
     let dialogs: string[] = [];
     let readError: string | undefined;
+    let readWindowTitle: string | undefined;
+    let detectedChatTitle: string | undefined;
+    let uiElements: WorkspaceUiElementHint[] | undefined;
 
     const parseReadPayload = (raw: string) => {
       const jsonLine = raw.split('\n').filter((l) => l.trim().startsWith('{')).pop() ?? raw;
@@ -474,6 +480,9 @@ export class WindowInventory extends EventEmitter {
         dialogs?: string[];
         error?: string;
         matchedWindow?: boolean;
+        windowTitle?: string;
+        chatTitle?: string;
+        activeChatTitle?: string;
       };
     };
 
@@ -488,6 +497,8 @@ export class WindowInventory extends EventEmitter {
           rawText = parsed.text ?? '';
           source = parsed.source ?? 'none';
           dialogs = parsed.dialogs ?? [];
+          readWindowTitle = parsed.windowTitle || undefined;
+          detectedChatTitle = sanitizeBoundChatTitle(parsed.activeChatTitle ?? parsed.chatTitle);
         }
       }
     } catch (err) {
@@ -555,6 +566,39 @@ export class WindowInventory extends EventEmitter {
       }
     }
 
+    // Read-only UI metadata pass for IDE windows: captures active conversation title
+    // (e.g. Antigravity "Conversation: <title>" button or VS Code active tab) and any
+    // workspace selector / cross-workspace banner elements without stealing focus.
+    if (!isHardWindowMismatch && isIdeQuickActionKind(win.agentKind) && source === 'accessibility' && rawText.trim().length > 0) {
+      try {
+        const uiRaw = await this.runner.runOsScript('inspect-ui', [String(win.pid), win.id], 2500);
+        if (uiRaw) {
+          const jsonLine = uiRaw.split('\n').filter((l) => l.trim().startsWith('{')).pop() ?? uiRaw;
+          const uiParsed = JSON.parse(jsonLine) as {
+            trusted?: boolean;
+            matchedWindow?: boolean;
+            windowTitle?: string;
+            elements?: Array<WorkspaceUiElementHint & { selected?: boolean }>;
+          };
+          if (uiParsed.trusted !== false && uiParsed.matchedWindow !== false && Array.isArray(uiParsed.elements)) {
+            uiElements = uiParsed.elements;
+            if (!readWindowTitle && uiParsed.windowTitle) {
+              readWindowTitle = uiParsed.windowTitle;
+            }
+            if (!detectedChatTitle) {
+              detectedChatTitle = this.extractActiveChatTitleFromUi(
+                win.agentKind,
+                uiParsed.elements,
+                win.projectName,
+              );
+            }
+          }
+        }
+      } catch {
+        // Optional metadata pass — never fail window read if inspect-ui is unavailable
+      }
+    }
+
     this.lastDialogsByWin.set(win.id, dialogs);
 
     const now = Date.now();
@@ -569,9 +613,13 @@ export class WindowInventory extends EventEmitter {
 
     const analyzed = analyzeAgentOutput(augmentedText, prevHash, secondsSinceChange, 300, {
       app: win.app,
-      title: win.title,
+      title: readWindowTitle || win.title,
       agentKind: win.agentKind,
       source,
+      projectPath: win.projectPath,
+      projectName: win.projectName,
+      activeChatTitle: detectedChatTitle,
+      uiElements,
     });
     const contentChanged = prevHash !== analyzed.contentHash;
     if (contentChanged) {
@@ -596,7 +644,7 @@ export class WindowInventory extends EventEmitter {
     const structured: StructuredOutput = {
       windowId: win.id,
       app: win.app,
-      title: win.title,
+      title: readWindowTitle || win.title,
       markdown: analyzed.markdown || unreadableMessage,
       rawText: augmentedText,
       cleanText: analyzed.cleanText || undefined,
@@ -605,6 +653,10 @@ export class WindowInventory extends EventEmitter {
       capturedAt: new Date(now).toISOString(),
       status: analyzed.status,
       oneLineStatus,
+      chatTitle: analyzed.chatTitle,
+      conversationWorkspace: analyzed.conversationWorkspace,
+      workspaceMismatch: analyzed.workspaceMismatch,
+      workspaceMismatchReason: analyzed.workspaceMismatchReason,
       waitingPrompt: analyzed.waitingPrompt,
       errorSummary: analyzed.errorSummary,
       contentHash: analyzed.contentHash,
@@ -615,21 +667,90 @@ export class WindowInventory extends EventEmitter {
     return structured;
   }
 
+  private extractActiveChatTitleFromUi(
+    agentKind: WindowEntry['agentKind'],
+    elements: Array<WorkspaceUiElementHint & { selected?: boolean }>,
+    projectName?: string,
+  ): string | undefined {
+    const projectLower = projectName?.trim().toLowerCase() ?? '';
+    const labelOf = (el: WorkspaceUiElementHint) =>
+      String(el.title || el.description || el.help || el.value || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    if (agentKind === 'antigravity') {
+      const convBtn = elements.find(
+        (e) => e.role === 'AXButton' && /^conversation\s*:/i.test(labelOf(e)),
+      );
+      if (convBtn) {
+        return sanitizeBoundChatTitle(labelOf(convBtn).replace(/^conversation\s*:/i, '').trim());
+      }
+      const selectedItem = elements.find(
+        (e) =>
+          e.selected === true &&
+          (e.role === 'AXLink' || e.role === 'AXButton' || e.role === 'AXRow' || e.role === 'AXTab') &&
+          labelOf(e).length >= 3,
+      );
+      if (selectedItem) {
+        const clean = sanitizeBoundChatTitle(labelOf(selectedItem).replace(/^conversation\s*:/i, '').trim());
+        if (clean && clean.toLowerCase() !== projectLower) return clean;
+      }
+      return undefined;
+    }
+
+    if (agentKind === 'vscode') {
+      const activeTab = elements.find(
+        (e) =>
+          (e.role === 'AXTab' || e.role === 'AXRadioButton') &&
+          (e.selected === true || e.value === '1' || /\bactive\b/i.test(String(e.description ?? ''))) &&
+          labelOf(e).length >= 3,
+      );
+      if (activeTab) {
+        const clean = sanitizeBoundChatTitle(
+          labelOf(activeTab).replace(/(?:,\s*(?:tab|active|selected|preview|modified|dirty|pinned|editors?))+$/i, '').trim(),
+        );
+        if (clean && !/\.[a-z0-9]{1,6}$/i.test(clean) && clean.toLowerCase() !== projectLower) {
+          return clean;
+        }
+      }
+      return undefined;
+    }
+
+    if (agentKind === 'conductor') {
+      const selected = elements.find(
+        (e) =>
+          e.selected === true &&
+          (e.role === 'AXButton' || e.role === 'AXRow' || e.role === 'AXTab') &&
+          labelOf(e).length >= 3,
+      );
+      if (selected) {
+        const clean = sanitizeBoundChatTitle(labelOf(selected));
+        if (clean && clean.toLowerCase() !== projectLower) return clean;
+      }
+    }
+    return undefined;
+  }
+
   private applyOutputToWindow(windowId: string, output: StructuredOutput, contentChanged = false): void {
     const idx = this.windows.findIndex((w) => w.id === windowId);
     if (idx === -1) return;
     const prevStatus = this.prevStatusByWin.get(windowId) ?? this.windows[idx].status;
+    const isMismatch = Boolean(output.workspaceMismatch);
     const updated: WindowEntry = {
       ...this.windows[idx],
-      status: output.status,
+      status: isMismatch ? 'idle' : output.status,
       oneLineStatus: output.oneLineStatus,
+      activeChatTitle: output.chatTitle,
+      workspaceMismatch: output.workspaceMismatch,
+      workspaceMismatchReason: output.workspaceMismatchReason,
+      conversationWorkspace: output.conversationWorkspace,
       readerSource: output.source,
       lastChangedAt: new Date(this.lastChangedByWin.get(windowId) ?? Date.now()).toISOString(),
-      needsAttention: output.status === 'waiting_for_input' || output.status === 'error',
-      attentionReason: output.waitingPrompt ?? output.errorSummary,
+      needsAttention: isMismatch ? false : output.status === 'waiting_for_input' || output.status === 'error',
+      attentionReason: isMismatch ? undefined : (output.waitingPrompt ?? output.errorSummary),
     };
     this.windows[idx] = updated;
-    this.prevStatusByWin.set(windowId, output.status);
+    this.prevStatusByWin.set(windowId, updated.status);
 
     const outputEvent: WindowOutputEvent = {
       window: updated,
@@ -639,11 +760,11 @@ export class WindowInventory extends EventEmitter {
     };
     this.emit('output', outputEvent);
 
-    if (prevStatus !== output.status) {
+    if (!isMismatch && prevStatus !== updated.status) {
       const transition: WindowTransitionEvent = {
         window: updated,
         previousStatus: prevStatus,
-        nextStatus: output.status,
+        nextStatus: updated.status,
         reason: output.waitingPrompt ?? output.errorSummary ?? output.oneLineStatus,
       };
       this.emit('transition', transition);
@@ -692,7 +813,10 @@ export class WindowInventory extends EventEmitter {
           this.lastChangedByWin.set(row.id, now);
         }
 
-        const status: WindowStatus = cached?.status ?? (row.focused && cls.isAgentApp ? 'working' : 'idle');
+        const isMismatch = Boolean(cached?.workspaceMismatch);
+        const status: WindowStatus = isMismatch
+          ? 'idle'
+          : (cached?.status ?? (row.focused && cls.isAgentApp ? 'working' : 'idle'));
         const oneLineStatus = cached?.oneLineStatus ?? (row.focused ? 'Active window' : 'Idle');
 
         return {
@@ -710,10 +834,14 @@ export class WindowInventory extends EventEmitter {
           agentKind: cls.agentKind,
           status,
           oneLineStatus,
+          activeChatTitle: cached?.chatTitle,
+          workspaceMismatch: cached?.workspaceMismatch,
+          workspaceMismatchReason: cached?.workspaceMismatchReason,
+          conversationWorkspace: cached?.conversationWorkspace,
           lastChangedAt: new Date(lastChanged).toISOString(),
           readerSource: cached?.source ?? 'none',
-          needsAttention: status === 'waiting_for_input' || status === 'error',
-          attentionReason: cached?.waitingPrompt ?? cached?.errorSummary,
+          needsAttention: isMismatch ? false : status === 'waiting_for_input' || status === 'error',
+          attentionReason: isMismatch ? undefined : (cached?.waitingPrompt ?? cached?.errorSummary),
         };
       });
 

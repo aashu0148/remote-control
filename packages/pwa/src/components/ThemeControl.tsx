@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { Check, Moon, Smartphone, Sun } from 'lucide-react';
+import { useAppRoute, useRouter } from '../router';
 import { type ThemePreference, useTheme } from '../theme';
 import { BottomSheet } from './BottomSheet';
 
@@ -90,7 +91,9 @@ export const ThemeSheet: React.FC<{ open: boolean; onClose: () => void }> = ({ o
 
 export const ThemeToggleButton: React.FC<{ className?: string }> = ({ className = '' }) => {
   const { preference, resolved } = useTheme();
-  const [open, setOpen] = useState(false);
+  const router = useRouter();
+  const route = useAppRoute();
+  const open = route.sheet?.kind === 'theme';
 
   const label =
     preference === 'system'
@@ -101,7 +104,7 @@ export const ThemeToggleButton: React.FC<{ className?: string }> = ({ className 
     <>
       <button
         type="button"
-        onClick={() => setOpen(true)}
+        onClick={() => router.openSheet({ kind: 'theme' })}
         aria-label={`${label}. Tap to change theme`}
         className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 transition active:scale-95 bg-slate-100 border-slate-200/90 text-slate-700 active:bg-slate-200 dark:bg-white/[0.06] dark:border-white/[0.09] dark:text-slate-200 dark:active:bg-white/[0.12] ${className}`}
       >
@@ -111,7 +114,7 @@ export const ThemeToggleButton: React.FC<{ className?: string }> = ({ className 
           <Moon className="w-5 h-5 text-slate-200" />
         )}
       </button>
-      <ThemeSheet open={open} onClose={() => setOpen(false)} />
+      <ThemeSheet open={open} onClose={() => router.closeSheet()} />
     </>
   );
 };

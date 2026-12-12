@@ -17,11 +17,11 @@ import {
   X,
 } from 'lucide-react';
 import { api, relativeTimeAgo } from '../api';
+import { useAppRoute, useRouter } from '../router';
 import type {
   AgentTask,
   ChatMessage,
   ChatRunState,
-  ChatTraceItem,
   ConfirmationRequest,
   ControlStatus,
   MediaAttachment,
@@ -31,7 +31,12 @@ import type {
 } from '../types';
 import { BottomSheet } from './BottomSheet';
 import { ChatQueueBar } from './ChatQueueBar';
-import { LiveActivityCard, MessageTraceDrawer, TraceDetailSheet } from './ChatTraceView';
+import {
+  LiveActivityCard,
+  MessageTraceDrawer,
+  TraceDetailSheet,
+  findTraceItemInChannel,
+} from './ChatTraceView';
 import {
   InteractiveQuestionCard,
   ProactiveAlertsBlock,
@@ -49,6 +54,7 @@ import { useVoiceInput, VoiceMicButton, VoiceRecordingPill } from './VoiceInputB
 
 interface Props {
   messages: ChatMessage[];
+  chatLoaded: boolean;
   activeRun: ChatRunState | null;
   queue: QueuedChatItem[];
   connected: boolean;
@@ -92,6 +98,7 @@ const STARTER_PROMPTS = [
 
 export const GeneralChat: React.FC<Props> = ({
   messages,
+  chatLoaded,
   activeRun,
   queue,
   connected,
@@ -109,6 +116,14 @@ export const GeneralChat: React.FC<Props> = ({
   onPreviewImage,
   voiceEnabled = false,
 }) => {
+  const router = useRouter();
+  const route = useAppRoute();
+  const showComposerMenu = route.sheet?.kind === 'composer-menu';
+  const showTaskPicker = route.sheet?.kind === 'task-picker';
+  const attachSheetOpen = route.sheet?.kind === 'attach';
+  const traceSheetId = route.sheet?.kind === 'trace' ? route.sheet.traceId ?? null : null;
+  const traceSheetMsgId = route.sheet?.kind === 'trace' ? route.sheet.traceMsgId : undefined;
+
   const [draft, setDraft] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [awaitingReplySince, setAwaitingReplySince] = useState<number | null>(null);
@@ -117,18 +132,15 @@ export const GeneralChat: React.FC<Props> = ({
   const [pendingUserAttachments, setPendingUserAttachments] = useState<MediaAttachment[]>([]);
   const [queueBusyIds, setQueueBusyIds] = useState<Record<string, 'send' | 'delete'>>({});
   const [sendError, setSendError] = useState<string | null>(null);
-  const [inspectedTrace, setInspectedTrace] = useState<ChatTraceItem | null>(null);
-  const [showTaskPicker, setShowTaskPicker] = useState(false);
-  const [showComposerMenu, setShowComposerMenu] = useState(false);
 
   useEffect(() => {
     if (!showComposerMenu) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setShowComposerMenu(false);
+      if (e.key === 'Escape') router.closeSheet();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [showComposerMenu]);
+  }, [showComposerMenu, router]);
 
   const media = useMediaAttachments((err) => setSendError(err));
   const voice = useVoiceInput({
@@ -261,13 +273,15 @@ export const GeneralChat: React.FC<Props> = ({
   ]);
 
   const liveInspectedItem = useMemo(() => {
-    if (!inspectedTrace) return null;
-    if (activeRun) {
-      const fresh = activeRun.trace.find((t) => t.id === inspectedTrace.id);
-      if (fresh) return fresh;
+    if (!traceSheetId) return null;
+    return findTraceItemInChannel(messages, activeRun, traceSheetId, traceSheetMsgId);
+  }, [traceSheetId, traceSheetMsgId, messages, activeRun]);
+
+  useEffect(() => {
+    if (chatLoaded && traceSheetId && !liveInspectedItem) {
+      router.closeSheet({ replace: true });
     }
-    return inspectedTrace;
-  }, [inspectedTrace, activeRun]);
+  }, [chatLoaded, traceSheetId, liveInspectedItem, router]);
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -528,7 +542,9 @@ export const GeneralChat: React.FC<Props> = ({
                   steps={m.steps}
                   durationMs={m.durationMs}
                   model={m.model}
-                  onInspectItem={(item) => setInspectedTrace(item)}
+                  onInspectItem={(item) =>
+                    router.openSheet({ kind: 'trace', traceId: item.id, traceMsgId: m.id })
+                  }
                 />
 
                 <MarkdownView content={m.markdown} />
@@ -690,7 +706,9 @@ export const GeneralChat: React.FC<Props> = ({
             run={activeRun}
             onStop={() => void handleStop()}
             stopping={stopping}
-            onInspectItem={(item) => setInspectedTrace(item)}
+            onInspectItem={(item) =>
+              router.openSheet({ kind: 'trace', traceId: item.id, traceMsgId: 'live' })
+            }
           />
         )}
 
@@ -784,7 +802,7 @@ export const GeneralChat: React.FC<Props> = ({
               <div
                 className="fixed inset-0 z-30"
                 aria-hidden="true"
-                onClick={() => setShowComposerMenu(false)}
+                onClick={() => router.closeSheet()}
               />
               <div
                 role="menu"
@@ -795,8 +813,7 @@ export const GeneralChat: React.FC<Props> = ({
                   type="button"
                   role="menuitem"
                   onClick={() => {
-                    setShowComposerMenu(false);
-                    media.setPickerOpen(true);
+                    router.openSheet({ kind: 'attach' }, { replace: true });
                   }}
                   disabled={submitting}
                   className="w-full min-h-[44px] px-3 py-2 rounded-xl flex items-center justify-between gap-2.5 text-left text-[14px] font-medium text-slate-800 active:bg-slate-100 dark:text-[#f4f6fa] dark:active:bg-white/[0.08] disabled:opacity-40 transition"
@@ -815,8 +832,7 @@ export const GeneralChat: React.FC<Props> = ({
                   type="button"
                   role="menuitem"
                   onClick={() => {
-                    setShowComposerMenu(false);
-                    setShowTaskPicker(true);
+                    router.openSheet({ kind: 'task-picker' }, { replace: true });
                   }}
                   className="w-full min-h-[44px] px-3 py-2 rounded-xl flex items-center justify-between gap-2.5 text-left text-[14px] font-medium text-slate-800 active:bg-slate-100 dark:text-[#f4f6fa] dark:active:bg-white/[0.08] transition"
                 >
@@ -838,7 +854,7 @@ export const GeneralChat: React.FC<Props> = ({
             onSubmit={(e) => {
               e.preventDefault();
               if (hasComposerContent) {
-                setShowComposerMenu(false);
+                if (showComposerMenu) router.closeSheet();
                 void submitPrompt(draft);
               }
             }}
@@ -848,9 +864,13 @@ export const GeneralChat: React.FC<Props> = ({
               type="button"
               onClick={() => {
                 if (tasks.length > 0) {
-                  setShowComposerMenu((prev) => !prev);
+                  if (showComposerMenu) {
+                    router.closeSheet();
+                  } else {
+                    router.openSheet({ kind: 'composer-menu' });
+                  }
                 } else {
-                  media.setPickerOpen(true);
+                  router.openSheet({ kind: 'attach' });
                 }
               }}
               disabled={submitting && tasks.length === 0}
@@ -876,7 +896,9 @@ export const GeneralChat: React.FC<Props> = ({
                 setDraft(e.target.value);
                 resizeTextarea();
               }}
-              onFocus={() => setShowComposerMenu(false)}
+              onFocus={() => {
+                if (showComposerMenu) router.closeSheet();
+              }}
               onPaste={media.handlePaste}
               enterKeyHint="enter"
               placeholder={
@@ -919,19 +941,19 @@ export const GeneralChat: React.FC<Props> = ({
 
       {/* Attach Media Bottom Sheet */}
       <AttachMediaSheet
-        open={media.pickerOpen}
-        onClose={() => media.setPickerOpen(false)}
+        open={attachSheetOpen}
+        onClose={() => router.closeSheet()}
         onFilesSelected={media.addFiles}
         subtitle="Steward downloads your media to your Mac, inspects it, and can inject it into coding agents"
       />
 
       {/* Activity Detail Bottom Sheet */}
-      <TraceDetailSheet item={liveInspectedItem} onClose={() => setInspectedTrace(null)} />
+      <TraceDetailSheet item={liveInspectedItem} onClose={() => router.closeSheet()} />
 
       {/* Reference Task Sheet */}
       <BottomSheet
         open={showTaskPicker}
-        onClose={() => setShowTaskPicker(false)}
+        onClose={() => router.closeSheet()}
         title="Reference a Task"
         subtitle="Attach task context so Steward updates or discusses it directly"
       >
@@ -941,7 +963,6 @@ export const GeneralChat: React.FC<Props> = ({
               type="button"
               onClick={() => {
                 onSelectTaskContext(null);
-                setShowTaskPicker(false);
               }}
               className="w-full min-h-[46px] px-4 py-2.5 rounded-2xl bg-[#f5f6f8] active:bg-slate-200 text-slate-700 dark:bg-[#181c26] dark:text-slate-300 text-[14px] font-medium text-left"
             >
@@ -957,7 +978,6 @@ export const GeneralChat: React.FC<Props> = ({
                   type="button"
                   onClick={() => {
                     onSelectTaskContext(t);
-                    setShowTaskPicker(false);
                   }}
                   className="w-full min-h-[54px] px-4 py-3 text-left flex items-center justify-between gap-2 active:bg-slate-200/70 dark:active:bg-[#222836] transition"
                 >

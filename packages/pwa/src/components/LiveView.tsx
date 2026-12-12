@@ -16,6 +16,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api';
+import { type LiveTransportOption, useAppRoute, useRouter } from '../router';
 import { AdaptiveStreamClient, type StreamQualityPref, type StreamStats } from '../streamClient';
 import type { WindowEntry } from '../types';
 import { BottomSheet } from './BottomSheet';
@@ -23,12 +24,12 @@ import { BottomSheet } from './BottomSheet';
 interface Props {
   targetWindow: WindowEntry | null;
   windows: WindowEntry[];
-  onSelectWindow: (win: WindowEntry) => void;
+  onSelectWindow: (win: WindowEntry | null) => void;
   screenBounds: { width: number; height: number };
   onBack?: () => void;
 }
 
-type TransportMode = 'adaptive' | 'vnc' | 'snapshot';
+type TransportMode = LiveTransportOption;
 
 const QUALITY_OPTIONS: Array<{
   id: StreamQualityPref;
@@ -85,10 +86,27 @@ export const LiveView: React.FC<Props> = ({
     sendCredentials: (creds: { password: string }) => void;
   } | null>(null);
 
-  const [mode, setMode] = useState<'window' | 'desktop'>(targetWindow ? 'window' : 'desktop');
-  const [transport, setTransport] = useState<TransportMode>('adaptive');
+  const router = useRouter();
+  const route = useAppRoute();
+  const liveRoute = route.page.kind === 'live' ? route.page : null;
+  const mode: 'window' | 'desktop' =
+    targetWindow && liveRoute?.modeOverride !== 'desktop' ? 'window' : 'desktop';
+  const transport: TransportMode = liveRoute?.transport ?? 'adaptive';
+  const qualityPref: StreamQualityPref = liveRoute?.quality ?? 'auto';
+  const showPickerSheet = route.sheet?.kind === 'live-target';
+  const showQualitySheet = route.sheet?.kind === 'live-quality';
+  const showVncPasswordSheet = route.sheet?.kind === 'vnc-password';
+
+  const setTransport = (next: TransportMode) => {
+    router.updatePageMinor((page) => (page.kind === 'live' ? { ...page, transport: next } : page));
+  };
+  const setModeOverride = (next: 'window' | 'desktop') => {
+    router.updatePageMinor((page) =>
+      page.kind === 'live' ? { ...page, modeOverride: next === 'desktop' && page.windowId ? 'desktop' : null } : page,
+    );
+  };
+
   const [vncConnected, setVncConnected] = useState(false);
-  const [qualityPref, setQualityPref] = useState<StreamQualityPref>('auto');
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [stats, setStats] = useState<StreamStats>({
@@ -112,9 +130,6 @@ export const LiveView: React.FC<Props> = ({
   const [sending, setSending] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [displayFrameUrl, setDisplayFrameUrl] = useState<string>('');
-  const [showPickerSheet, setShowPickerSheet] = useState(false);
-  const [showQualitySheet, setShowQualitySheet] = useState(false);
-  const [showVncPasswordSheet, setShowVncPasswordSheet] = useState(false);
   const [vncPasswordInput, setVncPasswordInput] = useState('');
 
   const touchState = useRef<{
@@ -233,7 +248,7 @@ export const LiveView: React.FC<Props> = ({
           if (vncCreds.hasPassword) {
             instance.sendCredentials({ password: vncCreds.password });
           } else if (!disposed) {
-            setShowVncPasswordSheet(true);
+            router.openSheet({ kind: 'vnc-password' });
           }
         });
         instance.addEventListener('connect', () => {
@@ -415,10 +430,11 @@ export const LiveView: React.FC<Props> = ({
     if (vncPasswordInput && rfbRef.current) {
       rfbRef.current.sendCredentials({ password: vncPasswordInput });
       setVncPasswordInput('');
-      setShowVncPasswordSheet(false);
+      router.closeSheet();
+    } else if (liveRoute) {
+      router.navigatePage({ ...liveRoute, transport: 'adaptive' });
     } else {
-      setShowVncPasswordSheet(false);
-      setTransport('adaptive');
+      router.closeSheet();
     }
   };
 
@@ -471,7 +487,7 @@ export const LiveView: React.FC<Props> = ({
 
           <button
             type="button"
-            onClick={() => setShowPickerSheet(true)}
+            onClick={() => router.openSheet({ kind: 'live-target' })}
             className="h-11 px-3 rounded-xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 dark:bg-[#161b24] dark:border-white/[0.09] dark:active:bg-[#1e2532] active:scale-[0.98] flex items-center gap-2 min-w-0 max-w-full transition"
           >
             <Monitor className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
@@ -483,7 +499,7 @@ export const LiveView: React.FC<Props> = ({
         {/* Tappable Live Stream Quality & Network Stats Pill (44px tap target) */}
         <button
           type="button"
-          onClick={() => setShowQualitySheet(true)}
+          onClick={() => router.openSheet({ kind: 'live-quality' })}
           aria-label="Stream quality and network stats"
           className="h-11 px-3 rounded-xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 dark:bg-white/[0.05] dark:border-white/[0.09] dark:active:bg-white/[0.12] active:scale-95 flex items-center gap-2 shrink-0 transition"
         >
@@ -561,7 +577,7 @@ export const LiveView: React.FC<Props> = ({
           {targetWindow && (
             <button
               type="button"
-              onClick={() => setMode((m) => (m === 'window' ? 'desktop' : 'window'))}
+              onClick={() => setModeOverride(mode === 'window' ? 'desktop' : 'window')}
               aria-label={mode === 'window' ? 'Show full desktop' : 'Crop to window'}
               className="h-11 px-2.5 rounded-xl active:bg-white/10 active:scale-95 text-slate-200 text-[12px] font-semibold flex items-center gap-1 transition"
             >
@@ -632,7 +648,7 @@ export const LiveView: React.FC<Props> = ({
       {/* Window / Desktop Target Picker Sheet */}
       <BottomSheet
         open={showPickerSheet}
-        onClose={() => setShowPickerSheet(false)}
+        onClose={() => router.closeSheet()}
         title="Choose Live View Target"
         subtitle="Switch between full desktop or any open window"
       >
@@ -640,8 +656,7 @@ export const LiveView: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => {
-              setMode('desktop');
-              setShowPickerSheet(false);
+              onSelectWindow(null);
             }}
             className={`w-full min-h-[54px] px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition ${
               mode === 'desktop'
@@ -667,8 +682,6 @@ export const LiveView: React.FC<Props> = ({
                 type="button"
                 onClick={() => {
                   onSelectWindow(w);
-                  setMode('window');
-                  setShowPickerSheet(false);
                   if (w.onCurrentSpace === false || w.minimized) {
                     setStatusNote(`Switching to ${w.app}…`);
                     void api
@@ -699,7 +712,7 @@ export const LiveView: React.FC<Props> = ({
       {/* Stream Quality & Live Network Diagnostics Sheet */}
       <BottomSheet
         open={showQualitySheet}
-        onClose={() => setShowQualitySheet(false)}
+        onClose={() => router.closeSheet()}
         title="Stream Quality & Latency"
         subtitle="Google Meet-style adaptive video for low bandwidth"
       >
@@ -758,9 +771,11 @@ export const LiveView: React.FC<Props> = ({
                   key={opt.id}
                   type="button"
                   onClick={() => {
-                    setQualityPref(opt.id);
-                    if (transport !== 'adaptive') setTransport('adaptive');
-                    setShowQualitySheet(false);
+                    if (liveRoute) {
+                      router.navigatePage({ ...liveRoute, quality: opt.id, transport: 'adaptive' });
+                    } else {
+                      router.closeSheet();
+                    }
                   }}
                   className={`w-full min-h-[56px] px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition active:scale-[0.99] ${
                     active
@@ -792,8 +807,11 @@ export const LiveView: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setTransport('adaptive');
-                  setShowQualitySheet(false);
+                  if (liveRoute) {
+                    router.navigatePage({ ...liveRoute, transport: 'adaptive' });
+                  } else {
+                    router.closeSheet();
+                  }
                 }}
                 className={`min-h-[48px] px-3 py-2.5 rounded-2xl border text-[13px] font-semibold transition active:scale-95 ${
                   transport === 'adaptive'
@@ -806,8 +824,11 @@ export const LiveView: React.FC<Props> = ({
               <button
                 type="button"
                 onClick={() => {
-                  setTransport('vnc');
-                  setShowQualitySheet(false);
+                  if (liveRoute) {
+                    router.navigatePage({ ...liveRoute, transport: 'vnc' });
+                  } else {
+                    router.closeSheet();
+                  }
                 }}
                 className={`min-h-[48px] px-3 py-2.5 rounded-2xl border text-[13px] font-semibold transition active:scale-95 ${
                   transport === 'vnc'
@@ -826,8 +847,11 @@ export const LiveView: React.FC<Props> = ({
       <BottomSheet
         open={showVncPasswordSheet}
         onClose={() => {
-          setShowVncPasswordSheet(false);
-          setTransport('adaptive');
+          if (liveRoute) {
+            router.navigatePage({ ...liveRoute, transport: 'adaptive' });
+          } else {
+            router.closeSheet();
+          }
         }}
         title="Screen Sharing Password"
         subtitle="Enter your Mac VNC password or switch back to Adaptive Stream"
@@ -851,8 +875,11 @@ export const LiveView: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => {
-                setShowVncPasswordSheet(false);
-                setTransport('adaptive');
+                if (liveRoute) {
+                  router.navigatePage({ ...liveRoute, transport: 'adaptive' });
+                } else {
+                  router.closeSheet();
+                }
               }}
               className="w-full h-12 rounded-2xl bg-slate-100 active:bg-slate-200 text-slate-800 dark:bg-white/[0.07] dark:active:bg-white/[0.12] dark:text-slate-200 font-medium text-[15px]"
             >

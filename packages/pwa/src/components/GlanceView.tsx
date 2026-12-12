@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, relativeTime } from '../api';
+import { useAppRoute, useRouter } from '../router';
 import { findManagedTaskForWindow } from '../taskSync';
 import type {
   AgentTask,
@@ -29,6 +30,7 @@ interface Props {
   windows: WindowEntry[];
   confirmations: ConfirmationRequest[];
   tasks: AgentTask[];
+  snapshotLoaded: boolean;
   control: ControlStatus | null;
   onSelectWindow: (win: WindowEntry) => void;
   onOpenLiveView: (win: WindowEntry | null) => void;
@@ -176,6 +178,7 @@ export const GlanceView: React.FC<Props> = ({
   windows,
   confirmations,
   tasks,
+  snapshotLoaded,
   control,
   onSelectWindow,
   onOpenLiveView,
@@ -187,15 +190,28 @@ export const GlanceView: React.FC<Props> = ({
   onRecheckPending,
   onNotify,
 }) => {
-  const [showBackground, setShowBackground] = useState(false);
-  const [showOpenSheet, setShowOpenSheet] = useState(false);
+  const router = useRouter();
+  const route = useAppRoute();
+  const showBackground = route.page.kind === 'now' ? route.page.showBackground : false;
+  const showOpenSheet = route.sheet?.kind === 'open-app';
+  const promptTaskId = route.sheet?.kind === 'prompt-actions' ? route.sheet.promptTaskId ?? null : null;
+  const promptActionTask = useMemo(
+    () => (promptTaskId ? tasks.find((t) => t.id === promptTaskId) ?? null : null),
+    [promptTaskId, tasks],
+  );
   const [appName, setAppName] = useState('Antigravity');
   const [folderPath, setFolderPath] = useState('');
   const [openError, setOpenError] = useState<string | null>(null);
   const [opening, setOpening] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
-  const [promptActionTask, setPromptActionTask] = useState<AgentTask | null>(null);
   const [peekThumbUrl, setPeekThumbUrl] = useState<string | null>(null);
+
+  // Clean up stale prompt-actions deep link if the task no longer exists after snapshot loads
+  useEffect(() => {
+    if (snapshotLoaded && promptTaskId && !promptActionTask) {
+      router.closeSheet({ replace: true });
+    }
+  }, [snapshotLoaded, promptTaskId, promptActionTask, router]);
 
   const pendingConfirmations = useMemo(
     () => confirmations.filter((c) => c.status === 'pending'),
@@ -320,7 +336,7 @@ export const GlanceView: React.FC<Props> = ({
     setOpenError(null);
     try {
       await api.openApp(appName.trim(), folderPath.trim() || undefined);
-      setShowOpenSheet(false);
+      router.closeSheet();
       setFolderPath('');
       onNotify('App Launched', `Opened ${appName.trim()} on your Mac`);
       onRefresh();
@@ -435,7 +451,7 @@ export const GlanceView: React.FC<Props> = ({
 
                     <button
                       type="button"
-                      onClick={() => setPromptActionTask(t)}
+                      onClick={() => router.openSheet({ kind: 'prompt-actions', promptTaskId: t.id })}
                       aria-label={`Prompt actions for ${t.title}`}
                       className="w-11 h-11 -mr-2 -mt-2 rounded-xl flex items-center justify-center text-amber-800/75 active:bg-amber-200/60 dark:text-amber-300/80 dark:active:bg-amber-500/20 shrink-0 transition"
                     >
@@ -562,7 +578,7 @@ export const GlanceView: React.FC<Props> = ({
             </button>
             <button
               type="button"
-              onClick={() => setShowOpenSheet(true)}
+              onClick={() => router.openSheet({ kind: 'open-app' })}
               className="min-h-[44px] -my-2 pl-2 pr-1 text-[13px] font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1 active:opacity-70"
             >
               <Plus className="w-4 h-4" />
@@ -584,7 +600,7 @@ export const GlanceView: React.FC<Props> = ({
             </p>
             <button
               type="button"
-              onClick={() => setShowOpenSheet(true)}
+              onClick={() => router.openSheet({ kind: 'open-app' })}
               className="h-11 px-5 rounded-xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 text-[14px] font-semibold"
             >
               Open an App
@@ -600,7 +616,11 @@ export const GlanceView: React.FC<Props> = ({
               <div className="pt-1 space-y-2">
                 <button
                   type="button"
-                  onClick={() => setShowBackground((v) => !v)}
+                  onClick={() =>
+                    router.updatePageMinor((page) =>
+                      page.kind === 'now' ? { ...page, showBackground: !page.showBackground } : page,
+                    )
+                  }
                   className="w-full min-h-[44px] px-2 flex items-center justify-between text-[13px] text-slate-500 dark:text-[#687182] active:opacity-70"
                 >
                   <span className="truncate">
@@ -632,7 +652,7 @@ export const GlanceView: React.FC<Props> = ({
       <BottomSheet
         open={showOpenSheet}
         onClose={() => {
-          setShowOpenSheet(false);
+          router.closeSheet();
           setOpenError(null);
         }}
         title="Open App or Project"
@@ -704,7 +724,7 @@ export const GlanceView: React.FC<Props> = ({
 
       <TaskPromptActionsSheet
         task={promptActionTask}
-        onClose={() => setPromptActionTask(null)}
+        onClose={() => router.closeSheet()}
         onTaskUpdated={onTaskUpdated}
         onNotify={onNotify}
       />

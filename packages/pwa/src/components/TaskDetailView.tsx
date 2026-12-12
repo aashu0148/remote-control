@@ -24,11 +24,11 @@ import {
   X,
 } from 'lucide-react';
 import { api, relativeTimeAgo, relativeTimeUntil } from '../api';
+import { type TaskWorkspaceTab, useAppRoute, useRouter } from '../router';
 import type {
   AgentTask,
   ChatMessage,
   ChatRunState,
-  ChatTraceItem,
   ConfirmationRequest,
   ControlStatus,
   MediaAttachment,
@@ -42,7 +42,12 @@ import type {
 import { BottomSheet, ConfirmSheet } from './BottomSheet';
 import { ChatQueueBar } from './ChatQueueBar';
 import { TaskPromptActionsSheet, formatStalePromptAge } from './TaskPromptActionsSheet';
-import { LiveActivityCard, MessageTraceDrawer, TraceDetailSheet } from './ChatTraceView';
+import {
+  LiveActivityCard,
+  MessageTraceDrawer,
+  TraceDetailSheet,
+  findTraceItemInChannel,
+} from './ChatTraceView';
 import { InteractiveQuestionCard, ProactiveAlertsBlock, SuggestedActionsBar } from './InteractiveCards';
 import { MarkdownView } from './MarkdownView';
 import {
@@ -58,6 +63,7 @@ interface Props {
   allTasks: AgentTask[];
   windows: WindowEntry[];
   messages: ChatMessage[];
+  chatLoaded: boolean;
   activeRun: ChatRunState | null;
   queue: QueuedChatItem[];
   connected: boolean;
@@ -78,7 +84,7 @@ interface Props {
   voiceEnabled?: boolean;
 }
 
-type TaskWorkspaceTab = 'thread' | 'plan';
+  // TaskWorkspaceTab imported from ../router
 
 function statusLabel(task: AgentTask): { label: string; dot: string } {
   if (task.isChecking) return { label: 'Checking…', dot: 'bg-emerald-500 live-pulse-dot' };
@@ -146,6 +152,7 @@ export const TaskDetailView: React.FC<Props> = ({
   allTasks,
   windows,
   messages,
+  chatLoaded,
   activeRun,
   queue,
   connected,
@@ -164,11 +171,16 @@ export const TaskDetailView: React.FC<Props> = ({
   onNotify,
   voiceEnabled = false,
 }) => {
-  const [workspaceTab, setWorkspaceTab] = useState<TaskWorkspaceTab>('thread');
+  const router = useRouter();
+  const route = useAppRoute();
+  const workspaceTab: TaskWorkspaceTab = route.page.kind === 'task' ? route.page.tab : 'thread';
+  const showEditSheet = route.sheet?.kind === 'edit-task';
+  const showDeleteConfirm = route.sheet?.kind === 'delete-task';
+  const showPromptActions = route.sheet?.kind === 'prompt-actions';
+  const attachSheetOpen = route.sheet?.kind === 'attach';
+  const traceSheetId = route.sheet?.kind === 'trace' ? route.sheet.traceId ?? null : null;
+  const traceSheetMsgId = route.sheet?.kind === 'trace' ? route.sheet.traceMsgId : undefined;
   const [busy, setBusy] = useState(false);
-  const [showEditSheet, setShowEditSheet] = useState(false);
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const [showPromptActions, setShowPromptActions] = useState(false);
   const [newMilestone, setNewMilestone] = useState('');
 
   // Thread chat states
@@ -181,7 +193,6 @@ export const TaskDetailView: React.FC<Props> = ({
   const [pendingUserAttachments, setPendingUserAttachments] = useState<MediaAttachment[]>([]);
   const [queueBusyIds, setQueueBusyIds] = useState<Record<string, 'send' | 'delete'>>({});
   const [sendError, setSendError] = useState<string | null>(null);
-  const [inspectedTrace, setInspectedTrace] = useState<ChatTraceItem | null>(null);
 
   const media = useMediaAttachments((err) => setSendError(err));
   const voice = useVoiceInput({
@@ -324,13 +335,28 @@ export const TaskDetailView: React.FC<Props> = ({
   ]);
 
   const liveInspectedItem = useMemo(() => {
-    if (!inspectedTrace) return null;
-    if (activeRun) {
-      const fresh = activeRun.trace.find((t) => t.id === inspectedTrace.id);
-      if (fresh) return fresh;
+    if (!traceSheetId) return null;
+    return findTraceItemInChannel(messages, activeRun, traceSheetId, traceSheetMsgId);
+  }, [traceSheetId, traceSheetMsgId, messages, activeRun]);
+
+  useEffect(() => {
+    if (chatLoaded && traceSheetId && !liveInspectedItem) {
+      router.closeSheet({ replace: true });
     }
-    return inspectedTrace;
-  }, [inspectedTrace, activeRun]);
+  }, [chatLoaded, traceSheetId, liveInspectedItem, router]);
+
+  useEffect(() => {
+    if (!showEditSheet) return;
+    setEditTitle(task.title);
+    setEditObjective(task.objective);
+    setEditInstructions(task.instructions);
+    setEditCriteriaText(task.acceptanceCriteria.join('\n'));
+    setEditPriority(task.priority);
+    setEditWindowId(task.windowId ?? '');
+    setEditSchedMode(task.schedule.mode === 'cron' ? 'cron' : 'interval');
+    setEditIntervalMin(task.schedule.intervalMinutes ?? 10);
+    setEditCron(task.schedule.cron ?? '*/15 * * * *');
+  }, [showEditSheet, task]);
 
   const boundWindow = useMemo(
     () => (task.windowId ? windows.find((w) => w.id === task.windowId) ?? null : null),
@@ -495,16 +521,7 @@ export const TaskDetailView: React.FC<Props> = ({
   };
 
   const openEdit = () => {
-    setEditTitle(task.title);
-    setEditObjective(task.objective);
-    setEditInstructions(task.instructions);
-    setEditCriteriaText(task.acceptanceCriteria.join('\n'));
-    setEditPriority(task.priority);
-    setEditWindowId(task.windowId ?? '');
-    setEditSchedMode(task.schedule.mode === 'cron' ? 'cron' : 'interval');
-    setEditIntervalMin(task.schedule.intervalMinutes ?? 10);
-    setEditCron(task.schedule.cron ?? '*/15 * * * *');
-    setShowEditSheet(true);
+    router.openSheet({ kind: 'edit-task' });
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
@@ -529,7 +546,7 @@ export const TaskDetailView: React.FC<Props> = ({
         },
       });
       onTaskChanged(updated);
-      setShowEditSheet(false);
+      router.closeSheet();
       onNotify('Task Updated', `Saved changes to ${updated.title}`);
     } catch (err) {
       onNotify('Update Failed', err instanceof Error ? err.message : 'Could not update task');
@@ -584,7 +601,6 @@ export const TaskDetailView: React.FC<Props> = ({
     setBusy(true);
     try {
       await api.deleteTask(task.id);
-      setShowDeleteConfirm(false);
       onTaskDeleted(task.id);
       onNotify('Task Deleted', `Removed ${task.title}`);
     } catch (err) {
@@ -707,7 +723,7 @@ export const TaskDetailView: React.FC<Props> = ({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setWorkspaceTab(item.id)}
+                onClick={() => router.navigatePage({ kind: 'task', taskId: task.id, tab: item.id })}
                 className={`min-h-[44px] rounded-[10px] text-[13.5px] font-semibold transition ${
                   active
                     ? 'bg-white text-slate-950 shadow-xs dark:bg-[#232938] dark:text-[#f4f6fa] dark:shadow-none'
@@ -763,7 +779,7 @@ export const TaskDetailView: React.FC<Props> = ({
               <span className="truncate text-amber-900 dark:text-amber-200">{task.staleNote}</span>
               <button
                 type="button"
-                onClick={() => setShowPromptActions(true)}
+                onClick={() => router.openSheet({ kind: 'prompt-actions' })}
                 className="min-h-[44px] px-2.5 text-[12.5px] font-semibold text-amber-800 dark:text-amber-300 shrink-0 active:opacity-70"
               >
                 Resolve
@@ -857,7 +873,9 @@ export const TaskDetailView: React.FC<Props> = ({
                       steps={m.steps}
                       durationMs={m.durationMs}
                       model={m.model}
-                      onInspectItem={(item) => setInspectedTrace(item)}
+                      onInspectItem={(item) =>
+                        router.openSheet({ kind: 'trace', traceId: item.id, traceMsgId: m.id })
+                      }
                     />
 
                     <MarkdownView content={m.markdown} />
@@ -973,7 +991,7 @@ export const TaskDetailView: React.FC<Props> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => setShowPromptActions(true)}
+                    onClick={() => router.openSheet({ kind: 'prompt-actions' })}
                     aria-label="Prompt options"
                     className="w-11 h-11 -mr-2 -my-2.5 rounded-xl flex items-center justify-center text-amber-800/75 active:bg-amber-200/60 dark:text-amber-300/80 dark:active:bg-amber-500/20 shrink-0"
                   >
@@ -1013,7 +1031,9 @@ export const TaskDetailView: React.FC<Props> = ({
                 run={activeRun}
                 onStop={() => void handleStopThread()}
                 stopping={stopping}
-                onInspectItem={(item) => setInspectedTrace(item)}
+                onInspectItem={(item) =>
+                  router.openSheet({ kind: 'trace', traceId: item.id, traceMsgId: 'live' })
+                }
               />
             )}
 
@@ -1087,7 +1107,7 @@ export const TaskDetailView: React.FC<Props> = ({
             >
               <button
                 type="button"
-                onClick={() => media.setPickerOpen(true)}
+                onClick={() => router.openSheet({ kind: 'attach' })}
                 disabled={submitting}
                 aria-label="Attach media"
                 className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-40 ${
@@ -1144,8 +1164,8 @@ export const TaskDetailView: React.FC<Props> = ({
             </form>
           </div>
           <AttachMediaSheet
-            open={media.pickerOpen}
-            onClose={() => media.setPickerOpen(false)}
+            open={attachSheetOpen}
+            onClose={() => router.closeSheet()}
             onFilesSelected={media.addFiles}
             subtitle={`Share reference screenshots or files for ${task.title}`}
           />
@@ -1494,7 +1514,7 @@ export const TaskDetailView: React.FC<Props> = ({
           <div className="pt-2 pb-4">
             <button
               type="button"
-              onClick={() => setShowDeleteConfirm(true)}
+              onClick={() => router.openSheet({ kind: 'delete-task' })}
               className="w-full h-12 rounded-2xl bg-rose-50 active:bg-rose-100 text-rose-700 dark:bg-rose-500/12 dark:active:bg-rose-500/20 dark:text-rose-300 font-semibold text-[14.5px] flex items-center justify-center gap-2 transition"
             >
               <Trash2 className="w-4 h-4" />
@@ -1505,12 +1525,12 @@ export const TaskDetailView: React.FC<Props> = ({
       )}
 
       {/* Trace Detail Sheet */}
-      <TraceDetailSheet item={liveInspectedItem} onClose={() => setInspectedTrace(null)} />
+      <TraceDetailSheet item={liveInspectedItem} onClose={() => router.closeSheet()} />
 
       {/* Edit Task Bottom Sheet */}
       <BottomSheet
         open={showEditSheet}
-        onClose={() => setShowEditSheet(false)}
+        onClose={() => router.closeSheet()}
         title={`Edit ${task.shortId}`}
         subtitle="Update instructions, window assignment, or schedule"
       >
@@ -1659,7 +1679,7 @@ export const TaskDetailView: React.FC<Props> = ({
 
       <ConfirmSheet
         open={showDeleteConfirm}
-        onClose={() => setShowDeleteConfirm(false)}
+        onClose={() => router.closeSheet()}
         onConfirm={() => void handleDelete()}
         title={`Delete "${task.title}"?`}
         description="This removes the task and stops all scheduled autonomous checks for it."
@@ -1670,7 +1690,7 @@ export const TaskDetailView: React.FC<Props> = ({
 
       <TaskPromptActionsSheet
         task={showPromptActions ? task : null}
-        onClose={() => setShowPromptActions(false)}
+        onClose={() => router.closeSheet()}
         onTaskUpdated={onTaskChanged}
         onNotify={onNotify}
       />

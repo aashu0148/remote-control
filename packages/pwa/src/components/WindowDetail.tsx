@@ -27,6 +27,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { api, relativeTimeAgo } from '../api';
+import { type VsCodePanelOption, useAppRoute, useRouter } from '../router';
 import type {
   AgentTask,
   ChatMessage,
@@ -113,6 +114,15 @@ export const WindowDetail: React.FC<Props> = ({
   onNotify,
   voiceEnabled = false,
 }) => {
+  const router = useRouter();
+  const route = useAppRoute();
+  const showCloseConfirm = route.sheet?.kind === 'close-window';
+  const showWindowSwitcher = route.sheet?.kind === 'window-switcher';
+  const showActionsSheet = route.sheet?.kind === 'window-actions';
+  const showHistorySheet = route.sheet?.kind === 'window-history';
+  const attachSheetOpen = route.sheet?.kind === 'attach';
+  const vsCodePanel: VsCodePanelOption = route.page.kind === 'window' ? route.page.vsCodePanel : 'auto';
+
   const [output, setOutput] = useState<StructuredOutput | null>(null);
   const [loading, setLoading] = useState(true);
   const [switching, setSwitching] = useState(false);
@@ -126,10 +136,7 @@ export const WindowDetail: React.FC<Props> = ({
   const [screenshotCapturedAt, setScreenshotCapturedAt] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedOutput, setCopiedOutput] = useState(false);
-  const [showCloseConfirm, setShowCloseConfirm] = useState(false);
   const [closing, setClosing] = useState(false);
-  const [showWindowSwitcher, setShowWindowSwitcher] = useState(false);
-  const [showActionsSheet, setShowActionsSheet] = useState(false);
   const media = useMediaAttachments((err) => setActionError(err));
   const voice = useVoiceInput({
     enabled: voiceEnabled,
@@ -152,18 +159,18 @@ export const WindowDetail: React.FC<Props> = ({
 
   // IDE quick action states
   const [ideBusy, setIdeBusy] = useState<null | 'new-chat' | 'list-chats' | 'switch-chat' | 'send-message'>(null);
-  const [vsCodePanel, setVsCodePanel] = useState<'auto' | 'claude' | 'codex'>('auto');
-  const vsCodePanelRef = useRef<'auto' | 'claude' | 'codex'>('auto');
-  const selectVsCodePanel = (panel: 'auto' | 'claude' | 'codex') => {
+  const vsCodePanelRef = useRef<VsCodePanelOption>(vsCodePanel);
+  vsCodePanelRef.current = vsCodePanel;
+  const selectVsCodePanel = (panel: VsCodePanelOption) => {
     vsCodePanelRef.current = panel;
-    setVsCodePanel(panel);
+    router.updatePageMinor((page) => (page.kind === 'window' ? { ...page, vsCodePanel: panel } : page));
   };
-  const [showHistorySheet, setShowHistorySheet] = useState(false);
   const [chatHistory, setChatHistory] = useState<IdeChatItem[]>([]);
   const [historyShotUrl, setHistoryShotUrl] = useState<string | null>(null);
   const [activeChatTitle, setActiveChatTitle] = useState<string | null>(null);
   const [manualChatTitle, setManualChatTitle] = useState('');
   const [liveReplyWatch, setLiveReplyWatch] = useState(false);
+  const historyAutoLoadedForRef = useRef<string | null>(null);
 
   const activeWindowIdRef = useRef<string>(windowEntry.id);
   const requestSeqRef = useRef<number>(0);
@@ -267,9 +274,8 @@ export const WindowDetail: React.FC<Props> = ({
     setChatHistory([]);
     setHistoryShotUrl(null);
     setActiveChatTitle(null);
-    setShowHistorySheet(false);
-    setShowActionsSheet(false);
     setLiveReplyWatch(false);
+    historyAutoLoadedForRef.current = null;
     setLoading(true);
     media.clearAll();
     void switchAndCaptureWindow(windowEntry, seq);
@@ -347,7 +353,7 @@ export const WindowDetail: React.FC<Props> = ({
 
   const handleIdeNewChat = async () => {
     if (ideBusy) return;
-    setShowActionsSheet(false);
+    router.closeSheet();
     const winId = windowEntry.id;
     const seq = requestSeqRef.current;
     setIdeBusy('new-chat');
@@ -372,11 +378,16 @@ export const WindowDetail: React.FC<Props> = ({
     }
   };
 
-  const handleIdeListChats = async () => {
+  const handleIdeListChats = async (fromSheet = true) => {
     if (ideBusy) return;
-    setShowActionsSheet(false);
+    if (fromSheet && showActionsSheet) {
+      router.openSheet({ kind: 'window-history' }, { replace: true });
+    } else if (!showHistorySheet) {
+      router.openSheet({ kind: 'window-history' });
+    }
     const winId = windowEntry.id;
     const seq = requestSeqRef.current;
+    historyAutoLoadedForRef.current = winId;
     setIdeBusy('list-chats');
     setActionError(null);
     try {
@@ -389,7 +400,6 @@ export const WindowDetail: React.FC<Props> = ({
       applyIdeActionResult(res, winId, seq);
       setChatHistory(res.chats ?? []);
       setHistoryShotUrl(res.screenshotUrl ?? null);
-      setShowHistorySheet(true);
     } catch (err) {
       if (!isStillCurrent(winId, seq)) return;
       const msg = err instanceof Error ? err.message : 'Could not open chat history';
@@ -399,6 +409,22 @@ export const WindowDetail: React.FC<Props> = ({
       if (isStillCurrent(winId, seq)) setIdeBusy(null);
     }
   };
+
+  // Auto-load chat history if cold-loaded directly onto ?sheet=window-history
+  useEffect(() => {
+    if (
+      showHistorySheet &&
+      supportsIdeActions &&
+      !isPaused &&
+      !ideBusy &&
+      chatHistory.length === 0 &&
+      !historyShotUrl &&
+      historyAutoLoadedForRef.current !== windowEntry.id
+    ) {
+      void handleIdeListChats(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showHistorySheet, supportsIdeActions, isPaused, windowEntry.id]);
 
   const handleIdeSwitchChat = async (chat: { title: string; index?: number }) => {
     if (ideBusy) return;
@@ -416,7 +442,7 @@ export const WindowDetail: React.FC<Props> = ({
       });
       if (!isStillCurrent(winId, seq)) return;
       applyIdeActionResult(res, winId, seq);
-      setShowHistorySheet(false);
+      router.closeSheet();
       setManualChatTitle('');
       onNotify?.('Chat Switched', res.detail || `Switched to "${chat.title}"`);
     } catch (err) {
@@ -515,10 +541,9 @@ export const WindowDetail: React.FC<Props> = ({
     setClosing(true);
     try {
       await api.closeWindow(windowEntry.id);
-      setShowCloseConfirm(false);
       onClosed();
     } catch (err) {
-      setShowCloseConfirm(false);
+      router.closeSheet();
       setActionError(err instanceof Error ? err.message : 'Failed to close window');
     } finally {
       setClosing(false);
@@ -589,7 +614,7 @@ export const WindowDetail: React.FC<Props> = ({
 
         <button
           type="button"
-          onClick={() => setShowWindowSwitcher(true)}
+          onClick={() => router.openSheet({ kind: 'window-switcher' })}
           className="min-h-[44px] flex-1 min-w-0 px-1.5 py-1 rounded-xl active:bg-slate-200/60 dark:active:bg-white/[0.06] text-left transition"
         >
           <div className="flex items-center gap-1.5">
@@ -617,7 +642,7 @@ export const WindowDetail: React.FC<Props> = ({
 
         <button
           type="button"
-          onClick={() => setShowActionsSheet(true)}
+          onClick={() => router.openSheet({ kind: 'window-actions' })}
           aria-label="Window actions"
           className="w-11 h-11 rounded-xl bg-white border border-slate-200/80 active:bg-slate-100 text-slate-700 dark:bg-[#12151c] dark:border-white/[0.08] dark:active:bg-[#181c26] dark:text-slate-300 flex items-center justify-center shrink-0 transition active:scale-95"
         >
@@ -990,7 +1015,7 @@ export const WindowDetail: React.FC<Props> = ({
         <form onSubmit={handleRelay} className="px-3 py-2.5 flex items-end gap-1.5">
           <button
             type="button"
-            onClick={() => setShowActionsSheet(true)}
+            onClick={() => router.openSheet({ kind: 'window-actions' })}
             aria-label="More window actions"
             className="w-11 h-11 rounded-full bg-[#f5f6f8] border border-slate-200/80 active:bg-slate-200 text-slate-600 dark:bg-[#12151c] dark:border-white/[0.08] dark:active:bg-[#181c26] dark:text-slate-300 flex items-center justify-center shrink-0 transition active:scale-95"
           >
@@ -999,7 +1024,7 @@ export const WindowDetail: React.FC<Props> = ({
 
           <button
             type="button"
-            onClick={() => media.setPickerOpen(true)}
+            onClick={() => router.openSheet({ kind: 'attach' })}
             disabled={sending || Boolean(ideBusy) || isPaused}
             aria-label="Attach media to inject"
             className={`w-11 h-11 rounded-full border flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-40 ${
@@ -1045,8 +1070,8 @@ export const WindowDetail: React.FC<Props> = ({
 
       {/* Attach Media Bottom Sheet for direct window injection */}
       <AttachMediaSheet
-        open={media.pickerOpen}
-        onClose={() => media.setPickerOpen(false)}
+        open={attachSheetOpen}
+        onClose={() => router.closeSheet()}
         onFilesSelected={media.addFiles}
         subtitle={`Inject screenshots, photos, or files directly into ${windowEntry.app}`}
       />
@@ -1054,7 +1079,7 @@ export const WindowDetail: React.FC<Props> = ({
       {/* Window Actions Bottom Sheet (IDE Quick Actions + Info + Safely Separated Close) */}
       <BottomSheet
         open={showActionsSheet}
-        onClose={() => setShowActionsSheet(false)}
+        onClose={() => router.closeSheet()}
         title={`${windowEntry.app} Actions`}
         subtitle={windowEntry.projectPath || windowEntry.title}
       >
@@ -1120,7 +1145,7 @@ export const WindowDetail: React.FC<Props> = ({
               type="button"
               onClick={() => {
                 setLiveReplyWatch((v) => !v);
-                setShowActionsSheet(false);
+                router.closeSheet();
                 void handleRefreshAll();
               }}
               className="w-full min-h-[52px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-200/70 dark:active:bg-[#222836]"
@@ -1135,7 +1160,7 @@ export const WindowDetail: React.FC<Props> = ({
               type="button"
               disabled={capturingShot || switching}
               onClick={() => {
-                setShowActionsSheet(false);
+                router.closeSheet();
                 void handleScreenshot(true);
               }}
               className="w-full min-h-[52px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-200/70 dark:active:bg-[#222836] disabled:opacity-45"
@@ -1158,8 +1183,7 @@ export const WindowDetail: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => {
-              setShowActionsSheet(false);
-              setShowCloseConfirm(true);
+              router.openSheet({ kind: 'close-window' }, { replace: true });
             }}
             className="w-full h-12 rounded-2xl bg-rose-50 active:bg-rose-100 text-rose-700 dark:bg-rose-500/12 dark:active:bg-rose-500/20 dark:text-rose-300 font-semibold text-[15px] transition"
           >
@@ -1171,7 +1195,7 @@ export const WindowDetail: React.FC<Props> = ({
       {/* Window Switcher Bottom Sheet */}
       <BottomSheet
         open={showWindowSwitcher}
-        onClose={() => setShowWindowSwitcher(false)}
+        onClose={() => router.closeSheet()}
         title="Switch Window"
         subtitle="Focuses the selected window on your Mac"
       >
@@ -1183,10 +1207,10 @@ export const WindowDetail: React.FC<Props> = ({
                 key={w.id}
                 type="button"
                 onClick={() => {
-                  setShowWindowSwitcher(false);
                   if (w.id !== windowEntry.id) {
                     onSelectWindow(w);
                   } else {
+                    router.closeSheet();
                     const seq = ++requestSeqRef.current;
                     void switchAndCaptureWindow(w, seq);
                   }
@@ -1216,7 +1240,7 @@ export const WindowDetail: React.FC<Props> = ({
       {/* Past Chats Bottom Sheet */}
       <BottomSheet
         open={showHistorySheet}
-        onClose={() => setShowHistorySheet(false)}
+        onClose={() => router.closeSheet()}
         title={`${windowEntry.app} Past Chats`}
         subtitle="Tap a conversation to switch directly in this window"
       >
@@ -1292,7 +1316,7 @@ export const WindowDetail: React.FC<Props> = ({
           <button
             type="button"
             disabled={Boolean(ideBusy)}
-            onClick={() => void handleIdeListChats()}
+            onClick={() => void handleIdeListChats(false)}
             className="w-full min-h-[44px] rounded-xl bg-[#f5f6f8] text-slate-700 dark:bg-[#181c26] dark:text-slate-300 text-[13px] font-semibold flex items-center justify-center gap-1.5"
           >
             <RefreshCw className={`w-4 h-4 ${ideBusy === 'list-chats' ? 'animate-spin' : ''}`} />
@@ -1304,7 +1328,7 @@ export const WindowDetail: React.FC<Props> = ({
       {/* Destructive Close Confirmation */}
       <ConfirmSheet
         open={showCloseConfirm}
-        onClose={() => setShowCloseConfirm(false)}
+        onClose={() => router.closeSheet()}
         onConfirm={() => void handleCloseConfirmed()}
         title={`Close ${windowEntry.app}?`}
         description={`Steward will quit or close "${windowEntry.title || windowEntry.app}" on your Mac. Any unsaved work in that app may be lost.`}

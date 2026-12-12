@@ -14,6 +14,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, relativeTimeUntil } from '../api';
+import { type TasksSegment, useAppRoute, useRouter } from '../router';
 import type { AgentTask, PendingRecheckRequest, ScheduleItem, TaskPriority, WindowEntry } from '../types';
 import { BottomSheet, ConfirmSheet } from './BottomSheet';
 import { InteractiveQuestionCard } from './InteractiveCards';
@@ -23,6 +24,7 @@ interface Props {
   tasks: AgentTask[];
   schedules: ScheduleItem[];
   windows: WindowEntry[];
+  snapshotLoaded: boolean;
   onSelectTask: (task: AgentTask) => void;
   onDiscussTask: (task: AgentTask) => void;
   onTasksChanged: (tasks: AgentTask[]) => void;
@@ -32,7 +34,7 @@ interface Props {
   onNotify: (title: string, body: string) => void;
 }
 
-type TaskTab = 'active' | 'schedule' | 'done';
+type TaskTab = TasksSegment;
 type ReminderTimingMode = '15m' | '30m' | '60m' | 'daily18' | 'cron';
 
 interface NeedsYouTaskCardProps {
@@ -314,6 +316,7 @@ export const TasksView: React.FC<Props> = ({
   tasks,
   schedules,
   windows,
+  snapshotLoaded,
   onSelectTask,
   onTasksChanged,
   onTaskUpdated,
@@ -321,13 +324,49 @@ export const TasksView: React.FC<Props> = ({
   onRecheckPending,
   onNotify,
 }) => {
-  const [segment, setSegment] = useState<TaskTab>('active');
-  const [showCreateSheet, setShowCreateSheet] = useState(false);
-  const [showReminderSheet, setShowReminderSheet] = useState(false);
+  const router = useRouter();
+  const route = useAppRoute();
+  const segment: TaskTab = route.page.kind === 'tasks' ? route.page.segment : 'active';
+  const showCreateSheet = route.sheet?.kind === 'new-task';
+  const showReminderSheet = route.sheet?.kind === 'new-reminder';
+  const scheduleSheetId = route.sheet?.kind === 'schedule-actions' ? route.sheet.scheduleId ?? null : null;
+  const deleteScheduleId = route.sheet?.kind === 'delete-schedule' ? route.sheet.scheduleId ?? null : null;
+  const promptTaskId = route.sheet?.kind === 'prompt-actions' ? route.sheet.promptTaskId ?? null : null;
+
+  const activeScheduleSheet = useMemo(
+    () => (scheduleSheetId ? schedules.find((s) => s.id === scheduleSheetId) ?? null : null),
+    [scheduleSheetId, schedules],
+  );
+  const confirmDeleteSched = useMemo(
+    () => (deleteScheduleId ? schedules.find((s) => s.id === deleteScheduleId) ?? null : null),
+    [deleteScheduleId, schedules],
+  );
+  const promptActionTask = useMemo(
+    () => (promptTaskId ? tasks.find((t) => t.id === promptTaskId) ?? null : null),
+    [promptTaskId, tasks],
+  );
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [activeScheduleSheet, setActiveScheduleSheet] = useState<ScheduleItem | null>(null);
-  const [confirmDeleteSched, setConfirmDeleteSched] = useState<ScheduleItem | null>(null);
-  const [promptActionTask, setPromptActionTask] = useState<AgentTask | null>(null);
+
+  // Clean up stale sheet deep links if target item no longer exists after snapshot loads
+  useEffect(() => {
+    if (!snapshotLoaded) return;
+    if (
+      (scheduleSheetId && !activeScheduleSheet) ||
+      (deleteScheduleId && !confirmDeleteSched) ||
+      (promptTaskId && !promptActionTask)
+    ) {
+      router.closeSheet({ replace: true });
+    }
+  }, [
+    snapshotLoaded,
+    scheduleSheetId,
+    activeScheduleSheet,
+    deleteScheduleId,
+    confirmDeleteSched,
+    promptTaskId,
+    promptActionTask,
+    router,
+  ]);
 
   // Delegate form state
   const [title, setTitle] = useState('');
@@ -463,7 +502,7 @@ export const TasksView: React.FC<Props> = ({
         runImmediately: runNowOnCreate,
       });
       onTaskUpdated(created);
-      setShowCreateSheet(false);
+      router.closeSheet();
       setTitle('');
       setObjective('');
       setCriteriaText('');
@@ -494,7 +533,7 @@ export const TasksView: React.FC<Props> = ({
       onSchedulesChanged([created, ...schedules]);
       setRemLabel('');
       setRemPrompt('');
-      setShowReminderSheet(false);
+      router.closeSheet();
       onNotify('Reminder Added', `Scheduled "${created.label}"`);
     } catch (err) {
       onNotify('Schedule Failed', err instanceof Error ? err.message : 'Could not add reminder');
@@ -533,9 +572,12 @@ export const TasksView: React.FC<Props> = ({
     [handleAnswerInline],
   );
 
-  const handleOpenPromptActions = useCallback((task: AgentTask) => {
-    setPromptActionTask(task);
-  }, []);
+  const handleOpenPromptActions = useCallback(
+    (task: AgentTask) => {
+      router.openSheet({ kind: 'prompt-actions', promptTaskId: task.id });
+    },
+    [router],
+  );
 
   const handleToggleSchedule = async (sched: ScheduleItem) => {
     setBusyId(sched.id);
@@ -568,7 +610,7 @@ export const TasksView: React.FC<Props> = ({
     try {
       await api.deleteSchedule(confirmDeleteSched.id);
       onSchedulesChanged(schedules.filter((s) => s.id !== confirmDeleteSched.id));
-      setConfirmDeleteSched(null);
+      router.closeSheet();
     } catch (err) {
       onNotify('Error', err instanceof Error ? err.message : 'Failed to delete schedule');
     } finally {
@@ -584,7 +626,9 @@ export const TasksView: React.FC<Props> = ({
           <h2 className="text-[22px] font-bold tracking-tight text-slate-950 dark:text-[#f4f6fa]">Tasks</h2>
           <button
             type="button"
-            onClick={() => (segment === 'schedule' ? setShowReminderSheet(true) : setShowCreateSheet(true))}
+            onClick={() =>
+              router.openSheet({ kind: segment === 'schedule' ? 'new-reminder' : 'new-task' })
+            }
             className="h-11 px-4 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[13.5px] flex items-center gap-1.5 shrink-0 transition active:scale-95"
           >
             <Plus className="w-4 h-4" />
@@ -611,7 +655,7 @@ export const TasksView: React.FC<Props> = ({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setSegment(item.id)}
+                onClick={() => router.navigatePage({ kind: 'tasks', segment: item.id })}
                 className={`min-h-[40px] rounded-[10px] text-[13px] font-semibold flex items-center justify-center gap-1.5 transition ${
                   active
                     ? 'bg-white text-slate-950 shadow-xs dark:bg-[#232938] dark:text-[#f4f6fa] dark:shadow-none'
@@ -645,7 +689,7 @@ export const TasksView: React.FC<Props> = ({
                 </p>
                 <button
                   type="button"
-                  onClick={() => setShowCreateSheet(true)}
+                  onClick={() => router.openSheet({ kind: 'new-task' })}
                   className="h-11 px-5 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:text-slate-950 font-semibold text-[14px] inline-flex items-center gap-1.5"
                 >
                   <Plus className="w-4 h-4" />
@@ -737,7 +781,7 @@ export const TasksView: React.FC<Props> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              setActiveScheduleSheet(u.schedule!);
+                              router.openSheet({ kind: 'schedule-actions', scheduleId: u.schedule!.id });
                             }}
                             aria-label={`Actions for ${u.label}`}
                             className="w-11 h-11 -mr-2 rounded-xl text-slate-400 active:bg-slate-200/70 dark:text-[#687182] dark:active:bg-white/[0.06] flex items-center justify-center"
@@ -780,7 +824,7 @@ export const TasksView: React.FC<Props> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteSched(s)}
+                          onClick={() => router.openSheet({ kind: 'delete-schedule', scheduleId: s.id })}
                           aria-label="Delete reminder"
                           className="w-11 h-11 rounded-xl bg-rose-50 text-rose-600 dark:bg-rose-500/12 dark:text-rose-400 flex items-center justify-center"
                         >
@@ -816,7 +860,7 @@ export const TasksView: React.FC<Props> = ({
       {/* Delegate New Objective Sheet */}
       <BottomSheet
         open={showCreateSheet}
-        onClose={() => setShowCreateSheet(false)}
+        onClose={() => router.closeSheet()}
         title="New Objective"
         subtitle="Steward will monitor, guide your coding window, and check in until complete"
       >
@@ -979,7 +1023,7 @@ export const TasksView: React.FC<Props> = ({
       {/* New Reminder Sheet */}
       <BottomSheet
         open={showReminderSheet}
-        onClose={() => setShowReminderSheet(false)}
+        onClose={() => router.closeSheet()}
         title="New Reminder"
         subtitle="Schedule a one-time or recurring check"
       >
@@ -1060,7 +1104,7 @@ export const TasksView: React.FC<Props> = ({
       {/* Reminder Actions Sheet */}
       <BottomSheet
         open={Boolean(activeScheduleSheet)}
-        onClose={() => setActiveScheduleSheet(null)}
+        onClose={() => router.closeSheet()}
         title={activeScheduleSheet?.label ?? 'Reminder'}
         subtitle={activeScheduleSheet?.prompt}
       >
@@ -1072,7 +1116,7 @@ export const TasksView: React.FC<Props> = ({
                 disabled={busyId === activeScheduleSheet.id}
                 onClick={() => {
                   const target = activeScheduleSheet;
-                  setActiveScheduleSheet(null);
+                  router.closeSheet();
                   void handleRunScheduleNow(target);
                 }}
                 className="w-full min-h-[52px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-200/70 dark:active:bg-[#222836]"
@@ -1085,7 +1129,7 @@ export const TasksView: React.FC<Props> = ({
                 disabled={busyId === activeScheduleSheet.id}
                 onClick={() => {
                   const target = activeScheduleSheet;
-                  setActiveScheduleSheet(null);
+                  router.closeSheet();
                   void handleToggleSchedule(target);
                 }}
                 className="w-full min-h-[52px] px-4 py-3 flex items-center gap-3 text-left active:bg-slate-200/70 dark:active:bg-[#222836]"
@@ -1104,9 +1148,7 @@ export const TasksView: React.FC<Props> = ({
             <button
               type="button"
               onClick={() => {
-                const target = activeScheduleSheet;
-                setActiveScheduleSheet(null);
-                setConfirmDeleteSched(target);
+                router.openSheet({ kind: 'delete-schedule', scheduleId: activeScheduleSheet.id }, { replace: true });
               }}
               className="w-full h-12 rounded-2xl bg-rose-50 active:bg-rose-100 text-rose-700 dark:bg-rose-500/12 dark:active:bg-rose-500/20 dark:text-rose-300 font-semibold text-[15px]"
             >
@@ -1118,7 +1160,7 @@ export const TasksView: React.FC<Props> = ({
 
       <ConfirmSheet
         open={Boolean(confirmDeleteSched)}
-        onClose={() => setConfirmDeleteSched(null)}
+        onClose={() => router.closeSheet()}
         onConfirm={() => void handleDeleteScheduleConfirmed()}
         title="Delete Reminder?"
         description={confirmDeleteSched ? `Remove "${confirmDeleteSched.label}" from your schedule.` : ''}
@@ -1129,7 +1171,7 @@ export const TasksView: React.FC<Props> = ({
 
       <TaskPromptActionsSheet
         task={promptActionTask}
-        onClose={() => setPromptActionTask(null)}
+        onClose={() => router.closeSheet()}
         onTaskUpdated={onTaskUpdated}
         onNotify={onNotify}
       />

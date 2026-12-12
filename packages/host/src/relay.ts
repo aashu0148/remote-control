@@ -973,6 +973,42 @@ export class RelayEngine {
 
     const beforeOut = await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null);
 
+    // Pre-send cross-workspace conversation guard: refuse by default when the visible conversation
+    // belongs to a different workspace than this window's folder (unless allowProjectMismatch is set).
+    if (beforeOut?.workspaceMismatch && !options.allowProjectMismatch) {
+      const detail =
+        `Refused to send: active conversation${beforeOut.chatTitle ? ` "${beforeOut.chatTitle}"` : ''} in ${win.app} ` +
+        `belongs to a different workspace${beforeOut.conversationWorkspace ? ` ("${beforeOut.conversationWorkspace}")` : ''}. ` +
+        `Switch to a conversation in this window's workspace, open a new chat, or pass allowProjectMismatch: true to override.`;
+      await this.store.logAudit({
+        actor: options.actor ?? 'phone',
+        action: 'relay_message',
+        target: `${win.app} — ${win.title}`,
+        summary: detail,
+        details: {
+          windowId: win.id,
+          pid: win.pid,
+          refused: true,
+          reason: 'conversation_workspace_mismatch',
+          actualChat: beforeOut.chatTitle,
+          conversationWorkspace: beforeOut.conversationWorkspace,
+        },
+        outcome: 'blocked',
+        controlState: this.control.getState(),
+      });
+      return {
+        delivered: false,
+        refused: true,
+        reason: 'conversation_workspace_mismatch',
+        error: detail,
+        actualChat: beforeOut.chatTitle,
+        actualProjectPath: beforeOut.conversationWorkspace ?? null,
+        windowId: win.id,
+        app: win.app,
+        message,
+      };
+    }
+
     // Pre-send idempotency check: if the message (or its first ~80 chars) is ALREADY in the target chat,
     // skip resending and report already delivered!
     if (cleanMessage && beforeOut?.rawText && messageAlreadyInText(beforeOut.rawText, cleanMessage)) {
@@ -1244,7 +1280,7 @@ export class RelayEngine {
         : { cleanMessage: '' };
       if (cleanMessage) {
         const existingOut = await this.inventory.readWindowOutput(win.id, { allowOcr: false }).catch(() => null);
-        if (existingOut?.rawText && messageAlreadyInText(existingOut.rawText, cleanMessage)) {
+        if (!existingOut?.workspaceMismatch && existingOut?.rawText && messageAlreadyInText(existingOut.rawText, cleanMessage)) {
           await this.store.logAudit({
             actor: options.actor ?? 'phone',
             action: 'relay_message',

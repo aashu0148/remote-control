@@ -974,6 +974,175 @@ export function chatTitlesMatch(expectedRaw, actualRaw) {
   return false;
 }
 
+const DIFFERENT_WORKSPACE_BANNER_RE =
+  /\b(?:this\s+)?conversation\s+(?:is\s+in|belongs\s+to)\s+(?:a\s+different|another)\s+workspace\b/i;
+const SELECT_PROJECT_CURRENT_RE = /\bselect\s+project\s*,\s*current\s*:\s*([^\n,;]+)/i;
+const EXPLICIT_WORKSPACE_LINE_RE = /^(?:workspace|project)\s*:\s*([^\n]+)$/i;
+const PLACEHOLDER_WORKSPACE_RE =
+  /^(?:none|no\s+workspace|no\s+folder(?:\s+opened)?|default|auto|untitled|select\s+project|playground|antigravity(?:\s+ide)?|agent\s+manager|conversations|new\s+conversation|local|web|agent|running|idle|settings)$/i;
+
+function normalizeWorkspaceLabel(raw) {
+  return String(raw || '')
+    .trim()
+    .replace(/^["'`]+|["'`]+$/g, '')
+    .replace(/[.,;:!?]+$/, '')
+    .replace(/\/+$/, '');
+}
+
+function workspaceBasename(raw) {
+  const clean = normalizeWorkspaceLabel(raw);
+  if (!clean) return '';
+  const parts = clean.split('/').filter(Boolean);
+  return (parts[parts.length - 1] || clean).trim();
+}
+
+function isMeaningfulWorkspace(raw) {
+  const clean = normalizeWorkspaceLabel(raw);
+  return Boolean(clean && clean.length >= 2 && clean.length <= 180 && !PLACEHOLDER_WORKSPACE_RE.test(clean));
+}
+
+function looksLikeWorkspaceSlugOrPath(raw) {
+  const clean = normalizeWorkspaceLabel(raw);
+  if (!isMeaningfulWorkspace(clean)) return false;
+  if (clean.startsWith('/') || clean.startsWith('~/')) return true;
+  return /^[a-z0-9][a-z0-9._-]{1,63}$/i.test(clean) && !/\s/.test(clean);
+}
+
+function workspacesMatchLabels(convWs, winProjectPath, winProjectName) {
+  const convClean = normalizeWorkspaceLabel(convWs);
+  const winPath = normalizeWorkspaceLabel(winProjectPath);
+  const winName = normalizeWorkspaceLabel(winProjectName);
+  if (!convClean || (!winPath && !winName)) return true;
+
+  const convIsPath = convClean.startsWith('/') || convClean.startsWith('~/');
+  const winIsPath = winPath.startsWith('/') || winPath.startsWith('~/');
+  if (convIsPath && winIsPath) {
+    const cl = convClean.toLowerCase();
+    const wl = winPath.toLowerCase();
+    return cl === wl || cl.startsWith(`${wl}/`) || wl.startsWith(`${cl}/`);
+  }
+
+  const convBase = workspaceBasename(convClean).toLowerCase();
+  const targets = new Set(
+    [winName, winPath ? workspaceBasename(winPath) : ''].map((s) => s.trim().toLowerCase()).filter(Boolean),
+  );
+  if (targets.size === 0) return true;
+  if (targets.has(convBase)) return true;
+  const compact = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  const convCompact = compact(convBase);
+  if (convCompact.length >= 3) {
+    for (const t of targets) {
+      if (compact(t) === convCompact) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detects whether the active conversation in an IDE window belongs to a different workspace
+ * (either via Antigravity's "This conversation is in a different workspace." banner or via
+ * a workspace selector / header mismatch against the window's open folder).
+ */
+export function detectConversationWorkspaceMismatch({
+  rawText = '',
+  ui = null,
+  windowProjectPath = '',
+  windowProjectName = '',
+  windowTitle = '',
+} = {}) {
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const uiTexts = [];
+  for (const el of ui?.elements || []) {
+    for (const field of [el.title, el.description, el.help, el.value]) {
+      const clean = normalizeLabel(field);
+      if (clean) uiTexts.push(clean);
+    }
+  }
+
+  let conversationWorkspace = '';
+  for (const item of [...uiTexts, ...lines.slice(0, 60)]) {
+    const sel = item.match(SELECT_PROJECT_CURRENT_RE);
+    if (sel?.[1] && isMeaningfulWorkspace(sel[1])) {
+      conversationWorkspace = normalizeWorkspaceLabel(sel[1]);
+      break;
+    }
+    const exp = item.match(EXPLICIT_WORKSPACE_LINE_RE);
+    if (exp?.[1] && isMeaningfulWorkspace(exp[1])) {
+      conversationWorkspace = normalizeWorkspaceLabel(exp[1]);
+      break;
+    }
+  }
+
+  if (!conversationWorkspace && lines.length > 0) {
+    const markerIdx = lines.findIndex(
+      (l, idx) =>
+        idx < 12 &&
+        (/^##\s*Conversation Log$/i.test(l) ||
+          /^Restart to Update$/i.test(l) ||
+          DIFFERENT_WORKSPACE_BANNER_RE.test(l)),
+    );
+    if (markerIdx > 0) {
+      for (const hc of lines.slice(0, markerIdx)) {
+        if (/^conversation\s*:/i.test(hc) || /^##\s*/.test(hc)) continue;
+        if (looksLikeWorkspaceSlugOrPath(hc)) {
+          conversationWorkspace = normalizeWorkspaceLabel(hc);
+          break;
+        }
+      }
+    }
+  }
+
+  const effectiveWinName =
+    normalizeWorkspaceLabel(windowProjectName) ||
+    (windowProjectPath ? workspaceBasename(windowProjectPath) : '') ||
+    (looksLikeWorkspaceSlugOrPath(windowTitle) ? normalizeWorkspaceLabel(windowTitle) : '');
+  const windowWorkspace = normalizeWorkspaceLabel(windowProjectPath) || effectiveWinName || undefined;
+
+  const bannerText =
+    lines.find((l) => DIFFERENT_WORKSPACE_BANNER_RE.test(l)) ||
+    uiTexts.find((t) => DIFFERENT_WORKSPACE_BANNER_RE.test(t));
+  if (bannerText) {
+    if (!conversationWorkspace) {
+      const openHit = [...uiTexts, ...lines].find((t) =>
+        /^(?:open|switch\s+to)\s+(?:workspace\s+)?([a-z0-9._/~-]{2,80})$/i.test(t),
+      );
+      const m = openHit?.match(/^(?:open|switch\s+to)\s+(?:workspace\s+)?([a-z0-9._/~-]{2,80})$/i);
+      if (m?.[1] && looksLikeWorkspaceSlugOrPath(m[1]) && !/^ide$/i.test(m[1])) {
+        conversationWorkspace = normalizeWorkspaceLabel(m[1]);
+      }
+    }
+    return {
+      mismatch: true,
+      reason: 'different_workspace_banner',
+      bannerText,
+      conversationWorkspace: conversationWorkspace || undefined,
+      windowWorkspace,
+    };
+  }
+
+  if (
+    conversationWorkspace &&
+    windowWorkspace &&
+    !workspacesMatchLabels(conversationWorkspace, windowProjectPath, effectiveWinName)
+  ) {
+    return {
+      mismatch: true,
+      reason: 'workspace_folder_mismatch',
+      conversationWorkspace,
+      windowWorkspace,
+    };
+  }
+
+  return {
+    mismatch: false,
+    conversationWorkspace: conversationWorkspace || undefined,
+    windowWorkspace,
+  };
+}
+
 export function isUntitledClaudeTabLabel(title) {
   return UNTITLED_CLAUDE_TAB_RE.test(normalizeLabel(title));
 }
@@ -1155,14 +1324,23 @@ export function extractChatItems(beforeUi, afterUi, options = {}) {
     allCandidates.push(item);
   }
 
-  // Prefer newly appeared clickable items (popovers/modals/drawers) when at least 1 real item appeared
-  const preferredPool =
-    newlyAppeared.filter((i) => i.role !== 'AXStaticText').length > 0
+  // Prefer newly appeared clickable items (popovers/modals/drawers) when at least 1 real item appeared,
+  // unless includeAllCandidates is requested (e.g. switch-chat locating an item already visible in a sidebar).
+  const preferredPool = options.includeAllCandidates
+    ? allCandidates.filter((i) => i.role !== 'AXStaticText').length > 0
+      ? [...allCandidates.filter((i) => i.role !== 'AXStaticText'), ...(options.allowStaticTextFallback ? allCandidates.filter((i) => i.role === 'AXStaticText') : [])]
+      : allCandidates
+    : newlyAppeared.filter((i) => i.role !== 'AXStaticText').length > 0
       ? newlyAppeared.filter((i) => i.role !== 'AXStaticText')
       : newlyAppeared.length > 0
         ? newlyAppeared
-        : allCandidates.filter((i) => i.role !== 'AXStaticText');
+        : allCandidates.filter((i) => i.role !== 'AXStaticText').length > 0
+          ? allCandidates.filter((i) => i.role !== 'AXStaticText')
+          : options.allowStaticTextFallback
+            ? allCandidates
+            : [];
 
+  const maxItems = typeof options.maxItems === 'number' && options.maxItems > 0 ? options.maxItems : 25;
   const deduped = [];
   const seenTitles = new Set();
   for (const item of preferredPool) {
@@ -1180,7 +1358,7 @@ export function extractChatItems(beforeUi, afterUi, options = {}) {
       width: item.width,
       height: item.height,
     });
-    if (deduped.length >= 25) break;
+    if (deduped.length >= maxItems) break;
   }
 
   return {
@@ -1509,13 +1687,39 @@ export const IDE_ADAPTERS = {
     ],
     stopButtonLabels: ['stop', 'cancel', 'interrupt'],
     getActiveChatTitle(ui) {
-      const btn = (ui?.elements || []).find((e) =>
+      const els = ui?.elements || [];
+      // 1. Antigravity IDE side-panel header button ("Conversation: <title>")
+      const btn = els.find((e) =>
         e.role === 'AXButton' && /^conversation:\s*/i.test(elementLabel(e)),
       );
       if (btn) return elementLabel(btn).replace(/^conversation:\s*/i, '').trim();
+
+      // 2. Antigravity Agent Manager / multi-window selected sidebar conversation row
+      const selected = els.find((e) => {
+        if (!e.selected) return false;
+        if (!['AXLink', 'AXButton', 'AXRow', 'AXTab', 'AXGroup'].includes(e.role)) return false;
+        const lbl = elementLabel(e).replace(/^conversation:\s*/i, '').trim();
+        return lbl.length >= 3 && !isNoiseUiLabel(lbl, e) && !isPlaceholderChatTitle(lbl);
+      });
+      if (selected) return elementLabel(selected).replace(/^conversation:\s*/i, '').trim();
+
+      // 3. Top conversation heading inside the main pane (excluding turn markers)
+      const topHeading = els.find((e) => {
+        if (e.role !== 'AXHeading') return false;
+        const ry = ui?.windowHeight > 0 ? (e.y - ui.windowY) / ui.windowHeight : 0.1;
+        if (ry > 0.25) return false;
+        const lbl = elementLabel(e);
+        if (/^(?:conversation log|you said|agent said|agent working|conversations|running|idle)$/i.test(lbl)) {
+          return false;
+        }
+        return lbl.length >= 3 && !isNoiseUiLabel(lbl, e) && !isPlaceholderChatTitle(lbl);
+      });
+      if (topHeading) return elementLabel(topHeading);
+
       return '';
     },
     historyRegion: { minX: 0.35, maxX: 1.0, minY: 0.06, maxY: 0.92 },
+    sidebarRegion: { minX: 0.0, maxX: 0.42, minY: 0.04, maxY: 0.94 },
   },
 
   vscode: {
@@ -2148,6 +2352,62 @@ export async function runIdeAction(params, injectedDeps) {
     const chat = extractChatContent(read.text || '', ui, adapter, {
       excludeComposerValue: composer?.value,
     });
+    const wsMismatch = detectConversationWorkspaceMismatch({
+      rawText: read.text || '',
+      ui,
+      windowProjectPath: intendedRepo || windowProjectPath || '',
+      windowTitle: ui?.windowTitle || windowTitle || '',
+    });
+
+    const requestedReadChat = normalizeLabel(chatTitle);
+    if (requestedReadChat && (!activeTitle || !chatTitlesMatch(requestedReadChat, activeTitle))) {
+      return {
+        ok: false,
+        verified: false,
+        refused: true,
+        action,
+        adapter: adapter.id,
+        panel: activePanel,
+        windowId,
+        app,
+        expectedChat: requestedReadChat,
+        actualChat: activeTitle || undefined,
+        selectedChat: activeTitle || undefined,
+        ...(claudeTabs.length > 0 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
+        ...(wsMismatch.mismatch
+          ? {
+              workspaceMismatch: true,
+              workspaceMismatchReason: wsMismatch.reason,
+              conversationWorkspace: wsMismatch.conversationWorkspace,
+            }
+          : {}),
+        replyText: '',
+        reason: wsMismatch.mismatch ? 'conversation_workspace_mismatch' : 'chat_mismatch',
+        error: `Could not read requested chat "${requestedReadChat}" in ${app}: active chat is "${activeTitle || 'unknown'}".`,
+      };
+    }
+
+    if (wsMismatch.mismatch && requestedReadChat && !allowProjectMismatch) {
+      return {
+        ok: false,
+        verified: false,
+        refused: true,
+        action,
+        adapter: adapter.id,
+        panel: activePanel,
+        windowId,
+        app,
+        expectedChat: requestedReadChat,
+        actualChat: activeTitle || undefined,
+        selectedChat: activeTitle || undefined,
+        workspaceMismatch: true,
+        workspaceMismatchReason: wsMismatch.reason,
+        conversationWorkspace: wsMismatch.conversationWorkspace,
+        replyText: '',
+        reason: 'conversation_workspace_mismatch',
+        error: `Could not read "${requestedReadChat}" in ${app}: active conversation belongs to a different workspace${wsMismatch.conversationWorkspace ? ` ("${wsMismatch.conversationWorkspace}")` : ''}.`,
+      };
+    }
 
     if (!chat.hasChatContent) {
       const hasRawChrome = Boolean((read.text || '').trim());
@@ -2161,6 +2421,13 @@ export async function runIdeAction(params, injectedDeps) {
         app,
         selectedChat: activeTitle || undefined,
         ...(claudeTabs.length > 0 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
+        ...(wsMismatch.mismatch
+          ? {
+              workspaceMismatch: true,
+              workspaceMismatchReason: wsMismatch.reason,
+              conversationWorkspace: wsMismatch.conversationWorkspace,
+            }
+          : {}),
         replyText: '',
         reason: hasRawChrome ? 'chrome_only_no_chat_content' : 'no_chat_content',
         error: hasRawChrome
@@ -2187,12 +2454,21 @@ export async function runIdeAction(params, injectedDeps) {
       app,
       selectedChat: activeTitle || undefined,
       ...(claudeTabs.length > 0 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
-      agentStatus: activity.status,
-      agentWorking: activity.working,
+      ...(wsMismatch.mismatch
+        ? {
+            workspaceMismatch: true,
+            workspaceMismatchReason: wsMismatch.reason,
+            conversationWorkspace: wsMismatch.conversationWorkspace,
+          }
+        : {}),
+      agentStatus: wsMismatch.mismatch ? 'idle' : activity.status,
+      agentWorking: wsMismatch.mismatch ? false : activity.working,
       replyText: chat.text,
-      detail: activeTitle
-        ? `Active chat: ${activeTitle} (agent ${activity.status})`
-        : `Read latest window output (agent ${activity.status})`,
+      detail: wsMismatch.mismatch
+        ? `Workspace mismatch${activeTitle ? ` (${activeTitle})` : ''}: conversation is in ${wsMismatch.conversationWorkspace || 'a different workspace'}`
+        : activeTitle
+          ? `Active chat: ${activeTitle} (agent ${activity.status})`
+          : `Read latest window output (agent ${activity.status})`,
     };
   }
 
@@ -2558,10 +2834,32 @@ export async function runIdeAction(params, injectedDeps) {
     let afterUi = beforeUi;
     let baselineUi = beforeUi;
 
-    // Also if Antigravity's Conversations sidebar is ALREADY open, read it directly without toggling it closed!
-    const sidebarAlreadyOpen =
-      adapter.id === 'antigravity' &&
-      (beforeUi.elements || []).some((e) => e.role === 'AXButton' && /^conversations$/i.test(elementLabel(e)));
+    const isAntigravitySidebarVisible = (uiTree) => {
+      if (adapter.id !== 'antigravity') return false;
+      const els = uiTree?.elements || [];
+      if (
+        els.some((e) => {
+          const lbl = elementLabel(e);
+          return (
+            (e.role === 'AXButton' && /^(?:conversations|close sidebar)$/i.test(lbl)) ||
+            ((e.role === 'AXTextField' || e.subrole === 'AXSearchField') && /search conversations/i.test(lbl))
+          );
+        })
+      ) {
+        return true;
+      }
+      // Antigravity Agent Manager / multi-window: left sidebar is already open when multiple chat rows/links exist in sidebarRegion
+      if (adapter.sidebarRegion) {
+        const leftChats = extractChatItems({ elements: [] }, uiTree, {
+          region: adapter.sidebarRegion,
+          excludePredicate: (_raw, el) => /^conversation\s*:/i.test(elementLabel(el)),
+        });
+        if (leftChats.chats.length >= 2) return true;
+      }
+      return false;
+    };
+
+    const sidebarAlreadyOpen = isAntigravitySidebarVisible(beforeUi);
 
     // First try clicking the app's explicit History / Past Conversations button
     if (historySpecs.length > 0 && !sidebarAlreadyOpen) {
@@ -2575,22 +2873,48 @@ export async function runIdeAction(params, injectedDeps) {
     const postFocus = await deps.verifyFocus(pid, windowId).catch(() => focus);
     const focusStillGood = postFocus?.verified !== false && postFocus?.focused !== false;
 
+    const excludeHeaderDropdown = (_raw, el) => /^conversation\s*:/i.test(elementLabel(el));
+
     let extracted = extractChatItems(sidebarAlreadyOpen ? { elements: [] } : baselineUi, afterUi, {
       region: adapter.historyRegion,
+      excludePredicate: excludeHeaderDropdown,
     });
 
-    // For apps whose sidebar is already open (e.g. Conductor, Claude, Codex, or Antigravity with sidebar already toggled open):
-    // if clicking Toggle Sidebar closed it or sidebar wasn't toggled, scan the sidebar region directly.
-    if (extracted.chats.length === 0 && adapter.sidebarAlwaysVisible) {
-      extracted = extractChatItems({ elements: [] }, afterUi, { region: adapter.sidebarRegion || adapter.historyRegion });
+    // Support Antigravity Agent Manager left sidebar & always-visible sidebars
+    if (extracted.chats.length === 0 && adapter.sidebarRegion) {
+      extracted = extractChatItems(sidebarAlreadyOpen ? { elements: [] } : baselineUi, afterUi, {
+        region: adapter.sidebarRegion,
+        excludePredicate: excludeHeaderDropdown,
+      });
+    }
+    if (extracted.chats.length === 0 && (adapter.sidebarAlwaysVisible || sidebarAlreadyOpen)) {
+      extracted = extractChatItems({ elements: [] }, afterUi, {
+        region: adapter.sidebarRegion || adapter.historyRegion,
+        excludePredicate: excludeHeaderDropdown,
+      });
     }
     if (extracted.chats.length === 0 && clickRes.clicked && /toggle sidebar/i.test(clickRes.label || '')) {
       // Sidebar may have already been open and got toggled closed -> toggle it right back open!
       await tryClickSpecs(deps, pid, windowId, historySpecs, afterUi);
       await deps.sleep(450);
       const reopenedUi = await deps.inspectUI(pid, windowId, true).catch(() => afterUi);
-      extracted = extractChatItems(afterUi, reopenedUi, { region: adapter.historyRegion });
+      extracted = extractChatItems(afterUi, reopenedUi, {
+        region: adapter.historyRegion,
+        excludePredicate: excludeHeaderDropdown,
+      });
+      if (extracted.chats.length === 0 && adapter.sidebarRegion) {
+        extracted = extractChatItems(afterUi, reopenedUi, {
+          region: adapter.sidebarRegion,
+          excludePredicate: excludeHeaderDropdown,
+        });
+      }
       afterUi = reopenedUi;
+    }
+    if (extracted.chats.length === 0 && clickRes.clicked) {
+      // Final wider scan in case history popover opened outside default historyRegion
+      extracted = extractChatItems(baselineUi, afterUi, {
+        excludePredicate: excludeHeaderDropdown,
+      });
     }
 
     const historyVisible = Boolean(
@@ -2689,6 +3013,12 @@ export async function runIdeAction(params, injectedDeps) {
 
     // 1. If the target chat is ALREADY active, verify and return immediately without extra clicks!
     if (wantedTitle && beforeTitle && chatTitlesMatch(wantedTitle, beforeTitle)) {
+      const activeWsMismatch = detectConversationWorkspaceMismatch({
+        rawText: beforeRead.text || '',
+        ui: beforeUi,
+        windowProjectPath: intendedRepo || windowProjectPath || '',
+        windowTitle: beforeUi?.windowTitle || windowTitle || '',
+      });
       return {
         ok: true,
         verified: true,
@@ -2699,6 +3029,13 @@ export async function runIdeAction(params, injectedDeps) {
         app,
         selectedChat: beforeTitle,
         method: 'already_active',
+        ...(activeWsMismatch.mismatch
+          ? {
+              workspaceMismatch: true,
+              workspaceMismatchReason: activeWsMismatch.reason,
+              conversationWorkspace: activeWsMismatch.conversationWorkspace,
+            }
+          : {}),
         replyText: beforeRead.text || '',
         detail: `${adapter.displayName} is already on "${beforeTitle}"`,
         focus,
@@ -2785,56 +3122,156 @@ export async function runIdeAction(params, injectedDeps) {
       }
     }
 
-    // Determine whether the history list/sidebar/popover is ALREADY open in beforeUi.
-    // Never mistake the active chat's top header/rename title button (yRatio < 0.14) for a history list item!
-    const historyAlreadyOpen =
-      Boolean(adapter.sidebarAlwaysVisible) ||
-      (beforeUi.elements || []).some((e) => {
-        const lbl = elementLabel(e);
-        return /^(conversations|search sessions|filter sessions|past sessions|chat history)$/i.test(lbl);
-      });
-
-    const notHeaderTitle = (_raw, el) => {
+    // Exclude only the active chat's own header dropdown ("Conversation: ...") or active-title rename button —
+    // NEVER blindly exclude valid top-of-list history rows at ry < 0.15!
+    const notHeaderTitle = (raw, el) => {
+      const lbl = normalizeLabel(raw || elementLabel(el));
+      if (/^conversation\s*:/i.test(lbl)) return true;
       if (adapter.sidebarAlwaysVisible) return false;
-      const ry = beforeUi?.windowHeight > 0 ? (el.y - beforeUi.windowY) / beforeUi.windowHeight : 0;
-      return ry < 0.15 && el.role === 'AXButton';
+      if (beforeTitle && el.role === 'AXButton') {
+        const ry = beforeUi?.windowHeight > 0 ? (el.y - beforeUi.windowY) / beforeUi.windowHeight : 0;
+        if (ry < 0.14 && chatTitlesMatch(beforeTitle, lbl)) return true;
+      }
+      return false;
     };
 
-    let uiWithHistory = beforeUi;
-    let currentItems = historyAlreadyOpen
-      ? extractChatItems({ elements: [] }, beforeUi, {
-          region: adapter.historyRegion,
-          excludePredicate: notHeaderTitle,
-        }).chats
-      : [];
+    const normalizeLooseChat = (s) =>
+      normalizeLabel(s)
+        .replace(/^[•·▪◦●\-\s]+/, '')
+        .replace(/^(?:running|idle|working|active)\s*[·:\-–—]\s*/i, '')
+        .replace(/\s*[·•]\s*(?:just\s+now|\d+\s*(?:s|m|h|d|min|mins|hr|hrs|day|days)\s+ago)$/i, '')
+        .trim();
 
     const findTarget = (items) => {
       if (wantedTitle) {
-        const exact = items.find((c) => c.title.toLowerCase() === wantedTitle.toLowerCase());
+        const wantedLower = wantedTitle.toLowerCase();
+        const exact = items.find((c) => c.title.toLowerCase() === wantedLower);
         if (exact) return exact;
         const matched = items.find((c) => chatTitlesMatch(wantedTitle, c.title));
         if (matched) return matched;
+        const looseMatched = items.find((c) => chatTitlesMatch(wantedTitle, normalizeLooseChat(c.title)));
+        if (looseMatched) return looseMatched;
+        if (wantedLower.length >= 8) {
+          const containing = items
+            .filter((c) => c.title.toLowerCase().includes(wantedLower))
+            .sort((a, b) => a.title.length - b.title.length);
+          if (containing.length > 0) return containing[0];
+        }
       }
       if (wantedIdx >= 0 && wantedIdx < items.length) return items[wantedIdx];
       return null;
     };
 
-    let targetItem = findTarget(currentItems);
-    if (!targetItem && historySpecs.length > 0) {
-      const openedHist = await tryClickSpecs(deps, pid, windowId, historySpecs, beforeUi);
-      if (openedHist.clicked) {
-        await deps.sleep(500);
-        uiWithHistory = await deps.inspectUI(pid, windowId, true).catch(() => beforeUi);
-        const extracted = extractChatItems(beforeUi, uiWithHistory, {
+    const scanUiForTarget = (baseline, uiTree) => {
+      const seenItems = [];
+      const seenKey = new Set();
+      const collect = (res) => {
+        for (const c of res.chats) {
+          const k = c.title.toLowerCase();
+          if (!seenKey.has(k)) {
+            seenKey.add(k);
+            seenItems.push(c);
+          }
+        }
+        return findTarget(res.chats);
+      };
+
+      // 1. Primary historyRegion (prefer newly appeared when baseline is non-empty, then all candidates)
+      let hit = collect(
+        extractChatItems(baseline, uiTree, {
           region: adapter.historyRegion,
           excludePredicate: notHeaderTitle,
-        });
-        currentItems = extracted.chats;
-        targetItem = findTarget(currentItems);
-        // Also try full-window search in case popover is positioned outside historyRegion
-        if (!targetItem) {
-          const wider = extractChatItems(beforeUi, uiWithHistory, { excludePredicate: notHeaderTitle });
-          targetItem = findTarget(wider.chats);
+          maxItems: 80,
+        }),
+      );
+      if (hit) return { target: hit, items: seenItems };
+
+      // 2. Sidebar region (e.g. Antigravity Agent Manager left sidebar / Conductor / Claude / Codex)
+      if (adapter.sidebarRegion) {
+        hit = collect(
+          extractChatItems(baseline, uiTree, {
+            region: adapter.sidebarRegion,
+            excludePredicate: notHeaderTitle,
+            includeAllCandidates: true,
+            maxItems: 80,
+          }),
+        );
+        if (hit) return { target: hit, items: seenItems };
+      }
+
+      // 3. All visible items in historyRegion (catches items that were ALREADY in beforeUi so not marked isNew!)
+      hit = collect(
+        extractChatItems({ elements: [] }, uiTree, {
+          region: adapter.historyRegion,
+          excludePredicate: notHeaderTitle,
+          includeAllCandidates: true,
+          maxItems: 80,
+        }),
+      );
+      if (hit) return { target: hit, items: seenItems };
+
+      // 4. Full-window search (including AXStaticText fallback for custom DOM rows)
+      hit = collect(
+        extractChatItems({ elements: [] }, uiTree, {
+          excludePredicate: notHeaderTitle,
+          includeAllCandidates: true,
+          allowStaticTextFallback: true,
+          maxItems: 80,
+        }),
+      );
+      return { target: hit, items: seenItems };
+    };
+
+    let uiWithHistory = beforeUi;
+    // Phase A: ALWAYS check if the target chat is ALREADY visible in beforeUi first
+    // (e.g., list-chats just left Antigravity's sidebar open, or Agent Manager's left sidebar is open!).
+    const preScan = scanUiForTarget({ elements: [] }, beforeUi);
+    let currentItems = preScan.items;
+    let targetItem = preScan.target;
+
+    // Phase B: If not already visible, open history via historySpecs (and recover if Toggle Sidebar closed an open sidebar)
+    if (!targetItem && historySpecs.length > 0) {
+      const triedSpecs = new Set();
+      const attemptOpenAndScan = async (specsToTry, baseUi) => {
+        const openedHist = await tryClickSpecs(deps, pid, windowId, specsToTry, baseUi);
+        if (!openedHist.clicked) return { openedHist, ui: baseUi, scan: { target: null, items: [] } };
+        await deps.sleep(500);
+        const nextUi = await deps.inspectUI(pid, windowId, true).catch(() => baseUi);
+        const scan = scanUiForTarget(baseUi, nextUi);
+        return { openedHist, ui: nextUi, scan };
+      };
+
+      let firstTry = await attemptOpenAndScan(historySpecs, beforeUi);
+      if (firstTry.openedHist.clicked) {
+        triedSpecs.add((firstTry.openedHist.label || '').toLowerCase());
+        uiWithHistory = firstTry.ui;
+        if (firstTry.scan.items.length > 0) currentItems = firstTry.scan.items;
+        targetItem = firstTry.scan.target;
+
+        // If clicking Toggle Sidebar closed an already-open sidebar (0 items / target still missing), toggle it back open!
+        if (!targetItem && /toggle sidebar/i.test(firstTry.openedHist.label || '')) {
+          const reopenTry = await attemptOpenAndScan(historySpecs, uiWithHistory);
+          if (reopenTry.openedHist.clicked) {
+            uiWithHistory = reopenTry.ui;
+            if (reopenTry.scan.items.length > 0) currentItems = reopenTry.scan.items;
+            targetItem = reopenTry.scan.target;
+          }
+        }
+
+        // If still not found and adapter has another distinct history trigger (e.g. Search Conversations / Conversation: dropdown), try it!
+        if (!targetItem && historySpecs.length > 1) {
+          const remainingSpecs = historySpecs.filter((sp) => {
+            const labels = [...(sp.exactLabels || []), ...(sp.containsLabels || [])].map((s) => s.toLowerCase());
+            return !labels.some((l) => triedSpecs.has(l));
+          });
+          if (remainingSpecs.length > 0) {
+            const secondTry = await attemptOpenAndScan(remainingSpecs, uiWithHistory);
+            if (secondTry.openedHist.clicked) {
+              uiWithHistory = secondTry.ui;
+              if (secondTry.scan.items.length > 0) currentItems = secondTry.scan.items;
+              targetItem = secondTry.scan.target;
+            }
+          }
         }
       }
     }
@@ -3001,6 +3438,13 @@ export async function runIdeAction(params, injectedDeps) {
       };
     }
 
+    const afterWsMismatch = detectConversationWorkspaceMismatch({
+      rawText: afterRead.text || '',
+      ui: afterUi,
+      windowProjectPath: intendedRepo || windowProjectPath || '',
+      windowTitle: afterUi?.windowTitle || windowTitle || '',
+    });
+
     return {
       ok: true,
       verified: true,
@@ -3012,6 +3456,13 @@ export async function runIdeAction(params, injectedDeps) {
       selectedChat: afterTitle || chosenLabel,
       buttonClicked: chosenLabel,
       method: clickRes.method,
+      ...(afterWsMismatch.mismatch
+        ? {
+            workspaceMismatch: true,
+            workspaceMismatchReason: afterWsMismatch.reason,
+            conversationWorkspace: afterWsMismatch.conversationWorkspace,
+          }
+        : {}),
       replyText: afterRead.text || '',
       detail: `Switched ${adapter.displayName} to "${afterTitle || chosenLabel}"`,
       focus: postFocus,
@@ -3266,6 +3717,43 @@ export async function runIdeAction(params, injectedDeps) {
         ...(claudeTabs.length > 0 ? { availableChats: claudeTabs.map((t) => t.title) } : {}),
         focus,
         error: `Refused to send: active chat "${selectedChatLabel || 'unknown'}" in ${app} does not match requested chat "${requestedChatTitle}".`,
+      };
+    }
+
+    // Cross-workspace conversation guard: NEVER send into a conversation showing
+    // "This conversation is in a different workspace." or whose workspace doesn't match the window's folder
+    // unless explicitly overridden with allowProjectMismatch: true.
+    const sendWsMismatch = detectConversationWorkspaceMismatch({
+      rawText: beforeRead.text || '',
+      ui: beforeUi,
+      windowProjectPath: intendedRepo || windowProjectPath || '',
+      windowTitle: beforeUi?.windowTitle || windowTitle || '',
+    });
+    if (sendWsMismatch.mismatch && !allowProjectMismatch) {
+      return {
+        ok: false,
+        verified: false,
+        delivered: false,
+        refused: true,
+        action,
+        adapter: adapter.id,
+        panel: activePanel,
+        windowId,
+        app,
+        reason: 'conversation_workspace_mismatch',
+        selectedChat: selectedChatLabel || undefined,
+        actualChat: selectedChatLabel || undefined,
+        expectedRepo: intendedRepo || windowProjectPath || undefined,
+        actualProjectPath: sendWsMismatch.conversationWorkspace || undefined,
+        workspaceMismatch: true,
+        workspaceMismatchReason: sendWsMismatch.reason,
+        conversationWorkspace: sendWsMismatch.conversationWorkspace,
+        focus,
+        error:
+          `Refused to send: active conversation${selectedChatLabel ? ` "${selectedChatLabel}"` : ''} in ${app} ` +
+          `belongs to a different workspace${sendWsMismatch.conversationWorkspace ? ` ("${sendWsMismatch.conversationWorkspace}")` : ''}` +
+          `${sendWsMismatch.bannerText ? ` (${sendWsMismatch.bannerText})` : ''}. ` +
+          `Switch to a conversation in this window's workspace, pass --new-chat, or pass allowProjectMismatch: true to override.`,
       };
     }
 

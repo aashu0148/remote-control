@@ -1213,9 +1213,15 @@ export class TaskOrchestrator extends EventEmitter {
 
     if (boundWindowExpected) {
       if (resolvedWin) {
-        summaryLines.push(
-          `Bound window ${resolvedWin.app} is open (status=${resolvedWin.status}${resolvedWin.gitBranch ? `, branch=${resolvedWin.gitBranch}` : ''}).`,
-        );
+        if (resolvedWin.workspaceMismatch) {
+          summaryLines.push(
+            `Bound window ${resolvedWin.app} is open, but is currently showing a cross-workspace conversation${resolvedWin.activeChatTitle ? ` ("${resolvedWin.activeChatTitle}")` : ''}${resolvedWin.conversationWorkspace ? ` from ${resolvedWin.conversationWorkspace}` : ''} — status not attributed to this task.`,
+          );
+        } else {
+          summaryLines.push(
+            `Bound window ${resolvedWin.app} is open (status=${resolvedWin.status}${resolvedWin.activeChatTitle ? `, chat="${resolvedWin.activeChatTitle}"` : ''}${resolvedWin.gitBranch ? `, branch=${resolvedWin.gitBranch}` : ''}).`,
+          );
+        }
       } else {
         summaryLines.push(`Previously bound window (${task.windowApp || task.windowId}) is currently CLOSED.`);
       }
@@ -1714,7 +1720,7 @@ export class TaskOrchestrator extends EventEmitter {
       checkCount: task.schedule.checkCount,
       currentProgress: task.progress,
       explicitProgress: dir.progress,
-      boundWindowStatus: boundWin?.status,
+      boundWindowStatus: this.effectiveWindowStatusForTask(task, boundWin),
       hasObservedWork: true,
     });
 
@@ -1848,7 +1854,7 @@ export class TaskOrchestrator extends EventEmitter {
       checkCount: task.schedule.checkCount,
       currentProgress: task.progress,
       explicitProgress: signal.suggestedProgress,
-      boundWindowStatus: boundWin?.status,
+      boundWindowStatus: this.effectiveWindowStatusForTask(task, boundWin),
       hasObservedWork: signal.matchedMilestones.length > 0 || (signal.suggestedProgress ?? 0) >= 35,
     });
 
@@ -2022,6 +2028,68 @@ export class TaskOrchestrator extends EventEmitter {
     this.windowEventDebounce.set(winId, debounce);
   }
 
+  private effectiveWindowStatusForTask(
+    task: AgentTask,
+    win: WindowEntry | null | undefined,
+    observedChatOverride?: string,
+  ): WindowEntry['status'] | undefined {
+    if (!win || win.workspaceMismatch) return undefined;
+    const observedChat = sanitizeBoundChatTitle(observedChatOverride ?? win.activeChatTitle);
+    if (task.chatTitle) {
+      if (observedChat && !chatTitlesMatch(task.chatTitle, observedChat)) {
+        return undefined;
+      }
+      if (!observedChat && isIdeQuickActionKind(win.agentKind)) {
+        return undefined;
+      }
+    }
+    return win.status;
+  }
+
+  private resolveBoundTaskForObservedChat(
+    win: WindowEntry,
+    observedChatRaw?: string,
+    source: 'inventory' | 'watch_reply' | 'transition' = 'inventory',
+  ): AgentTask | undefined {
+    const boundTasks = this.findBoundTasksForWindow(win.id);
+    if (boundTasks.length === 0) return undefined;
+    const observedChat = sanitizeBoundChatTitle(observedChatRaw ?? win.activeChatTitle);
+    const busyOwnerId = this.windowBusyOwner.get(win.id)?.taskId;
+
+    // 1. If we know which conversation is on screen, ONLY match a task bound to that exact chat
+    //    (or a sole unbound task when no sibling owns that chat). Never borrow another chat's status!
+    if (observedChat) {
+      const exactChatMatches = boundTasks.filter((t) => t.chatTitle && chatTitlesMatch(t.chatTitle, observedChat));
+      if (exactChatMatches.length > 0) {
+        return exactChatMatches[0];
+      }
+      if (boundTasks.length === 1 && !boundTasks[0].chatTitle) {
+        return boundTasks[0];
+      }
+      if (busyOwnerId) {
+        const owner = boundTasks.find((t) => t.id === busyOwnerId);
+        if (owner && !owner.chatTitle) return owner;
+      }
+      return undefined;
+    }
+
+    // 2. Active conversation title is unknown.
+    const candidate =
+      boundTasks.length === 1
+        ? boundTasks[0]
+        : busyOwnerId
+          ? boundTasks.find((t) => t.id === busyOwnerId)
+          : undefined;
+    if (!candidate) return undefined;
+
+    // On multi-chat IDEs, if the task has a bound chatTitle and passive polling could not verify
+    // which conversation is currently on screen, never blindly borrow the visible window's status.
+    if (candidate.chatTitle && isIdeQuickActionKind(win.agentKind) && source !== 'watch_reply') {
+      return undefined;
+    }
+    return candidate;
+  }
+
   /**
    * Real-time bridge from watched coding-agent windows (WindowInventory reads & watchForAgentReply)
    * directly into bound tasks so progress, live summaries, and completion checks react immediately
@@ -2032,22 +2100,18 @@ export class TaskOrchestrator extends EventEmitter {
     output: StructuredOutput,
     source: 'inventory' | 'watch_reply' = 'inventory',
   ): void {
+    // Hard cross-workspace guard: never attribute a cross-workspace conversation's status/output to ANY task!
+    if (output.workspaceMismatch || win.workspaceMismatch) {
+      return;
+    }
+
     const winId = win.id;
     const prevHash = this.lastObservedContentHash.get(winId);
     const hashChanged = prevHash !== output.contentHash;
     this.lastObservedContentHash.set(winId, output.contentHash);
 
-    const boundTasks = this.findBoundTasksForWindow(winId);
-    if (boundTasks.length === 0) return;
-    // When multiple tasks share one window, only attribute passive window output when a specific
-    // task currently owns the window's active relay — never misattribute another chat's output!
-    const busyOwnerId = this.windowBusyOwner.get(winId)?.taskId;
-    const leadTask =
-      boundTasks.length === 1
-        ? boundTasks[0]
-        : busyOwnerId
-          ? boundTasks.find((t) => t.id === busyOwnerId)
-          : undefined;
+    const observedChat = output.chatTitle ?? output.conversation?.chatTitle ?? win.activeChatTitle;
+    const leadTask = this.resolveBoundTaskForObservedChat(win, observedChat, source);
     if (!leadTask) return;
 
     const nowMs = Date.now();
@@ -2162,11 +2226,16 @@ export class TaskOrchestrator extends EventEmitter {
    * or hits an error, immediately notify / trigger the active task bound to that window!
    */
   public onWindowTransition(tr: WindowTransitionEvent): void {
+    // Hard cross-workspace guard: never attribute transitions from another workspace's conversation!
+    if (tr.window.workspaceMismatch) {
+      return;
+    }
+
     const winId = tr.window.id;
     const prevOwner = this.windowBusyOwner.get(winId);
 
     if (tr.nextStatus === 'working') {
-      const lead = this.findLeadBoundTaskForWindow(winId);
+      const lead = this.resolveBoundTaskForObservedChat(tr.window, tr.window.activeChatTitle, 'transition');
       if (lead && lead.progress === 0) {
         lead.progress = computeTaskProgress({
           status: lead.status,
@@ -2187,8 +2256,6 @@ export class TaskOrchestrator extends EventEmitter {
       return;
     }
 
-    const boundTasks = this.findBoundTasksForWindow(winId).filter((t) => t.schedule.enabled);
-
     if (tr.nextStatus === 'idle' || tr.nextStatus === 'waiting_for_input' || tr.nextStatus === 'error') {
       this.windowBusyOwner.delete(winId);
       if (prevOwner && tr.nextStatus === 'idle') {
@@ -2203,10 +2270,10 @@ export class TaskOrchestrator extends EventEmitter {
       (tr.previousStatus === 'working' && tr.nextStatus === 'idle') ||
       tr.nextStatus === 'waiting_for_input' ||
       tr.nextStatus === 'error';
-    if (!interesting || boundTasks.length === 0) return;
+    if (!interesting) return;
 
-    const leadTask = boundTasks[0];
-    if (!leadTask) return;
+    const leadTask = this.resolveBoundTaskForObservedChat(tr.window, tr.window.activeChatTitle, 'transition');
+    if (!leadTask || !leadTask.schedule.enabled) return;
 
     this.scheduleWindowTriggeredCheck(leadTask, winId);
   }
@@ -2422,7 +2489,7 @@ export class TaskOrchestrator extends EventEmitter {
         return this.cloneTask(task);
       }
 
-      if (resolvedWin && resolvedWin.status === 'working') {
+      if (resolvedWin && !resolvedWin.workspaceMismatch && resolvedWin.status === 'working') {
         const busyOwner = this.windowBusyOwner.get(resolvedWin.id);
         if (busyOwner && busyOwner.taskId !== task.id && Date.now() - busyOwner.sinceMs < 15 * 60_000) {
           const ownerTask = this.tasks.find((t) => t.id === busyOwner.taskId);
@@ -2525,13 +2592,14 @@ export class TaskOrchestrator extends EventEmitter {
 
       // Guard 2 (Bound chat switch + verification): switch-chat to this task's bound chat BEFORE reading
       // window output or running the check, verify the active chat title matches, and refuse on mismatch.
+      let verifiedActiveChatTitle: string | undefined;
+      let skipWindowReadForReconcile = false;
       if (
-        !isReconcile &&
         resolvedWin &&
         isIdeQuickActionKind(resolvedWin.agentKind) &&
         task.chatTitle
       ) {
-        if (effectiveActing) {
+        if (!isReconcile && effectiveActing) {
           const switchRes = await this.enqueueRelay(() =>
             this.relay.runIdeQuickAction(resolvedWin.id, {
               action: 'switch-chat',
@@ -2546,14 +2614,17 @@ export class TaskOrchestrator extends EventEmitter {
             switchRes.ok &&
               switchRes.verified &&
               activeChat &&
-              chatTitlesMatch(task.chatTitle, activeChat),
+              chatTitlesMatch(task.chatTitle, activeChat) &&
+              !switchRes.workspaceMismatch,
           );
           if (!chatMatched) {
             const actualChat = switchRes.actualChat || switchRes.selectedChat;
-            const refusalReason = switchRes.reason || 'chat_mismatch';
+            const refusalReason = switchRes.workspaceMismatch
+              ? 'conversation_workspace_mismatch'
+              : (switchRes.reason || 'chat_mismatch');
             const refusalMsg =
               switchRes.error ||
-              `Refused check-in for ${task.shortId}: active chat "${actualChat || 'unknown'}" in ${resolvedWin.app} does not match bound chat "${task.chatTitle}".`;
+              `Couldn't read bound chat "${task.chatTitle}" for ${task.shortId}: active chat "${actualChat || 'unknown'}" in ${resolvedWin.app} does not match.`;
             task.lastSummary = refusalMsg;
             task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date());
             this.appendActivity(task, {
@@ -2589,6 +2660,7 @@ export class TaskOrchestrator extends EventEmitter {
             });
             return this.cloneTask(task);
           }
+          verifiedActiveChatTitle = activeChat;
           if (switchRes.panel && !task.chatPanel) {
             task.chatPanel = normalizeChatPanel(switchRes.panel);
           }
@@ -2596,30 +2668,86 @@ export class TaskOrchestrator extends EventEmitter {
           const readRes = await this.relay
             .runIdeQuickAction(resolvedWin.id, {
               action: 'read-reply',
+              chatTitle: task.chatTitle,
               panel: task.chatPanel,
               captureScreenshot: false,
               actor: 'agent',
             })
             .catch(() => null);
           const activeChat = readRes?.selectedChat;
-          if (!activeChat || !chatTitlesMatch(task.chatTitle, activeChat)) {
-            const refusalMsg = `Skipped check-in for ${task.shortId} while paused: active chat "${activeChat || 'unknown'}" in ${resolvedWin.app} does not match bound chat "${task.chatTitle}".`;
-            task.lastSummary = refusalMsg;
-            task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date());
-            this.appendActivity(task, {
-              kind: 'error',
-              summary: refusalMsg,
-              windowId: resolvedWin.id,
-              windowApp: resolvedWin.app,
-            });
-            return this.cloneTask(task);
+          const matchesBound = Boolean(
+            activeChat && chatTitlesMatch(task.chatTitle, activeChat) && !readRes?.workspaceMismatch,
+          );
+          if (!matchesBound) {
+            if (isReconcile) {
+              // In read-only reconciliation, never borrow another chat's output; rely on git/disk reality snapshot only.
+              skipWindowReadForReconcile = true;
+            } else {
+              const refusalMsg = `Couldn't read bound chat "${task.chatTitle}" for ${task.shortId} while paused: active chat "${activeChat || 'unknown'}" in ${resolvedWin.app} does not match.`;
+              task.lastSummary = refusalMsg;
+              task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date());
+              this.appendActivity(task, {
+                kind: 'error',
+                summary: refusalMsg,
+                windowId: resolvedWin.id,
+                windowApp: resolvedWin.app,
+              });
+              return this.cloneTask(task);
+            }
+          } else {
+            verifiedActiveChatTitle = activeChat;
           }
         }
       }
 
-      const boundWindowOutput = resolvedWin
-        ? await this.inventory.readWindowOutput(resolvedWin.id).catch(() => null)
-        : null;
+      let boundWindowOutput =
+        resolvedWin && !skipWindowReadForReconcile
+          ? await this.inventory.readWindowOutput(resolvedWin.id).catch(() => null)
+          : null;
+
+      // Post-read guard: NEVER pass cross-workspace output or another chat's output into executeTaskCheck!
+      const observedReadChat = sanitizeBoundChatTitle(
+        boundWindowOutput?.chatTitle ?? boundWindowOutput?.conversation?.chatTitle,
+      );
+      const readIsWorkspaceMismatch = Boolean(boundWindowOutput?.workspaceMismatch);
+      const readIsWrongChat = Boolean(
+        task.chatTitle && observedReadChat && !chatTitlesMatch(task.chatTitle, observedReadChat),
+      );
+      if (boundWindowOutput && (readIsWorkspaceMismatch || readIsWrongChat)) {
+        if (isReconcile) {
+          boundWindowOutput = null;
+        } else {
+          const mismatchMsg = readIsWorkspaceMismatch
+            ? `Couldn't read ${task.shortId} in ${resolvedWin!.app}: window is showing a conversation${observedReadChat ? ` ("${observedReadChat}")` : ''} from a different workspace${boundWindowOutput.conversationWorkspace ? ` ("${boundWindowOutput.conversationWorkspace}")` : ''}.`
+            : `Couldn't read bound chat "${task.chatTitle}" for ${task.shortId}: window output came from "${observedReadChat}".`;
+          task.lastSummary = mismatchMsg;
+          task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date());
+          this.appendActivity(task, {
+            kind: 'error',
+            summary: mismatchMsg,
+            windowId: resolvedWin!.id,
+            windowApp: resolvedWin!.app,
+          });
+          await this.store.logAudit({
+            actor: 'scheduler',
+            action: 'task_autonomous_check',
+            target: `${task.shortId}: ${task.title}`,
+            summary: mismatchMsg,
+            details: {
+              taskId: task.id,
+              triggerReason,
+              refused: true,
+              reason: readIsWorkspaceMismatch ? 'conversation_workspace_mismatch' : 'chat_mismatch',
+              expectedChat: task.chatTitle,
+              actualChat: observedReadChat,
+              conversationWorkspace: boundWindowOutput.conversationWorkspace,
+            },
+            outcome: 'blocked',
+            controlState: this.control.getState(),
+          });
+          return this.cloneTask(task);
+        }
+      }
 
       const otherActiveTasks = this.tasks
         .filter((t) => t.id !== task.id && (t.status === 'active' || t.status === 'blocked' || t.status === 'waiting_user'))
@@ -2871,6 +2999,11 @@ export class TaskOrchestrator extends EventEmitter {
       }
 
       // Derive meaningful progress from milestones, directive hint, and real execution state
+      const verifiedBoundWindowStatus = this.effectiveWindowStatusForTask(
+        task,
+        resolvedWin,
+        verifiedActiveChatTitle ?? boundWindowOutput?.chatTitle ?? boundWindowOutput?.conversation?.chatTitle,
+      );
       task.progress = computeTaskProgress({
         status: task.status,
         milestones: task.milestones,
@@ -2879,11 +3012,14 @@ export class TaskOrchestrator extends EventEmitter {
         checkCount: task.schedule.checkCount,
         currentProgress: task.progress,
         explicitProgress: dir?.progress ?? fallbackSignal?.suggestedProgress,
-        boundWindowStatus: resolvedWin?.status,
+        boundWindowStatus: verifiedBoundWindowStatus,
         hasObservedWork: Boolean(
           relayedNote ||
             (realitySnapshot && realitySnapshot.recentCommitsSinceLastUpdate.length > 0) ||
-            (boundWindowOutput && boundWindowOutput.status === 'idle' && boundWindowOutput.source !== 'none'),
+            (boundWindowOutput &&
+              !boundWindowOutput.workspaceMismatch &&
+              boundWindowOutput.status === 'idle' &&
+              boundWindowOutput.source !== 'none'),
         ),
       });
 
