@@ -30,6 +30,7 @@ import {
 import type { AuditAndJournalStore } from './audit.js';
 import type { StewardPaths } from './config.js';
 import { ControlStateError, type ControlManager } from './control.js';
+import { buildCodexArgs, CodexStreamTranslator, pickAgentCli } from './agent-cli.js';
 import { DebugTraceLogger, StreamJsonTraceCollector, type TraceToolEvent } from './debug-log.js';
 import type { WindowInventory } from './inventory.js';
 import { formatBytesCompact } from './media.js';
@@ -2888,7 +2889,10 @@ export class StewardAgent {
     const cfg = fullCfg.claude;
     const isActing = this.control.getStatus().effectiveActing;
     const includePartial = streamOptions?.includePartialMessages ?? true;
-    const useStreamJsonInput = this.shouldUseStreamJsonInput(cfg, Boolean(streamOptions?.allowStreamInput));
+    // Claude when installed, else Codex (no live steering on Codex: it has no stream-json input).
+    const agentCli = pickAgentCli(cfg.binary, { ...process.env, ...cfg.env });
+    const useStreamJsonInput =
+      agentCli.kind === 'claude' && this.shouldUseStreamJsonInput(cfg, Boolean(streamOptions?.allowStreamInput));
     const resumeSessionId = streamOptions?.resumeSessionId?.trim() || undefined;
     const idleTimeoutMs = Math.max(50, streamOptions?.idleTimeoutMs ?? cfg.timeoutMs);
     const configuredMaxRunMs = streamOptions?.maxRunMs ?? cfg.maxRunMs ?? 1800000;
@@ -2904,6 +2908,13 @@ export class StewardAgent {
         ],
       },
     });
+    const addDirs = [
+      this.paths.scriptsDir,
+      path.join(this.paths.repoRoot, 'skills'),
+      this.paths.skillsDir,
+      this.paths.recipesDir,
+      this.paths.mediaDir,
+    ];
     const args: string[] = [
       '--print',
       ...(resumeSessionId ? ['--resume', resumeSessionId] : []),
@@ -2918,16 +2929,7 @@ export class StewardAgent {
       systemPrompt,
       '--settings',
       hookSettings,
-      '--add-dir',
-      this.paths.scriptsDir,
-      '--add-dir',
-      path.join(this.paths.repoRoot, 'skills'),
-      '--add-dir',
-      this.paths.skillsDir,
-      '--add-dir',
-      this.paths.recipesDir,
-      '--add-dir',
-      this.paths.mediaDir,
+      ...addDirs.flatMap((dir) => ['--add-dir', dir]),
     ];
 
     // Isolate Steward turns from unrelated personal MCP servers (e.g. blender/mixpanel) unless explicitly configured
@@ -2958,6 +2960,19 @@ export class StewardAgent {
     if (cfg.provider === 'vertex') env.CLAUDE_CODE_USE_VERTEX = '1';
     if (cfg.baseUrl) env.ANTHROPIC_BASE_URL = cfg.baseUrl;
 
+    const codexStream = agentCli.kind === 'codex' ? new CodexStreamTranslator() : null;
+    const spawnArgs = codexStream
+      ? buildCodexArgs({
+          systemPrompt,
+          isActing,
+          skipPermissions: cfg.skipPermissions,
+          resumeSessionId,
+          cwd: this.paths.repoRoot,
+          addDirs,
+          guardCommand: `node "${hookScript}"`,
+        })
+      : args;
+
     try {
       return await new Promise<{
         text: string;
@@ -2986,7 +3001,7 @@ export class StewardAgent {
 
         // Pipe prompt via stdin so variadic Claude CLI flags (--add-dir, --tools) never
         // swallow a trailing positional prompt argument (and prompts starting with '-' work safely).
-        const child = spawn(cfg.binary, args, {
+        const child = spawn(agentCli.binary, spawnArgs, {
           cwd: this.paths.repoRoot,
           env,
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -3036,6 +3051,18 @@ export class StewardAgent {
         let stdout = '';
         let stderr = '';
         const traceCollector = new StreamJsonTraceCollector();
+        // Codex output is translated to Claude stream-json before anything reads it.
+        const feedStdout = (raw: string) => {
+          const textChunk = codexStream ? codexStream.push(raw) : raw;
+          if (!textChunk) return;
+          stdout += textChunk;
+          traceCollector.push(textChunk);
+          streamTracker.push(textChunk);
+        };
+        const flushCodexStream = () => {
+          const rest = codexStream?.flush();
+          if (rest) feedStdout(rest);
+        };
         streamOptions?.onToolEventsGetter?.(() => [...traceCollector.events]);
         const activeSyntheticLeases = new Map<string, () => void>();
         let anonymousLeaseSeq = 0;
@@ -3193,11 +3220,8 @@ export class StewardAgent {
           clearAllTimers();
           cleanupListeners();
           const trailingOut = drainReadable(child.stdout);
-          if (trailingOut) {
-            stdout += trailingOut;
-            traceCollector.push(trailingOut);
-            streamTracker.push(trailingOut);
-          }
+          if (trailingOut) feedStdout(trailingOut);
+          flushCodexStream();
           const trailingErr = drainReadable(child.stderr);
           if (trailingErr) {
             stderr += trailingErr;
@@ -3288,10 +3312,7 @@ export class StewardAgent {
         child.stdout.on('data', (d: Buffer) => {
           startRunTimers();
           resetIdleTimer();
-          const textChunk = d.toString('utf8');
-          stdout += textChunk;
-          traceCollector.push(textChunk);
-          streamTracker.push(textChunk);
+          feedStdout(d.toString('utf8'));
         });
         child.stderr.on('data', (d: Buffer) => {
           startRunTimers();
@@ -3321,6 +3342,7 @@ export class StewardAgent {
           settled = true;
           clearAllTimers();
           cleanupListeners();
+          flushCodexStream();
           traceCollector.flush();
           if (code === 0 && stdout.trim().length > 0) {
             const parsed = streamTracker.getResult();
@@ -3335,7 +3357,7 @@ export class StewardAgent {
             streamTracker.flush();
             reject(
               new ClaudeCliExecutionError(
-                stderr.trim() || `Claude CLI exited with code ${code}`,
+                codexStream?.getError() || stderr.trim() || `${agentCli.kind === 'codex' ? 'Codex' : 'Claude'} CLI exited with code ${code}`,
                 buildErrorMeta({ exitCode: code, timedOut: false }),
               ),
             );
