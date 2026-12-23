@@ -12,6 +12,7 @@ import {
   type StewardConfig,
   type StripRoutingPreambleOptions,
   type StructuredOutput,
+  type WindowEntry,
   type WindowFocusResponse,
   type WindowFocusVerification,
 } from '@steward/shared';
@@ -19,7 +20,7 @@ import type { AuditAndJournalStore } from './audit.js';
 import type { StewardPaths } from './config.js';
 import type { ControlManager } from './control.js';
 import type { WindowInventory } from './inventory.js';
-import { verifyWindowForRepo } from './repo-context.js';
+import { appsMatch, verifyWindowForRepo } from './repo-context.js';
 import type { ScriptRunner } from './scripts-runner.js';
 
 export type ScreenshotMode = 'none' | 'single' | 'before_after';
@@ -332,6 +333,7 @@ export class RelayEngine {
   public async focusWindow(
     windowId: string,
     options: {
+      expectedWindow?: Pick<WindowEntry, 'pid' | 'app'>;
       captureScreenshot?: boolean;
       readOutput?: boolean;
       actor?: 'phone' | 'agent';
@@ -339,7 +341,8 @@ export class RelayEngine {
   ): Promise<WindowFocusResponse> {
     this.control.assertCanAct();
     const win = await this.inventory.resolveWindow(windowId, { fresh: true });
-    if (!win) {
+    if (!win || (options.expectedWindow &&
+        (options.expectedWindow.pid !== win.pid || options.expectedWindow.app !== win.app))) {
       throw new Error(`Window ${windowId} not found (it may have been closed).`);
     }
 
@@ -367,21 +370,44 @@ export class RelayEngine {
       }
     }
 
-    // Refresh window inventory right after focus so Glance reflects the real live focused/space state
-    await this.inventory.refresh(false);
-    const updatedWin = this.inventory.getWindow(win.id) ?? win;
-
-    // Strict verification:
-    // - If focus script returned explicit verified/focused flags, honor them AND cross-check inventory
-    // - If focus script returned empty/{} (e.g. simple mock), check live inventory focused state
-    const helperReportedFalse = focusInfo ? focusInfo.verified === false || focusInfo.focused === false : false;
-    const helperReportedTrue = focusInfo ? focusInfo.verified === true && focusInfo.focused === true : false;
-    const inventoryConfirms =
-      updatedWin.focused === true &&
-      updatedWin.onCurrentSpace !== false &&
-      updatedWin.minimized !== true;
-
-    const verified = !helperReportedFalse && (helperReportedTrue || (!scriptError && inventoryConfirms));
+    // A process can have windows on several desktops. Check the actual window
+    // after the command, including when the tool reports success or times out.
+    let observationError: string | undefined;
+    const observe = async () => {
+      const rows = await this.inventory.refresh(false, { requireFresh: true }).catch(err => {
+        observationError = err instanceof Error ? err.message : 'Window inventory unavailable';
+        return [];
+      });
+      return rows.find(w => w.id === win.id && w.pid === win.pid && w.app === win.app);
+    };
+    const isFront = (w?: WindowEntry) => Boolean(w?.focused && w.onCurrentSpace !== false && !w.minimized && !w.hidden);
+    let observed = await observe();
+    let verified = isFront(observed);
+    const initialFailure = scriptError || observationError || focusInfo?.reason || (verified ? undefined : 'target_not_in_front');
+    if (initialFailure) {
+      const canRetry = !verified && observed && process.platform === 'darwin'
+        && !['invalid_window_id', 'window_pid_mismatch'].includes(focusInfo?.reason ?? '');
+      let fallbackError: string | undefined;
+      if (canRetry) {
+        try {
+          const retry = await this.runner.focusViaHelper(win.pid, win.id, win.bundleId);
+          focusInfo = JSON.parse(retry) as WindowFocusVerification;
+        } catch (err) {
+          fallbackError = err instanceof Error ? err.message : 'Native focus failed';
+        }
+        observed = await observe();
+        verified = isFront(observed);
+      }
+      await this.store.logAudit({
+        actor: options.actor ?? 'phone', action: 'focus_window_recovery', target: win.id,
+        summary: `Window switch issue in ${win.app}. ${verified ? 'Verified recovery.' : 'Target still not in front.'}`,
+        details: { windowId: win.id, pid: win.pid, reason: initialFailure.slice(0, 320),
+          fallback: canRetry ? 'native_helper' : 'verify_only', fallbackError: fallbackError?.slice(0, 240), recovered: verified },
+        outcome: 'error', controlState: this.control.getState(),
+      });
+    }
+    const updatedWin = observed ?? win;
+    if (verified && !focusInfo?.verified) focusInfo = undefined;
 
     if (!verified) {
       const frontApp = focusInfo?.frontmostApp || this.inventory.getWindows().find((w) => w.focused)?.app;
@@ -392,7 +418,9 @@ export class RelayEngine {
           : scriptError
             ? ` (${scriptError})`
             : '';
-      const errorMsg = `Could not switch to ${win.app}${reasonDetail}.`;
+      const errorMsg = observationError
+        ? `Could not verify the switch to ${win.app}. The window list was unavailable.`
+        : `Could not switch to ${win.app}${reasonDetail}.`;
 
       await this.store.logAudit({
         actor: options.actor ?? 'phone',
@@ -653,12 +681,32 @@ export class RelayEngine {
       screenshotUrl = shot?.url;
     }
 
+    // Reconcile ide-adapters binary `agentStatus` with output-analyzer `output.status` so a single
+    // IdeActionResult never reports contradictory states (e.g. agentStatus='working' + output.status='waiting_for_input').
+    const reconciledOutput = output
+      ? (() => {
+          if (parsed.agentStatus === 'working' && (output.status === 'idle' || output.status === 'unknown')) {
+            return { ...output, status: 'working' as const, oneLineStatus: output.oneLineStatus || 'Working…' };
+          }
+          return output;
+        })()
+      : null;
+    const parsedBinaryAgentStatus: 'working' | 'idle' | undefined =
+      parsed.agentStatus === 'working' || parsed.agentStatus === 'idle' ? parsed.agentStatus : undefined;
+    const reconciledAgentStatus: 'working' | 'idle' | undefined =
+      reconciledOutput?.status === 'working'
+        ? 'working'
+        : reconciledOutput?.status === 'idle' || reconciledOutput?.status === 'waiting_for_input' || reconciledOutput?.status === 'error'
+          ? (parsedBinaryAgentStatus === 'working' && reconciledOutput.status === 'idle' ? 'working' : 'idle')
+          : parsedBinaryAgentStatus;
+
     const finalResult: IdeActionResult = {
       ...parsed,
+      agentStatus: reconciledAgentStatus,
       windowId: win.id,
       app: win.app,
       screenshotUrl: screenshotUrl ?? parsed.screenshotUrl,
-      output,
+      output: reconciledOutput,
     };
 
     // Remember which app this repo uses on verified send-message
@@ -693,6 +741,17 @@ export class RelayEngine {
       controlState: this.control.getState(),
       screenshots: screenshotUrl ? { afterUrl: screenshotUrl, capturedAt: new Date().toISOString() } : undefined,
     });
+
+    if (!isReadOnly) {
+      const chatNote = finalResult.selectedChat ? ` [chat: "${finalResult.selectedChat}"]` : '';
+      const panelNote = finalResult.panel ? ` [${finalResult.panel}]` : '';
+      const outcomeLabel = finalResult.ok && finalResult.verified ? 'confirmed' : `failed: ${finalResult.error || 'unverified'}`;
+      await this.store
+        .appendWorkingMemory(
+          `IDE ${params.action} on ${win.app} [${win.id}]${chatNote}${panelNote} (${outcomeLabel})${params.message ? `: "${params.message.slice(0, 100)}"` : ''}`,
+        )
+        .catch(() => undefined);
+    }
 
     return finalResult;
   }
@@ -1092,7 +1151,31 @@ export class RelayEngine {
       Boolean(relayJson.recoveredAfterFocusLoss);
 
     if ((relayErr || relayJson.sent === false || relayJson.refused) && !appearedInChat && !alreadyDelivered && !recoveredAfterError) {
-      throw new Error(relayJson.error || relayErr?.message || `Failed to relay message to ${win.app} (${win.id}).`);
+      const failReason = relayJson.error || relayErr?.message || `Failed to relay message to ${win.app} (${win.id}).`;
+      await this.store
+        .logAudit({
+          actor: options.actor ?? 'phone',
+          action: 'relay_message',
+          target: `${win.app} — ${win.title}`,
+          summary: `Relay failed for ${win.app} [${win.id}]: ${failReason.slice(0, 140)}`,
+          details: {
+            windowId: win.id,
+            pid: win.pid,
+            delivered: false,
+            selectedChat: verifiedChatTitle,
+            panel: verifiedChatPanel,
+            error: failReason,
+          },
+          outcome: 'error',
+          controlState: this.control.getState(),
+        })
+        .catch(() => undefined);
+      await this.store
+        .appendWorkingMemory(
+          `Relay FAILED to ${win.app} [${win.id}]${verifiedChatTitle ? ` [chat: "${verifiedChatTitle}"]` : ''}: "${message.slice(0, 100)}" (${failReason.slice(0, 100)})`,
+        )
+        .catch(() => undefined);
+      throw new Error(failReason);
     }
 
     // Strict verification: never mark delivered=true merely because beforeOut/afterOut is null or a chrome hash ticked!
@@ -1141,12 +1224,26 @@ export class RelayEngine {
           ? 'confirmed'
           : 'unverified';
 
+    const chatLabel = verifiedChatTitle ? ` [chat: "${verifiedChatTitle}"]` : '';
+    const panelLabel = verifiedChatPanel ? ` [${verifiedChatPanel}]` : '';
+
     await this.store.logAudit({
       actor: options.actor ?? 'phone',
       action: 'relay_message',
       target: `${win.app} — ${win.title}`,
-      summary: `Relayed to ${win.app}: "${message.slice(0, 100)}"${mediaSummary} (${deliveryLabel})`,
-      details: { windowId: win.id, pid: win.pid, delivered, alreadyDelivered, recoveredAfterError, reason, modalHandled, mediaCount: mediaPaths.length },
+      summary: `Relayed to ${win.app} [${win.id}]${chatLabel}${panelLabel}: "${message.slice(0, 100)}"${mediaSummary} (${deliveryLabel})`,
+      details: {
+        windowId: win.id,
+        pid: win.pid,
+        delivered,
+        alreadyDelivered,
+        recoveredAfterError,
+        reason,
+        selectedChat: verifiedChatTitle,
+        panel: verifiedChatPanel,
+        modalHandled,
+        mediaCount: mediaPaths.length,
+      },
       outcome: delivered ? 'ok' : 'error',
       controlState: this.control.getState(),
       screenshots: auditScreenshots,
@@ -1160,12 +1257,14 @@ export class RelayEngine {
       skillsUsed: ['relay-message'],
       outcome: delivered ? 'ok' : 'error',
       summary: delivered
-        ? `Delivered message${mediaSummary} to ${win.app} (${win.title})`
-        : `Sent message${mediaSummary} to ${win.app} (${win.title}) but delivery could not be verified (${reason})`,
+        ? `Delivered message${mediaSummary} to ${win.app} [${win.id}]${chatLabel}${panelLabel}`
+        : `Sent message${mediaSummary} to ${win.app} [${win.id}]${chatLabel}${panelLabel} but delivery could not be verified (${reason})`,
       durationMs: 600,
     });
 
-    await this.store.appendWorkingMemory(`Relayed to ${win.app} (${win.title}): "${message.slice(0, 120)}"${mediaSummary}`);
+    await this.store.appendWorkingMemory(
+      `Relayed to ${win.app} [${win.id}] (${win.title})${chatLabel}${panelLabel}: "${message.slice(0, 120)}"${mediaSummary} (${deliveryLabel}${reason ? `: ${reason}` : ''})`,
+    );
 
     if (delivered && win.projectPath) {
       await this.store.upsertProjectMemory({
@@ -1353,42 +1452,97 @@ export class RelayEngine {
     options: { pollMs?: number; maxWaitMs?: number } = {},
   ): () => void {
     const pollMs = options.pollMs ?? 3000;
-    const maxWaitMs = options.maxWaitMs ?? 90_000;
+    const maxWaitMs = options.maxWaitMs ?? 5 * 60_000;
     const startedAt = Date.now();
     let lastHash = baselineHash;
     let sawChange = false;
     let stopped = false;
 
-    const timer = setInterval(async () => {
-      if (stopped || Date.now() - startedAt > maxWaitMs) {
-        clearInterval(timer);
-        return;
-      }
-      const out = await this.inventory.readWindowOutput(windowId, { allowOcr: false }).catch(() => null);
-      if (!out) return;
+    const cleanup = () => {
+      if (stopped) return;
+      stopped = true;
+      clearInterval(timer);
+      this.inventory.off('output', onInventoryOutput);
+    };
+
+    const handleObserved = async (out: StructuredOutput) => {
+      if (stopped) return;
       if (lastHash && out.contentHash !== lastHash) {
         sawChange = true;
         lastHash = out.contentHash;
         if (out.status === 'waiting_for_input' || out.status === 'error') {
-          stopped = true;
-          clearInterval(timer);
+          cleanup();
           const shotUrl = wantsScreenshot ? (await this.takeScreenshot(windowId).catch(() => null))?.url : undefined;
+          void this.store
+            .appendWorkingMemory(
+              `Observed ${out.app} [${windowId}]${out.chatTitle ? ` [chat: "${out.chatTitle}"]` : ''} ${out.status}: ${out.oneLineStatus.slice(0, 140)}`,
+            )
+            .catch(() => undefined);
           onReply(out, shotUrl);
         }
         return;
       }
       if (sawChange && (out.status === 'idle' || out.status === 'waiting_for_input' || out.status === 'error')) {
-        stopped = true;
-        clearInterval(timer);
+        cleanup();
         const shotUrl = wantsScreenshot ? (await this.takeScreenshot(windowId).catch(() => null))?.url : undefined;
+        void this.store
+          .appendWorkingMemory(
+            `Observed reply from ${out.app} [${windowId}]${out.chatTitle ? ` [chat: "${out.chatTitle}"]` : ''} (${out.status}): ${out.oneLineStatus.slice(0, 140)}`,
+          )
+          .catch(() => undefined);
         onReply(out, shotUrl);
+      }
+    };
+
+    const onInventoryOutput = (ev: { window: WindowEntry; output: StructuredOutput }) => {
+      if (ev.window.id === windowId) {
+        void handleObserved(ev.output);
+      }
+    };
+    this.inventory.on('output', onInventoryOutput);
+
+    const timer = setInterval(async () => {
+      if (stopped || Date.now() - startedAt > maxWaitMs) {
+        cleanup();
+        return;
+      }
+      const out = await this.inventory.readWindowOutput(windowId, { allowOcr: false }).catch(() => null);
+      if (out) {
+        await handleObserved(out);
       }
     }, pollMs);
 
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
+    return cleanup;
+  }
+
+  private async verifyAppAction(action: 'open-app' | 'close-app', app: string, args: string[],
+      actor: 'phone' | 'agent' = 'phone', pid?: number) {
+    const opening = action === 'open-app';
+    try {
+      const raw = await this.runner.runOsScript(action, args, opening ? 12000 : 10000);
+      if (process.platform !== 'darwin') {
+        // Linux launchers acknowledge dispatch before the window manager updates.
+        await new Promise(resolve => setTimeout(resolve, opening ? 700 : 500));
+        await this.inventory.refresh(false);
+        return;
+      }
+      const result = JSON.parse(raw);
+      const failed = new Error(`Could not verify ${opening ? 'opening' : 'closing'} ${app}`);
+      if (result?.ok !== true || (pid && result.pid != null && result.pid !== pid)) throw failed;
+      const windows = await this.inventory.refresh(false, { requireFresh: true });
+      if (opening) {
+        if (!result.opened || !windows.some(w => w.id === result.windowId && w.pid === result.pid &&
+          (appsMatch(app, w.app) || w.bundleId === app))) throw failed;
+      } else if (!result.terminated || !result.closed ||
+          windows.some(w => pid ? w.pid === pid : appsMatch(app, w.app))) {
+        throw failed;
+      }
+    } catch (error) {
+      await this.store.logAudit({ actor, action: opening ? 'open_app' : 'close_app',
+        target: app, summary: `Could not verify ${action} for ${app}. Check current state before retrying.`,
+        outcome: 'error', controlState: this.control.getState() });
+      throw error;
+    }
   }
 
   public async openApp(
@@ -1396,6 +1550,7 @@ export class RelayEngine {
     folderPath?: string,
     options: { liveViewActive?: boolean; actor?: 'phone' | 'agent'; screenshotMode?: ScreenshotMode } = {},
   ): Promise<{ opened: boolean; screenshots?: ScreenshotPair; screenshotUrl?: string }> {
+    const started = Date.now();
     this.control.assertCanAct();
     const screenshotMode = options.screenshotMode ?? 'none';
     let beforeUrl: string | undefined;
@@ -1406,9 +1561,7 @@ export class RelayEngine {
     }
 
     const args = folderPath ? [appName, folderPath] : [appName];
-    await this.runner.runOsScript('open-app', args, 12000);
-    await new Promise((r) => setTimeout(r, 700));
-    await this.inventory.refresh(false);
+    await this.verifyAppAction('open-app', appName, args, options.actor);
 
     let screenshots: ScreenshotPair | undefined;
     let screenshotUrl: string | undefined;
@@ -1454,7 +1607,7 @@ export class RelayEngine {
       skillsUsed: ['open-project'],
       outcome: 'ok',
       summary: `Opened ${appName}${folderPath ? ` on ${folderPath}` : ''}`,
-      durationMs: 800,
+      durationMs: Date.now() - started,
     });
 
     await this.store.appendWorkingMemory(`Opened ${appName}${folderPath ? ` on ${folderPath}` : ''}`);
@@ -1466,6 +1619,7 @@ export class RelayEngine {
     pid?: number,
     options: { liveViewActive?: boolean; actor?: 'phone' | 'agent'; screenshotMode?: ScreenshotMode } = {},
   ): Promise<{ closed: boolean; screenshots?: ScreenshotPair; screenshotUrl?: string }> {
+    const started = Date.now();
     this.control.assertCanAct();
     const screenshotMode = options.screenshotMode ?? 'none';
     let beforeUrl: string | undefined;
@@ -1476,9 +1630,7 @@ export class RelayEngine {
     }
 
     const args = pid ? [appName, String(pid)] : [appName];
-    await this.runner.runOsScript('close-app', args, 10000);
-    await new Promise((r) => setTimeout(r, 500));
-    await this.inventory.refresh(false);
+    await this.verifyAppAction('close-app', appName, args, options.actor, pid);
 
     let screenshots: ScreenshotPair | undefined;
     let screenshotUrl: string | undefined;
@@ -1513,7 +1665,7 @@ export class RelayEngine {
       skillsUsed: ['close-app'],
       outcome: 'ok',
       summary: `Closed ${appName}`,
-      durationMs: 600,
+      durationMs: Date.now() - started,
     });
 
     await this.store.appendWorkingMemory(`Closed ${appName}`);

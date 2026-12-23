@@ -10,6 +10,7 @@ struct BannerState: Codable {
 @MainActor
 final class BannerController: NSObject, NSApplicationDelegate {
     private var panel: NSPanel!
+    private var overlayController: DesktopOverlayController!
     private var statusDot: NSView!
     private var statusLabel: NSTextField!
     private var toggleButton: NSButton!
@@ -35,6 +36,10 @@ final class BannerController: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupPanel()
+        let url = self.baseUrl
+        let tok = self.bannerToken
+        overlayController = DesktopOverlayController(baseUrlProvider: { url }, tokenProvider: { tok })
+        overlayController.startPolling()
         setupStatusItem()
         pollState()
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
@@ -107,6 +112,7 @@ final class BannerController: NSObject, NSApplicationDelegate {
         statusItem.button?.title = "● Steward"
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Pause / Resume Steward", action: #selector(toggleControl), keyEquivalent: "p"))
+        menu.addItem(NSMenuItem(title: "Clear Screen Annotations", action: #selector(clearAnnotations), keyEquivalent: "k"))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: "Quit Steward Host (Cut All Access)", action: #selector(quitHost), keyEquivalent: "q"))
         statusItem.menu = menu
@@ -114,6 +120,7 @@ final class BannerController: NSObject, NSApplicationDelegate {
 
     private func updateUI() {
         if currentState == "quit" {
+            overlayController.stop()
             NSApp.terminate(nil)
             return
         }
@@ -148,20 +155,27 @@ final class BannerController: NSObject, NSApplicationDelegate {
         }.resume()
     }
 
-    private func postAction(_ endpoint: String) {
+    private func postAction(_ endpoint: String, method: String = "POST") {
         guard let url = URL(string: "\(baseUrl)\(endpoint)") else { return }
         var req = URLRequest(url: url)
-        req.httpMethod = "POST"
+        req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !bannerToken.isEmpty {
             req.setValue(bannerToken, forHTTPHeaderField: "x-steward-internal-token")
         }
-        req.httpBody = Data("{\"by\":\"host\"}".utf8)
+        if method == "POST" {
+            req.httpBody = Data("{\"by\":\"host\"}".utf8)
+        }
         URLSession.shared.dataTask(with: req) { [weak self] _, _, _ in
             Task { @MainActor in
                 self?.pollState()
+                self?.overlayController.pollNow()
             }
         }.resume()
+    }
+
+    @objc private func clearAnnotations() {
+        postAction("/internal/overlay", method: "DELETE")
     }
 
     @objc private func toggleControl() {
@@ -180,10 +194,15 @@ final class BannerController: NSObject, NSApplicationDelegate {
     }
 }
 
-MainActor.assumeIsolated {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.accessory)
-    let controller = BannerController()
-    app.delegate = controller
-    app.run()
+@main
+struct StewardBannerMain {
+    static func main() {
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            let controller = BannerController()
+            app.delegate = controller
+            app.run()
+        }
+    }
 }

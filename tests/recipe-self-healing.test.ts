@@ -48,6 +48,7 @@ async function createSandboxScripts(rootDir: string, stateFile: string) {
   await fs.copyFile(path.join(REPO_ROOT, 'scripts/lib/fast-flows.mjs'), path.join(libDir, 'fast-flows.mjs'));
   await fs.copyFile(path.join(REPO_ROOT, 'scripts/lib/repo-context.mjs'), path.join(libDir, 'repo-context.mjs'));
   await fs.copyFile(path.join(REPO_ROOT, 'scripts/macos/ide-adapters.mjs'), path.join(macDir, 'ide-adapters.mjs'));
+  await fs.copyFile(path.join(REPO_ROOT, 'scripts/lib/ide-chat-summaries.mjs'), path.join(libDir, 'ide-chat-summaries.mjs'));
 
   const writeStub = async (name: string, body: string) => {
     const p = path.join(macDir, `${name}.sh`);

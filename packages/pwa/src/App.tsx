@@ -29,32 +29,38 @@ import { GeneralChat } from './components/GeneralChat';
 import { GlanceView } from './components/GlanceView';
 import { HostHeader, type LiveActivitySummary } from './components/HostHeader';
 import { ImageLightbox } from './components/ImageLightbox';
+import { LiveSpeedSheet } from './components/LiveSpeedSheet';
 import { LiveView } from './components/LiveView';
 import { SystemPanel, type HostDrilldown } from './components/SystemPanel';
 import { TaskDetailView } from './components/TaskDetailView';
 import { TasksView } from './components/TasksView';
 import { Toast, type ToastData } from './components/Toast';
 import { WindowDetail } from './components/WindowDetail';
-import type {
-  AgentTask,
-  AuditEntry,
-  AuthStatus,
-  ChatMessage,
-  ChatRunState,
-  ConfirmationRequest,
-  ControlStatus,
-  HostHealth,
-  KeepAwakeStatus,
-  PendingRecheckRequest,
-  QueuedChatItem,
-  ScheduleItem,
-  SttStatus,
-  TaskDelta,
-  TunnelLatency,
-  WindowEntry,
+import {
+  DEFAULT_LIVE_CONFIG,
+  type AgentTask,
+  type AuditEntry,
+  type AuthStatus,
+  type ChatMessage,
+  type ChatRunState,
+  type ConfirmationRequest,
+  type ControlStatus,
+  type HostHealth,
+  type KeepAwakeStatus,
+  type LiveConfig,
+  type OverlayAnnotation,
+  type PendingRecheckRequest,
+  type QueuedChatItem,
+  type ScheduleItem,
+  type SttStatus,
+  type TaskDelta,
+  type TunnelLatency,
+  type WindowEntry,
 } from './types';
 
 type Tab = PrimaryTab;
+
+const GENERAL_CHAT_START_KEY = 'steward.generalChat.afterMessageId';
 
 export const App: React.FC = () => {
   const router = useRouter();
@@ -87,8 +93,27 @@ export const App: React.FC = () => {
   const [tasks, setTasks] = useState<AgentTask[]>([]);
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
   const [messagesByChannel, setMessagesByChannel] = useState<Record<string, ChatMessage[]>>({});
+  const [generalChatAfterId, setGeneralChatAfterId] = useState(() => {
+    try {
+      return localStorage.getItem(GENERAL_CHAT_START_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const generalMessages = useMemo(() => {
+    const history = messagesByChannel.general ?? [];
+    const boundary = history.findIndex((message) => message.id === generalChatAfterId);
+    // Once the last old message ages out of the host's history, every message is new.
+    return boundary === -1 ? history : history.slice(boundary + 1);
+  }, [messagesByChannel.general, generalChatAfterId]);
   const [activeRunsByChannel, setActiveRunsByChannel] = useState<Record<string, ChatRunState>>({});
   const [queuedByChannel, setQueuedByChannel] = useState<Record<string, QueuedChatItem[]>>({});
+  const [overlays, setOverlays] = useState<OverlayAnnotation[]>([]);
+  const [handsFreeMuted, setHandsFreeMuted] = useState(false);
+  const [liveConfig, setLiveConfig] = useState<LiveConfig>(DEFAULT_LIVE_CONFIG);
+  const liveConfigRef = useRef<LiveConfig>(DEFAULT_LIVE_CONFIG);
+  liveConfigRef.current = liveConfig;
+  const liveConfigSeqRef = useRef<number>(0);
   const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [toggling, setToggling] = useState(false);
@@ -101,6 +126,11 @@ export const App: React.FC = () => {
   const hasAnyPendingRef = useRef<boolean>(false);
   const selectedTaskIdRef = useRef<string | null>(selectedTaskId);
   selectedTaskIdRef.current = selectedTaskId;
+  const lastViewedWindowIdRef = useRef<string | undefined>(undefined);
+  const lastViewedTaskIdRef = useRef<string | undefined>(undefined);
+  if (selectedWindowId) lastViewedWindowIdRef.current = selectedWindowId;
+  if (liveWindowId) lastViewedWindowIdRef.current = liveWindowId;
+  if (selectedTaskId) lastViewedTaskIdRef.current = selectedTaskId;
 
   const recheckPendingItems = useCallback((req: PendingRecheckRequest = {}) => {
     void api
@@ -187,6 +217,8 @@ export const App: React.FC = () => {
     if (Array.isArray(snap.tasks)) setTasks((prev) => reconcileTasksSnapshot(prev, snap.tasks!));
     if (Array.isArray(snap.schedules)) setSchedules(snap.schedules);
     if (snap.chatQueues) setQueuedByChannel(snap.chatQueues);
+    if (Array.isArray(snap.overlays)) setOverlays(snap.overlays);
+    if (snap.live) setLiveConfig({ ...DEFAULT_LIVE_CONFIG, ...snap.live });
     setSnapshotLoaded(true);
     const generalChat = await api.getChat('general');
     setMessagesByChannel((prev) => ({ ...prev, general: generalChat.messages }));
@@ -288,6 +320,8 @@ export const App: React.FC = () => {
                 chatQueues?: Record<string, QueuedChatItem[]>;
                 tasks?: AgentTask[];
                 schedules?: ScheduleItem[];
+                overlays?: OverlayAnnotation[];
+                live?: LiveConfig;
               };
               applyControl(p.control);
               if (p.keepAwake) setKeepAwake(p.keepAwake);
@@ -304,6 +338,8 @@ export const App: React.FC = () => {
               if (Array.isArray(p.tasks)) setTasks((prev) => reconcileTasksSnapshot(prev, p.tasks!));
               if (Array.isArray(p.schedules)) setSchedules(p.schedules);
               if (p.chatQueues) setQueuedByChannel(p.chatQueues);
+              if (Array.isArray(p.overlays)) setOverlays(p.overlays);
+              if (p.live) setLiveConfig({ ...DEFAULT_LIVE_CONFIG, ...p.live });
               setSnapshotLoaded(true);
               if (Array.isArray(p.activeRuns)) {
                 const map: Record<string, ChatRunState> = {};
@@ -420,6 +456,18 @@ export const App: React.FC = () => {
                 next[idx] = cf;
                 return next;
               });
+              break;
+            }
+            case 'overlay_updated': {
+              const items = msg.payload as OverlayAnnotation[];
+              setOverlays(Array.isArray(items) ? items : []);
+              break;
+            }
+            case 'live_config': {
+              const nextLive = msg.payload as LiveConfig;
+              if (nextLive) {
+                setLiveConfig((prev) => ({ ...prev, ...nextLive }));
+              }
               break;
             }
             case 'notification': {
@@ -557,6 +605,77 @@ export const App: React.FC = () => {
     } catch (err) {
       showToast('Error', err instanceof Error ? err.message : 'Could not resolve confirmation');
     }
+  };
+
+  const handleUpdateLiveConfig = async (patch: Partial<LiveConfig>) => {
+    const seq = ++liveConfigSeqRef.current;
+    const previous = liveConfigRef.current;
+    const optimistic = { ...previous, ...patch };
+    liveConfigRef.current = optimistic;
+    setLiveConfig(optimistic);
+    if (patch.annotationsEnabled === false) {
+      setOverlays([]);
+    }
+    try {
+      const updated = await api.updateLiveConfig(patch);
+      if (seq === liveConfigSeqRef.current && updated?.live) {
+        const merged = { ...DEFAULT_LIVE_CONFIG, ...updated.live };
+        liveConfigRef.current = merged;
+        setLiveConfig(merged);
+      }
+    } catch (err) {
+      if (seq === liveConfigSeqRef.current) {
+        liveConfigRef.current = previous;
+        setLiveConfig(previous);
+      }
+      showToast('Settings Error', err instanceof Error ? err.message : 'Could not update speed settings');
+    }
+  };
+
+  const openVoiceSetup = () => {
+    router.navigatePage({ kind: 'host', drilldown: 'voice', auditFilter: 'all', expandedMemory: null });
+  };
+
+  const handleClearOverlays = async () => {
+    setOverlays([]);
+    try {
+      await api.clearOverlays();
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  const handleResetGeneralSession = async () => {
+    try {
+      await api.resetChat('general', false);
+    } catch (err) {
+      showToast('Reset Failed', err instanceof Error ? err.message : 'Could not reset session');
+      return;
+    }
+    const afterId = messagesByChannel.general?.at(-1)?.id ?? '';
+    setGeneralChatAfterId(afterId);
+    try {
+      localStorage.setItem(GENERAL_CHAT_START_KEY, afterId);
+    } catch {
+      // Keep the session boundary in memory when storage is unavailable.
+    }
+    if (tab !== 'chat') showToast('New session', 'Started a fresh chat.');
+  };
+
+  const handleCompactGeneralSession = async () => {
+    try {
+      const res = await api.compactChat('general');
+      showToast(
+        'Session Compacted',
+        res.compacted ? 'Compressed session history for faster turns.' : 'Session is already compact.',
+      );
+    } catch (err) {
+      showToast('Compact Failed', err instanceof Error ? err.message : 'Could not compact session');
+    }
+  };
+
+  const handleStopGeneralRun = async () => {
+    await api.cancelChat('general');
   };
 
   const handleRefreshAudit = useCallback(async () => {
@@ -796,7 +915,7 @@ export const App: React.FC = () => {
     windows.filter((w) => w.needsAttention || w.status === 'waiting_for_input' || w.status === 'error').length >
     0;
 
-  const hasUnansweredGeneralPrompt = (messagesByChannel.general ?? []).some(
+  const hasUnansweredGeneralPrompt = generalMessages.some(
     (m) => m.interactivePrompt && !m.interactivePrompt.answered,
   );
   hasAnyPendingRef.current = nowAttention || hasUnansweredGeneralPrompt;
@@ -848,6 +967,15 @@ export const App: React.FC = () => {
               }
             }}
             screenBounds={screenBounds}
+            overlays={overlays}
+            onClearOverlays={() => void handleClearOverlays()}
+            liveConfig={liveConfig}
+            activeRun={generalActiveRun}
+            handsFreeMuted={handsFreeMuted}
+            onHandsFreeMutedChange={setHandsFreeMuted}
+            onOpenVoiceSetup={openVoiceSetup}
+            onStopRun={handleStopGeneralRun}
+            voiceEnabled={Boolean(stt?.active)}
             onBack={() => router.goBackFromDetail({ kind: 'now', showBackground: false })}
           />
         ) : page.kind === 'window' ? (
@@ -1057,13 +1185,18 @@ export const App: React.FC = () => {
             onDiscussTask={discussTaskInChat}
             onTasksChanged={setTasks}
             onTaskUpdated={handleTaskUpdated}
+            onTaskDeleted={(id) => {
+              setTasks((prev) => prev.filter((x) => x.id !== id));
+            }}
             onSchedulesChanged={setSchedules}
             onRecheckPending={recheckPendingItems}
             onNotify={showToast}
           />
         ) : tab === 'chat' ? (
           <GeneralChat
-            messages={messagesByChannel.general ?? []}
+            key={generalChatAfterId}
+            messages={generalMessages}
+            showStarters={generalChatAfterId === null}
             chatLoaded={Boolean(chatLoadedByChannel.general)}
             activeRun={generalActiveRun}
             queue={queuedByChannel.general ?? []}
@@ -1079,6 +1212,18 @@ export const App: React.FC = () => {
               );
             }}
             onOpenTask={openTaskDetail}
+            onFocusWindow={(windowId) => {
+              const target = windows.find((w) => w.id === windowId);
+              if (target) {
+                openWindowDetail(target);
+              }
+            }}
+            clientContext={{
+              activeTab: tab,
+              route: typeof window !== 'undefined' ? window.location.pathname + window.location.search : undefined,
+              lastViewedWindowId: lastViewedWindowIdRef.current,
+              lastViewedTaskId: activeTaskContextId ?? lastViewedTaskIdRef.current,
+            }}
             onSyncChat={(messages, activeRun, queue) => {
               setMessagesByChannel((prev) => ({ ...prev, general: messages }));
               setChatLoadedByChannel((prev) => ({ ...prev, general: true }));
@@ -1103,6 +1248,12 @@ export const App: React.FC = () => {
             onRecheckPending={recheckPendingItems}
             onPreviewImage={handlePreviewImage}
             voiceEnabled={Boolean(stt?.active)}
+            liveConfig={liveConfig}
+            handsFreeMuted={handsFreeMuted}
+            onHandsFreeMutedChange={setHandsFreeMuted}
+            onOpenVoiceSetup={openVoiceSetup}
+            onToggleHandsFree={() => void handleUpdateLiveConfig({ handsFreeVoice: !liveConfig.handsFreeVoice })}
+            onResetSession={() => void handleResetGeneralSession()}
           />
         ) : (
           <SystemPanel
@@ -1209,6 +1360,16 @@ export const App: React.FC = () => {
           })}
         </nav>
       )}
+
+      {/* Co-Pilot Speed & Session Bottom Sheet */}
+      <LiveSpeedSheet
+        open={route.sheet?.kind === 'live-speed'}
+        onClose={() => router.closeSheet()}
+        liveConfig={liveConfig}
+        onUpdateLiveConfig={(patch) => void handleUpdateLiveConfig(patch)}
+        onResetSession={chatLoadedByChannel.general ? handleResetGeneralSession : undefined}
+        onCompactSession={() => void handleCompactGeneralSession()}
+      />
 
       {/* Full-Screen Zoomable Screenshot Lightbox */}
       <ImageLightbox

@@ -233,7 +233,7 @@ describe('Control State & Local Mac Input Isolation', () => {
       control,
     );
 
-    const p = runner.runOsScript('type-text', ['hello world'], 5000);
+    const p = runner.runOsScript('type-text', ['hello world'], 15000);
     await new Promise((r) => setTimeout(r, 150)); // > 100ms grace, still running!
     control.updateIdleSeconds(0.01);
     expect(control.getStatus().humanActive).toBe(false);

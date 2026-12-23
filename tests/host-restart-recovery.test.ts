@@ -454,7 +454,7 @@ describe('Host restart mid-run persistence, recovery, and check-before-retry', (
     await fetch(`${baseUrl}/api/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: cookie },
-      body: JSON.stringify({ message: 'Edit server.ts and run tests', channel: 'general', async: true, liveViewActive: true }),
+      body: JSON.stringify({ message: 'Check progress on the server.ts edit and test run', channel: 'general', async: true, liveViewActive: true }),
     });
 
     await waitFor(async () => {

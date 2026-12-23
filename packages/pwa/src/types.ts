@@ -1,5 +1,5 @@
 export type ControlState = 'active' | 'paused' | 'quit';
-export type WindowStatus = 'working' | 'idle' | 'waiting_for_input' | 'error';
+export type WindowStatus = 'working' | 'idle' | 'waiting_for_input' | 'error' | 'unknown';
 export type ReaderSource = 'accessibility' | 'dom' | 'transcript' | 'terminal' | 'ocr' | 'none';
 export type GuardianLevel = 'normal' | 'watch' | 'warn' | 'act' | 'protect';
 export type ThermalState = 'nominal' | 'fair' | 'serious' | 'critical' | 'unknown';
@@ -96,6 +96,25 @@ export interface WindowBounds {
   height: number;
 }
 
+export interface ActiveProcessInfo {
+  pid: number;
+  name: string;
+  command: string;
+  projectPath?: string;
+  cpuPercent?: number;
+  elapsed?: string;
+  kind?: 'agent' | 'test_runner' | 'build' | 'dev_server' | 'other';
+}
+
+export interface ClientViewportContext {
+  activeTab?: 'now' | 'tasks' | 'chat' | 'host';
+  route?: string;
+  lastViewedWindowId?: string;
+  lastViewedTaskId?: string;
+  liveViewWindowId?: string;
+  vsCodePanel?: string;
+}
+
 export interface WindowEntry {
   id: string;
   app: string;
@@ -106,12 +125,20 @@ export interface WindowEntry {
   focused: boolean;
   onCurrentSpace?: boolean;
   minimized?: boolean;
+  hidden?: boolean;
+  fullscreen?: boolean;
+  spaceIndex?: number;
+  activeSpaceIndex?: number;
   documentPath?: string;
   projectPath?: string;
   projectName?: string;
   gitBranch?: string;
+  gitDirtyCount?: number;
   rootEntries?: string[];
   activeWorkspaces?: string[];
+  availableChats?: string[];
+  activeChildProcesses?: ActiveProcessInfo[];
+  axTruncated?: boolean;
   isAgentApp: boolean;
   agentKind: 'antigravity' | 'claude' | 'codex' | 'chatgpt' | 'cursor' | 'vscode' | 'conductor' | 'terminal' | 'other';
   status: WindowStatus;
@@ -441,7 +468,14 @@ export interface ProactiveAlert {
   suggestedLabel?: string;
 }
 
-export type TaskStatus = 'active' | 'waiting_user' | 'blocked' | 'paused' | 'completed' | 'failed';
+export type TaskStatus = 'active' | 'waiting_user' | 'blocked' | 'paused' | 'stale' | 'completed' | 'failed';
+export type TaskStaleReason =
+  | 'schedule_paused'
+  | 'window_closed'
+  | 'high_progress_inactive'
+  | 'inactive'
+  | 'project_missing'
+  | 'abandoned';
 export type TaskPriority = 'low' | 'normal' | 'high';
 
 export interface TaskMilestone {
@@ -478,6 +512,7 @@ export type TaskActivityKind =
   | 'milestone_done'
   | 'paused'
   | 'resumed'
+  | 'stale'
   | 'completed'
   | 'error';
 
@@ -524,6 +559,8 @@ export interface AgentTask {
   waitingOnReason?: string;
   handoffNote?: string;
   staleNote?: string;
+  staleReason?: TaskStaleReason;
+  staleAt?: string;
   pendingQuestion?: InteractivePrompt;
   activity: TaskActivityEntry[];
   createdAt: string;
@@ -535,7 +572,7 @@ export interface TaskUpdateSummary {
   taskId: string;
   shortId: string;
   title: string;
-  action: 'created' | 'updated' | 'paused' | 'resumed' | 'completed' | 'deleted' | 'checked';
+  action: 'created' | 'updated' | 'paused' | 'resumed' | 'stale' | 'completed' | 'deleted' | 'checked';
   status: TaskStatus;
   progress: number;
   nextCheckAt?: string;
@@ -639,7 +676,7 @@ export interface PendingRecheckResolution {
   kind: 'task' | 'confirmation' | 'prompt';
   id: string;
   channel?: string;
-  action: 'completed' | 'resumed' | 'answered' | 'expired';
+  action: 'completed' | 'resumed' | 'stale' | 'answered' | 'expired';
   note: string;
   reason: string;
 }
@@ -652,4 +689,44 @@ export interface PendingRecheckResult {
   updatedTasks: AgentTask[];
   updatedConfirmations: ConfirmationRequest[];
   updatedMessages: ChatMessage[];
+}
+
+export type ModelSpeedMode = 'fast' | 'balanced' | 'deep';
+export type ActionSpeedMode = 'fast' | 'balanced' | 'deliberate';
+
+export interface LiveConfig {
+  modelSpeed: ModelSpeedMode;
+  fastModel: string;
+  actionSpeed: ActionSpeedMode;
+  verifyUiDelta: boolean;
+  annotationsEnabled: boolean;
+  handsFreeVoice: boolean;
+}
+
+export const DEFAULT_LIVE_CONFIG: LiveConfig = {
+  modelSpeed: 'balanced',
+  fastModel: 'sonnet',
+  actionSpeed: 'balanced',
+  verifyUiDelta: true,
+  annotationsEnabled: true,
+  handsFreeVoice: false,
+};
+
+export type OverlayKind = 'box' | 'circle' | 'pointer' | 'callout' | 'cursor_pulse';
+export type OverlayColor = 'amber' | 'cyan' | 'emerald' | 'rose';
+
+export interface OverlayAnnotation {
+  id: string;
+  kind: OverlayKind;
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  label?: string;
+  color: OverlayColor;
+  windowId?: string;
+  screenWidth: number;
+  screenHeight: number;
+  createdAt: string;
+  expiresAt: string;
 }

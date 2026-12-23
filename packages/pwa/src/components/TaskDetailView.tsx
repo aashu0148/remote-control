@@ -56,7 +56,18 @@ import {
   PendingAttachmentsBar,
   useMediaAttachments,
 } from './MediaAttachments';
-import { useVoiceInput, VoiceMicButton, VoiceRecordingPill } from './VoiceInputButton';
+import {
+  HandsFreeVoiceDock,
+  matchInteractivePromptOption,
+  parseHandsFreeConfirmationIntent,
+  useHandsFreeVoice,
+} from './HandsFreeVoiceDock';
+import {
+  isVoiceStopCommand,
+  useVoiceInput,
+  VoiceMicButton,
+  VoiceRecordingPill,
+} from './VoiceInputButton';
 
 interface Props {
   task: AgentTask;
@@ -82,6 +93,10 @@ interface Props {
   onTaskDeleted: (taskId: string) => void;
   onNotify: (title: string, body: string) => void;
   voiceEnabled?: boolean;
+  handsFreeMode?: boolean;
+  handsFreeMuted?: boolean;
+  onHandsFreeMutedChange?: (muted: boolean) => void;
+  onOpenVoiceSetup?: () => void;
 }
 
   // TaskWorkspaceTab imported from ../router
@@ -98,6 +113,8 @@ function statusLabel(task: AgentTask): { label: string; dot: string } {
       return { label: 'Blocked', dot: 'bg-rose-500' };
     case 'paused':
       return { label: 'Paused', dot: 'bg-slate-400' };
+    case 'stale':
+      return { label: 'Stale', dot: 'bg-amber-500' };
     case 'completed':
       return { label: 'Completed', dot: 'bg-emerald-500' };
     default:
@@ -125,6 +142,8 @@ function activityKindLabel(kind: TaskActivityEntry['kind']): { label: string; co
       return { label: 'Paused', color: 'text-slate-500 dark:text-[#9ba3b4]' };
     case 'resumed':
       return { label: 'Resumed', color: 'text-emerald-700 dark:text-emerald-400' };
+    case 'stale':
+      return { label: 'Marked Stale', color: 'text-amber-700 dark:text-amber-400' };
     case 'schedule_updated':
       return { label: 'Schedule Changed', color: 'text-slate-600 dark:text-slate-300' };
     case 'user_updated':
@@ -170,6 +189,10 @@ export const TaskDetailView: React.FC<Props> = ({
   onTaskDeleted,
   onNotify,
   voiceEnabled = false,
+  handsFreeMode = false,
+  handsFreeMuted,
+  onHandsFreeMutedChange,
+  onOpenVoiceSetup,
 }) => {
   const router = useRouter();
   const route = useAppRoute();
@@ -193,10 +216,15 @@ export const TaskDetailView: React.FC<Props> = ({
   const [pendingUserAttachments, setPendingUserAttachments] = useState<MediaAttachment[]>([]);
   const [queueBusyIds, setQueueBusyIds] = useState<Record<string, 'send' | 'delete'>>({});
   const [sendError, setSendError] = useState<string | null>(null);
+  const [localHandsFreeMuted, setLocalHandsFreeMuted] = useState(false);
+  const effectiveHandsFreeMuted = handsFreeMuted ?? localHandsFreeMuted;
+  const setEffectiveHandsFreeMuted = onHandsFreeMutedChange ?? setLocalHandsFreeMuted;
+  const handsFreeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const taskHandsFreeHandlerRef = useRef<(t: string) => Promise<void>>(async () => undefined);
 
   const media = useMediaAttachments((err) => setSendError(err));
   const voice = useVoiceInput({
-    enabled: voiceEnabled,
+    enabled: voiceEnabled && !handsFreeMode,
     onTranscript: (text) => {
       setSendError(null);
       setDraft((prev) => {
@@ -210,6 +238,19 @@ export const TaskDetailView: React.FC<Props> = ({
         el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
         el.focus();
       });
+    },
+    onError: (err) => setSendError(err),
+  });
+
+  const isPausedControl = Boolean(control && control.state !== 'active');
+  const handsFree = useHandsFreeVoice({
+    active: handsFreeMode && workspaceTab === 'thread' && voiceEnabled && !isPausedControl,
+    muted: effectiveHandsFreeMuted,
+    onMutedChange: setEffectiveHandsFreeMuted,
+    onUtterance: (text) => {
+      handsFreeChainRef.current = handsFreeChainRef.current
+        .then(() => taskHandsFreeHandlerRef.current(text))
+        .catch(() => undefined);
     },
     onError: (err) => setSendError(err),
   });
@@ -237,7 +278,6 @@ export const TaskDetailView: React.FC<Props> = ({
   const chatBusy = submitting || isRunning || awaitingReplySince !== null;
   const hasComposerContent = draft.trim().length > 0 || media.readyIds.length > 0;
   const showStopInComposer = isRunning && !hasComposerContent;
-  const isPausedControl = Boolean(control && control.state !== 'active');
 
   useEffect(() => {
     hasInitialScrolledRef.current = false;
@@ -416,13 +456,21 @@ export const TaskDetailView: React.FC<Props> = ({
       customAnswer?: string;
       useComposerAttachments?: boolean;
       recoveryAction?: 'continue' | 'retry';
+      skipBusyGuard?: boolean;
+      autoSteerIfQueued?: boolean;
     },
   ) => {
     const trimmed = text.trim();
     const attachNow = extra?.useComposerAttachments !== false && !extra?.replyToMessageId;
     const attached = attachNow ? media.readyAttachments : [];
     const attachmentIds = attached.map((a) => a.id);
-    if ((!trimmed && attachmentIds.length === 0) || submitting || (attachNow && media.isUploading)) return;
+    if (
+      (!trimmed && attachmentIds.length === 0) ||
+      (!extra?.skipBusyGuard && submitting) ||
+      (attachNow && media.isUploading)
+    ) {
+      return;
+    }
     const willQueue = isRunning || awaitingReplySince !== null;
     setSubmitting(true);
     setSendError(null);
@@ -452,6 +500,20 @@ export const TaskDetailView: React.FC<Props> = ({
       if ('queued' in res && res.queued) {
         setPendingUserText(null);
         setPendingUserAttachments([]);
+        if (
+          extra?.autoSteerIfQueued &&
+          res.queueItem?.id &&
+          Array.isArray(res.queue) &&
+          res.queue.length === 1
+        ) {
+          const steerRes = await api.sendQueuedChatNow(res.queueItem.id, channel).catch(() => null);
+          if (steerRes && Array.isArray(steerRes.queue)) {
+            onQueueChanged(steerRes.queue);
+          }
+          if (steerRes?.action === 'started') {
+            setAwaitingReplySince(Date.now());
+          }
+        }
       } else if ('accepted' in res && res.accepted) {
         setAwaitingReplySince(sentAt);
       } else {
@@ -520,6 +582,57 @@ export const TaskDetailView: React.FC<Props> = ({
     }
   };
 
+  taskHandsFreeHandlerRef.current = async (rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed) return;
+    setSendError(null);
+
+    if (isRunning && isVoiceStopCommand(trimmed)) {
+      await handleStopThread();
+      return;
+    }
+
+    const pendingConfs = confirmations.filter((c) => c.status === 'pending');
+    const confIntent =
+      pendingConfs.length === 1 ? parseHandsFreeConfirmationIntent(trimmed) : null;
+    if (confIntent && pendingConfs[0]) {
+      onResolveConfirmation(pendingConfs[0].id, confIntent === 'approve');
+      return;
+    }
+
+    const latestPromptMsg = !isRunning
+      ? [...messages].reverse().find((m) => m.interactivePrompt && !m.interactivePrompt.answered)
+      : undefined;
+    if (latestPromptMsg?.interactivePrompt) {
+      const matched = matchInteractivePromptOption(latestPromptMsg.interactivePrompt.options, trimmed);
+      if (matched) {
+        await submitThreadPrompt(matched.value || matched.label, {
+          replyToMessageId: latestPromptMsg.id,
+          selectedOptionIds: [matched.id],
+          useComposerAttachments: false,
+          skipBusyGuard: true,
+          autoSteerIfQueued: true,
+        });
+      } else {
+        await submitThreadPrompt(trimmed, {
+          replyToMessageId: latestPromptMsg.id,
+          selectedOptionIds: [],
+          customAnswer: trimmed,
+          useComposerAttachments: false,
+          skipBusyGuard: true,
+          autoSteerIfQueued: true,
+        });
+      }
+      return;
+    }
+
+    await submitThreadPrompt(trimmed, {
+      useComposerAttachments: false,
+      skipBusyGuard: true,
+      autoSteerIfQueued: true,
+    });
+  };
+
   const openEdit = () => {
     router.openSheet({ kind: 'edit-task' });
   };
@@ -539,7 +652,11 @@ export const TaskDetailView: React.FC<Props> = ({
         priority: editPriority,
         windowId: editWindowId || null,
         schedule: {
-          enabled: task.status !== 'paused' && task.status !== 'completed',
+          enabled:
+            task.status !== 'paused' &&
+            task.status !== 'stale' &&
+            task.status !== 'completed' &&
+            task.status !== 'failed',
           mode: editSchedMode,
           intervalMinutes: editSchedMode === 'interval' ? editIntervalMin : undefined,
           cron: editSchedMode === 'cron' ? editCron.trim() : undefined,
@@ -558,7 +675,12 @@ export const TaskDetailView: React.FC<Props> = ({
   const handleTogglePause = async () => {
     setBusy(true);
     try {
-      const updated = task.status === 'paused' ? await api.resumeTask(task.id, false) : await api.pauseTask(task.id);
+      const shouldResume =
+        task.status === 'paused' ||
+        task.status === 'stale' ||
+        task.status === 'completed' ||
+        task.status === 'failed';
+      const updated = shouldResume ? await api.resumeTask(task.id, false) : await api.pauseTask(task.id);
       onTaskChanged(updated);
       onNotify(
         updated.status === 'paused' ? 'Task Paused' : 'Task Resumed',
@@ -742,7 +864,7 @@ export const TaskDetailView: React.FC<Props> = ({
             className={`h-full transition-all duration-300 ${
               task.status === 'blocked'
                 ? 'bg-rose-500'
-                : task.status === 'waiting_user' || task.waitingOnTaskShortId
+                : task.status === 'waiting_user' || task.status === 'stale' || task.waitingOnTaskShortId
                   ? 'bg-amber-500'
                   : 'bg-emerald-500'
             }`}
@@ -756,7 +878,7 @@ export const TaskDetailView: React.FC<Props> = ({
          ================================================================= */}
       {workspaceTab === 'thread' ? (
         <div className="flex-1 min-h-0 flex flex-col">
-          <VoiceRecordingPill voice={voice} />
+          {!handsFreeMode && <VoiceRecordingPill voice={voice} />}
           {/* Minimal 1-Line Context Strip (live status / completion / bound window) */}
           {task.status === 'completed' ? (
             <div className="shrink-0 px-4 py-2.5 bg-emerald-50/90 border-b border-emerald-200/80 dark:bg-emerald-500/[0.1] dark:border-emerald-500/25 flex items-center gap-2 text-[13px] text-emerald-900 dark:text-emerald-200">
@@ -772,6 +894,41 @@ export const TaskDetailView: React.FC<Props> = ({
               <div className="min-w-0 flex-1 text-amber-900 dark:text-amber-200 leading-snug">
                 <span className="font-semibold">Waiting on {task.waitingOnTaskShortId}</span>
                 {task.waitingOnReason ? ` · ${task.waitingOnReason}` : ''} · Resumes automatically
+              </div>
+            </div>
+          ) : task.status === 'stale' ? (
+            <div className="shrink-0 px-4 py-2.5 bg-amber-50/90 border-b border-amber-300/70 dark:bg-amber-500/[0.09] dark:border-amber-500/25 space-y-2 text-[13px]">
+              <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 leading-snug">
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-amber-200/80 text-amber-900 dark:bg-amber-500/25 dark:text-amber-200 font-semibold text-[11.5px] shrink-0">
+                  Stale
+                </span>
+                <span className="truncate flex-1">{task.staleNote || 'Moved out of Active due to inactivity'}</span>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleComplete()}
+                  className="h-11 px-2 rounded-xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:text-slate-950 font-semibold text-[13px] disabled:opacity-50"
+                >
+                  Complete
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleTogglePause()}
+                  className="h-11 px-2 rounded-xl bg-white border border-slate-200/80 active:bg-slate-100 text-slate-900 dark:bg-[#181c26] dark:border-white/[0.08] dark:text-[#f4f6fa] font-semibold text-[13px] disabled:opacity-50"
+                >
+                  Resume
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => router.openSheet({ kind: 'delete-task' })}
+                  className="h-11 px-2 rounded-xl bg-rose-50 active:bg-rose-100 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300 font-semibold text-[13px] disabled:opacity-50"
+                >
+                  Delete
+                </button>
               </div>
             </div>
           ) : task.staleNote ? (
@@ -1089,79 +1246,93 @@ export const TaskDetailView: React.FC<Props> = ({
               onDelete={(id) => void handleDeleteQueued(id)}
             />
 
-            <PendingAttachmentsBar
-              items={media.items}
-              onRemove={media.removeItem}
-              onRetry={media.retryItem}
-              onPreviewImage={onPreviewImage}
-            />
-
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (hasComposerContent) {
-                  void submitThreadPrompt(draft);
-                }
-              }}
-              className="flex items-end gap-1 rounded-[26px] bg-white border border-slate-200/80 dark:bg-[#12151c] dark:border-white/[0.08] p-1.5"
-            >
-              <button
-                type="button"
-                onClick={() => router.openSheet({ kind: 'attach' })}
-                disabled={submitting}
-                aria-label="Attach media"
-                className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-40 ${
-                  media.items.length > 0
-                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
-                    : 'text-slate-500 active:bg-slate-100 dark:text-[#687182] dark:active:bg-white/[0.06]'
-                }`}
-              >
-                <Paperclip className="w-4 h-4" />
-              </button>
-
-              <textarea
-                ref={textareaRef}
-                rows={1}
-                value={draft}
-                onChange={(e) => {
-                  setDraft(e.target.value);
-                  resizeTextarea();
-                }}
-                onPaste={media.handlePaste}
-                enterKeyHint="enter"
-                placeholder={
-                  isRunning
-                    ? 'Queue a follow-up…'
-                    : media.items.length > 0
-                      ? 'Add guidance…'
-                      : 'Guide Steward…'
-                }
-                className="flex-1 min-h-[44px] max-h-[120px] bg-transparent px-2 py-2.5 text-[16px] leading-snug text-slate-950 placeholder:text-slate-400 focus:outline-none dark:text-[#f4f6fa] dark:placeholder:text-[#687182] resize-none"
+            {handsFreeMode ? (
+              <HandsFreeVoiceDock
+                handsFree={handsFree}
+                voiceEnabled={voiceEnabled}
+                isRunning={isRunning}
+                stopping={stopping}
+                onStop={() => void handleStopThread()}
+                isPaused={isPausedControl}
+                onOpenVoiceSetup={onOpenVoiceSetup}
               />
+            ) : (
+              <>
+                <PendingAttachmentsBar
+                  items={media.items}
+                  onRemove={media.removeItem}
+                  onRetry={media.retryItem}
+                  onPreviewImage={onPreviewImage}
+                />
 
-              <VoiceMicButton voice={voice} enabled={voiceEnabled} disabled={media.isUploading} />
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (hasComposerContent) {
+                      void submitThreadPrompt(draft);
+                    }
+                  }}
+                  className="flex items-end gap-1 rounded-[26px] bg-white border border-slate-200/80 dark:bg-[#12151c] dark:border-white/[0.08] p-1.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => router.openSheet({ kind: 'attach' })}
+                    disabled={submitting}
+                    aria-label="Attach media"
+                    className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-40 ${
+                      media.items.length > 0
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
+                        : 'text-slate-500 active:bg-slate-100 dark:text-[#687182] dark:active:bg-white/[0.06]'
+                    }`}
+                  >
+                    <Paperclip className="w-4 h-4" />
+                  </button>
 
-              {showStopInComposer ? (
-                <button
-                  type="button"
-                  onClick={() => void handleStopThread()}
-                  disabled={stopping}
-                  aria-label="Stop Steward"
-                  className="w-11 h-11 rounded-full bg-rose-600 active:bg-rose-700 dark:bg-rose-500 dark:active:bg-rose-400 active:scale-95 disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition"
-                >
-                  {stopping ? <Loader2 className="w-4 h-4 animate-spin" /> : <Square className="w-3.5 h-3.5 fill-current" />}
-                </button>
-              ) : (
-                <button
-                  type="submit"
-                  disabled={submitting || media.isUploading || voice.state === 'transcribing' || !hasComposerContent}
-                  aria-label={isRunning ? 'Queue guidance' : 'Send guidance'}
-                  className="w-11 h-11 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-30 flex items-center justify-center shrink-0 transition"
-                >
-                  {submitting || media.isUploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUp className="w-5 h-5" />}
-                </button>
-              )}
-            </form>
+                  <textarea
+                    ref={textareaRef}
+                    rows={1}
+                    value={draft}
+                    onChange={(e) => {
+                      setDraft(e.target.value);
+                      resizeTextarea();
+                    }}
+                    onPaste={media.handlePaste}
+                    enterKeyHint="enter"
+                    placeholder={
+                      isRunning
+                        ? 'Queue a follow-up…'
+                        : media.items.length > 0
+                          ? 'Add guidance…'
+                          : 'Guide Steward…'
+                    }
+                    className="flex-1 min-h-[44px] max-h-[120px] bg-transparent px-2 py-2.5 text-[16px] leading-snug text-slate-950 placeholder:text-slate-400 focus:outline-none dark:text-[#f4f6fa] dark:placeholder:text-[#687182] resize-none"
+                  />
+
+                  <VoiceMicButton voice={voice} enabled={voiceEnabled} disabled={media.isUploading} />
+
+                  {showStopInComposer ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleStopThread()}
+                      disabled={stopping}
+                      aria-label="Stop Steward"
+                      className="w-11 h-11 rounded-full bg-rose-600 active:bg-rose-700 dark:bg-rose-500 dark:active:bg-rose-400 active:scale-95 disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition"
+                    >
+                      {stopping ? <Loader2 className="w-4 h-4 animate-spin" /> : <Square className="w-3.5 h-3.5 fill-current" />}
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={submitting || media.isUploading || voice.state === 'transcribing' || !hasComposerContent}
+                      aria-label={isRunning ? 'Queue guidance' : 'Send guidance'}
+                      className="w-11 h-11 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-30 flex items-center justify-center shrink-0 transition"
+                    >
+                      {submitting || media.isUploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUp className="w-5 h-5" />}
+                    </button>
+                  )}
+                </form>
+              </>
+            )}
           </div>
           <AttachMediaSheet
             open={attachSheetOpen}
@@ -1221,7 +1392,9 @@ export const TaskDetailView: React.FC<Props> = ({
                       ? `Next check ${relativeTimeUntil(task.schedule.nextCheckAt)}`
                       : task.status === 'completed'
                         ? 'Finished'
-                        : 'Not scheduled'}
+                        : task.status === 'stale'
+                          ? 'Stale'
+                          : 'Not scheduled'}
                 </div>
               </div>
             </div>
@@ -1231,7 +1404,7 @@ export const TaskDetailView: React.FC<Props> = ({
                 className={`h-full rounded-full transition-all duration-300 ${
                   task.status === 'blocked'
                     ? 'bg-rose-500'
-                    : task.status === 'waiting_user' || task.waitingOnTaskShortId
+                    : task.status === 'waiting_user' || task.status === 'stale' || task.waitingOnTaskShortId
                       ? 'bg-amber-500'
                       : 'bg-emerald-500'
                 }`}
@@ -1270,12 +1443,12 @@ export const TaskDetailView: React.FC<Props> = ({
                   onClick={() => void handleTogglePause()}
                   className="h-11 rounded-xl bg-[#f5f6f8] active:bg-slate-200 text-slate-900 dark:bg-[#181c26] dark:active:bg-[#222836] dark:text-[#f4f6fa] font-semibold text-[14px] flex items-center justify-center gap-1.5"
                 >
-                  {task.status === 'paused' ? (
+                  {task.status === 'paused' || task.status === 'stale' ? (
                     <Play className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                   ) : (
                     <Pause className="w-4 h-4" />
                   )}
-                  <span>{task.status === 'paused' ? 'Resume' : 'Pause'}</span>
+                  <span>{task.status === 'paused' || task.status === 'stale' ? 'Resume' : 'Pause'}</span>
                 </button>
               ) : (
                 <button

@@ -2,8 +2,10 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import {
   AlertTriangle,
   ArrowUp,
+  AudioLines,
   Camera,
   Check,
+  ChevronDown,
   ChevronRight,
   Cpu,
   Hash,
@@ -12,25 +14,31 @@ import {
   Paperclip,
   PauseCircle,
   Plus,
+  SlidersHorizontal,
   Sparkles,
   Square,
+  SquarePen,
   X,
 } from 'lucide-react';
 import { api, relativeTimeAgo } from '../api';
 import { useAppRoute, useRouter } from '../router';
-import type {
-  AgentTask,
-  ChatMessage,
-  ChatRunState,
-  ConfirmationRequest,
-  ControlStatus,
-  MediaAttachment,
-  PendingRecheckRequest,
-  QueuedChatItem,
-  SuggestedAction,
+import {
+  DEFAULT_LIVE_CONFIG,
+  type AgentTask,
+  type ChatMessage,
+  type ChatRunState,
+  type ClientViewportContext,
+  type ConfirmationRequest,
+  type ControlStatus,
+  type LiveConfig,
+  type MediaAttachment,
+  type PendingRecheckRequest,
+  type QueuedChatItem,
+  type SuggestedAction,
 } from '../types';
-import { BottomSheet } from './BottomSheet';
+import { BottomSheet, ConfirmSheet } from './BottomSheet';
 import { ChatQueueBar } from './ChatQueueBar';
+import { formatLiveSpeedBadge } from './LiveSpeedSheet';
 import {
   LiveActivityCard,
   MessageTraceDrawer,
@@ -50,11 +58,24 @@ import {
   PendingAttachmentsBar,
   useMediaAttachments,
 } from './MediaAttachments';
-import { useVoiceInput, VoiceMicButton, VoiceRecordingPill } from './VoiceInputButton';
+import {
+  HandsFreeVoiceDock,
+  matchInteractivePromptOption,
+  parseHandsFreeConfirmationIntent,
+  unlockHandsFreeAudioGesture,
+  useHandsFreeVoice,
+} from './HandsFreeVoiceDock';
+import {
+  isVoiceStopCommand,
+  useVoiceInput,
+  VoiceMicButton,
+  VoiceRecordingPill,
+} from './VoiceInputButton';
 
 interface Props {
   messages: ChatMessage[];
   chatLoaded: boolean;
+  showStarters: boolean;
   activeRun: ChatRunState | null;
   queue: QueuedChatItem[];
   connected: boolean;
@@ -64,6 +85,8 @@ interface Props {
   activeTaskContext: AgentTask | null;
   onSelectTaskContext: (task: AgentTask | null) => void;
   onOpenTask: (taskId: string) => void;
+  onFocusWindow?: (windowId: string) => void;
+  clientContext?: ClientViewportContext;
   onSyncChat: (messages: ChatMessage[], activeRun: ChatRunState | null, queue?: QueuedChatItem[]) => void;
   onQueueChanged: (queue: QueuedChatItem[]) => void;
   onResumeControl: () => void;
@@ -71,27 +94,33 @@ interface Props {
   onRecheckPending?: (req?: PendingRecheckRequest) => void;
   onPreviewImage: (url: string, caption: string) => void;
   voiceEnabled?: boolean;
+  liveConfig?: LiveConfig;
+  handsFreeMuted?: boolean;
+  onHandsFreeMutedChange?: (muted: boolean) => void;
+  onToggleHandsFree?: () => void;
+  onOpenVoiceSetup?: () => void;
+  onResetSession?: () => void;
 }
 
 const STARTER_PROMPTS = [
   {
     icon: ListChecks,
-    label: 'Delegate an ongoing objective',
+    label: 'Finish open tasks and tests',
     prompt: 'Keep working on my current project until the open tasks and tests are complete — ask me any quick clarifying questions first',
   },
   {
     icon: Sparkles,
-    label: 'Catch me up and spot blockers',
+    label: 'Catch me up',
     prompt: 'Summarize everything since I left',
   },
   {
     icon: Cpu,
-    label: 'Check coding windows and tasks',
+    label: 'Check for blockers',
     prompt: 'Check all open coding agent windows and active tasks, identify any blockers, and suggest next steps',
   },
   {
     icon: Camera,
-    label: 'Take a desktop screenshot',
+    label: 'Take a screenshot',
     prompt: 'Take a screenshot of my desktop',
   },
 ];
@@ -99,6 +128,7 @@ const STARTER_PROMPTS = [
 export const GeneralChat: React.FC<Props> = ({
   messages,
   chatLoaded,
+  showStarters,
   activeRun,
   queue,
   connected,
@@ -108,6 +138,8 @@ export const GeneralChat: React.FC<Props> = ({
   activeTaskContext,
   onSelectTaskContext,
   onOpenTask,
+  onFocusWindow,
+  clientContext,
   onSyncChat,
   onQueueChanged,
   onResumeControl,
@@ -115,6 +147,12 @@ export const GeneralChat: React.FC<Props> = ({
   onRecheckPending,
   onPreviewImage,
   voiceEnabled = false,
+  liveConfig = DEFAULT_LIVE_CONFIG,
+  handsFreeMuted,
+  onHandsFreeMutedChange,
+  onToggleHandsFree,
+  onOpenVoiceSetup,
+  onResetSession,
 }) => {
   const router = useRouter();
   const route = useAppRoute();
@@ -124,6 +162,7 @@ export const GeneralChat: React.FC<Props> = ({
   const traceSheetId = route.sheet?.kind === 'trace' ? route.sheet.traceId ?? null : null;
   const traceSheetMsgId = route.sheet?.kind === 'trace' ? route.sheet.traceMsgId : undefined;
 
+  const [confirmReset, setConfirmReset] = useState(false);
   const [draft, setDraft] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [awaitingReplySince, setAwaitingReplySince] = useState<number | null>(null);
@@ -132,32 +171,53 @@ export const GeneralChat: React.FC<Props> = ({
   const [pendingUserAttachments, setPendingUserAttachments] = useState<MediaAttachment[]>([]);
   const [queueBusyIds, setQueueBusyIds] = useState<Record<string, 'send' | 'delete'>>({});
   const [sendError, setSendError] = useState<string | null>(null);
+  const [localHandsFreeMuted, setLocalHandsFreeMuted] = useState(false);
 
-  useEffect(() => {
-    if (!showComposerMenu) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') router.closeSheet();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [showComposerMenu, router]);
+  const isHandsFree = Boolean(liveConfig.handsFreeVoice);
+  const effectiveHandsFreeMuted = handsFreeMuted ?? localHandsFreeMuted;
+  const setEffectiveHandsFreeMuted = onHandsFreeMutedChange ?? setLocalHandsFreeMuted;
+  const handsFreeChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const voiceActionRef = useRef<{
+    isRunning: boolean;
+    handsFree: boolean;
+    stop: () => Promise<void>;
+    submitHandsFree: (t: string) => Promise<void>;
+  }>({
+    isRunning: false,
+    handsFree: false,
+    stop: async () => undefined,
+    submitHandsFree: async () => undefined,
+  });
 
   const media = useMediaAttachments((err) => setSendError(err));
   const voice = useVoiceInput({
-    enabled: voiceEnabled,
+    enabled: voiceEnabled && !isHandsFree,
+    autoFinishOnSilence: false,
     onTranscript: (text) => {
       setSendError(null);
+      if (voiceActionRef.current.isRunning && isVoiceStopCommand(text)) {
+        void voiceActionRef.current.stop();
+        return;
+      }
       setDraft((prev) => {
         const trimmed = prev.trimEnd();
         return trimmed ? `${trimmed} ${text}` : text;
       });
-      window.requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (!el) return;
-        el.style.height = 'auto';
-        el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
-        el.focus();
-      });
+      window.requestAnimationFrame(() => textareaRef.current?.focus());
+    },
+    onError: (err) => setSendError(err),
+  });
+
+  const isPaused = Boolean(control && control.state !== 'active');
+  const handsFree = useHandsFreeVoice({
+    active: isHandsFree && voiceEnabled && !isPaused,
+    muted: effectiveHandsFreeMuted,
+    onMutedChange: setEffectiveHandsFreeMuted,
+    onUtterance: (text) => {
+      handsFreeChainRef.current = handsFreeChainRef.current
+        .then(() => voiceActionRef.current.submitHandsFree(text))
+        .catch(() => undefined);
     },
     onError: (err) => setSendError(err),
   });
@@ -270,6 +330,8 @@ export const GeneralChat: React.FC<Props> = ({
     activeRun?.streamingMarkdown.length,
     awaitingReplySince,
     pendingUserText,
+    isHandsFree,
+    Boolean(handsFree.partialText),
   ]);
 
   const liveInspectedItem = useMemo(() => {
@@ -290,12 +352,12 @@ export const GeneralChat: React.FC<Props> = ({
     stickToBottomRef.current = distanceFromBottom < 120;
   };
 
-  const resizeTextarea = () => {
+  useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(120, Math.max(40, el.scrollHeight))}px`;
-  };
+    el.style.height = `${Math.min(120, el.scrollHeight)}px`;
+  }, [draft, isHandsFree]);
 
   const submitPrompt = async (
     text: string,
@@ -306,13 +368,21 @@ export const GeneralChat: React.FC<Props> = ({
       customAnswer?: string;
       useComposerAttachments?: boolean;
       recoveryAction?: 'continue' | 'retry';
+      skipBusyGuard?: boolean;
+      autoSteerIfQueued?: boolean;
     },
   ) => {
     const trimmed = text.trim();
     const attachNow = extra?.useComposerAttachments !== false && !extra?.replyToMessageId;
     const attached = attachNow ? media.readyAttachments : [];
     const attachmentIds = attached.map((a) => a.id);
-    if ((!trimmed && attachmentIds.length === 0) || submitting || (attachNow && media.isUploading)) return;
+    if (
+      (!trimmed && attachmentIds.length === 0) ||
+      (!extra?.skipBusyGuard && submitting) ||
+      (attachNow && media.isUploading)
+    ) {
+      return;
+    }
     const effectiveTaskId = extra?.taskContextId ?? activeTaskContext?.id;
     const messagePayload =
       trimmed &&
@@ -331,9 +401,8 @@ export const GeneralChat: React.FC<Props> = ({
       hasInitialScrolledRef.current = true;
       stickToBottomRef.current = true;
     }
-    setDraft('');
+    if (attachNow) setDraft('');
     if (attachNow && attached.length > 0) media.clearAll();
-    if (textareaRef.current) textareaRef.current.style.height = '40px';
 
     const sentAt = Date.now();
     try {
@@ -344,6 +413,7 @@ export const GeneralChat: React.FC<Props> = ({
         customAnswer: extra?.customAnswer,
         attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
         recoveryAction: extra?.recoveryAction,
+        clientContext,
       });
       if ('queue' in res && Array.isArray(res.queue)) {
         onQueueChanged(res.queue);
@@ -351,6 +421,20 @@ export const GeneralChat: React.FC<Props> = ({
       if ('queued' in res && res.queued) {
         setPendingUserText(null);
         setPendingUserAttachments([]);
+        if (
+          extra?.autoSteerIfQueued &&
+          res.queueItem?.id &&
+          Array.isArray(res.queue) &&
+          res.queue.length === 1
+        ) {
+          const steerRes = await api.sendQueuedChatNow(res.queueItem.id, 'general').catch(() => null);
+          if (steerRes && Array.isArray(steerRes.queue)) {
+            onQueueChanged(steerRes.queue);
+          }
+          if (steerRes?.action === 'started') {
+            setAwaitingReplySince(Date.now());
+          }
+        }
       } else if ('accepted' in res && res.accepted) {
         setAwaitingReplySince(sentAt);
       } else {
@@ -358,7 +442,7 @@ export const GeneralChat: React.FC<Props> = ({
         setPendingUserAttachments([]);
       }
     } catch (err) {
-      setDraft(trimmed);
+      setDraft((current) => current || trimmed);
       if (!willQueue) {
         setPendingUserText(null);
         setPendingUserAttachments([]);
@@ -413,6 +497,19 @@ export const GeneralChat: React.FC<Props> = ({
       onOpenTask(action.taskId);
       return;
     }
+    if (action.kind === 'focus_window' && action.windowId) {
+      if (onFocusWindow) {
+        onFocusWindow(action.windowId);
+      } else {
+        void api.focusWindow(action.windowId).catch(() => undefined);
+      }
+      return;
+    }
+    if (action.kind === 'run_task' && action.taskId) {
+      void api.runTaskNow(action.taskId).catch(() => undefined);
+      onOpenTask(action.taskId);
+      return;
+    }
     if (action.kind === 'continue_run') {
       void submitPrompt(action.prompt || 'Continue where you stopped', {
         taskContextId: action.taskId,
@@ -445,7 +542,66 @@ export const GeneralChat: React.FC<Props> = ({
     }
   };
 
-  const isPaused = control && control.state !== 'active';
+  const handleHandsFreeUtterance = async (rawText: string) => {
+    const trimmed = rawText.trim();
+    if (!trimmed) return;
+    setSendError(null);
+
+    if (isRunning && isVoiceStopCommand(trimmed)) {
+      await handleStop();
+      return;
+    }
+
+    const pendingConfs = confirmations.filter((c) => c.status === 'pending');
+    const confIntent =
+      pendingConfs.length === 1 ? parseHandsFreeConfirmationIntent(trimmed) : null;
+    if (confIntent && pendingConfs[0]) {
+      onResolveConfirmation(pendingConfs[0].id, confIntent === 'approve');
+      return;
+    }
+
+    const latestPromptMsg = !isRunning
+      ? [...messages].reverse().find((m) => m.interactivePrompt && !m.interactivePrompt.answered)
+      : undefined;
+    if (latestPromptMsg?.interactivePrompt) {
+      const matched = matchInteractivePromptOption(latestPromptMsg.interactivePrompt.options, trimmed);
+      if (matched) {
+        await submitPrompt(matched.value || matched.label, {
+          replyToMessageId: latestPromptMsg.id,
+          taskContextId: latestPromptMsg.interactivePrompt.taskId,
+          selectedOptionIds: [matched.id],
+          useComposerAttachments: false,
+          skipBusyGuard: true,
+          autoSteerIfQueued: true,
+        });
+      } else {
+        await submitPrompt(trimmed, {
+          replyToMessageId: latestPromptMsg.id,
+          taskContextId: latestPromptMsg.interactivePrompt.taskId,
+          selectedOptionIds: [],
+          customAnswer: trimmed,
+          useComposerAttachments: false,
+          skipBusyGuard: true,
+          autoSteerIfQueued: true,
+        });
+      }
+      return;
+    }
+
+    await submitPrompt(trimmed, {
+      useComposerAttachments: false,
+      skipBusyGuard: true,
+      autoSteerIfQueued: true,
+    });
+  };
+
+  voiceActionRef.current = {
+    isRunning,
+    handsFree: isHandsFree,
+    stop: handleStop,
+    submitHandsFree: handleHandsFreeUtterance,
+  };
+
   const hasPendingTurn = pendingUserText !== null || pendingUserAttachments.length > 0;
   const showPendingBubble =
     hasPendingTurn &&
@@ -457,50 +613,89 @@ export const GeneralChat: React.FC<Props> = ({
         Date.now() - new Date(m.timestamp).getTime() < 20_000,
     );
 
-  return (
-    <div className="flex-1 min-h-0 flex flex-col bg-[#f5f6f8] dark:bg-[#090b0f]">
-      {/* Compact Top Floating Voice Pill (only renders while recording) */}
-      <VoiceRecordingPill voice={voice} />
+  const empty = messages.length === 0 && !showPendingBubble && !busy && !sendError;
+  const showLiveButton =
+    onToggleHandsFree && !hasComposerContent && !busy && media.items.length === 0 && voice.state === 'idle';
 
-      {/* Scrollable Open Editorial Message Stream */}
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-(--surface-canvas) antialiased">
+      {!isHandsFree && <VoiceRecordingPill voice={voice} />}
+
+      <div className="flex shrink-0 items-center justify-between px-2 text-[0.8125rem] font-medium text-slate-600 dark:text-slate-300">
+        <button
+          type="button"
+          onClick={() => router.openSheet({ kind: 'live-speed' })}
+          aria-label="Co-pilot speed and live controls"
+          className="flex h-11 items-center gap-2 rounded-full px-3 active:bg-slate-900/5 dark:active:bg-white/10"
+        >
+          <SlidersHorizontal className="size-4 shrink-0" />
+          {formatLiveSpeedBadge(liveConfig)}
+          <ChevronDown className="size-4 shrink-0 opacity-65" />
+        </button>
+        {onResetSession && (
+          <button
+            type="button"
+            onClick={() => setConfirmReset(true)}
+            disabled={busy || !chatLoaded}
+            aria-label="Start new clean session"
+            className="flex h-11 items-center gap-2 rounded-full px-3 active:bg-slate-900/5 disabled:opacity-40 dark:active:bg-white/10"
+          >
+            <SquarePen className="size-4 shrink-0" />
+            New session
+          </button>
+        )}
+      </div>
+
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 scroll-y-touch px-4 py-4 space-y-5"
+        className={`scroll-y-touch min-h-0 flex-1 px-5 py-3 ${empty ? '' : 'space-y-6'}`}
       >
-        {messages.length === 0 && !showPendingBubble && !isRunning && (
-          <div className="pt-6 space-y-6">
-            <div className="text-center space-y-1.5 px-3">
-              <div className="w-12 h-12 rounded-2xl bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.08] text-emerald-600 dark:text-emerald-400 mx-auto flex items-center justify-center mb-3">
-                <Sparkles className="w-5 h-5" />
-              </div>
-              <h2 className="text-[20px] font-bold tracking-tight text-slate-950 dark:text-[#f4f6fa]">
-                Steward
-              </h2>
-              <p className="text-[14px] text-slate-500 dark:text-[#9ba3b4] leading-relaxed max-w-[290px] mx-auto">
-                Delegate work across your coding windows, review blockers, or ask anything about your Mac.
-              </p>
-            </div>
+        {empty && !chatLoaded && (
+          <div role="status" aria-label="Loading conversation" className="space-y-6 pt-6 motion-safe:animate-pulse">
+            <div className="ml-auto h-11 w-3/5 rounded-3xl bg-slate-500/10" />
+            <div className="h-3 w-5/6 rounded-full bg-slate-500/10" />
+            <div className="h-3 w-1/2 rounded-full bg-slate-500/10" />
+          </div>
+        )}
 
-            <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] divide-y divide-slate-200/60 dark:divide-white/[0.06] overflow-hidden">
-              {STARTER_PROMPTS.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <button
-                    key={item.prompt}
-                    type="button"
-                    onClick={() => void submitPrompt(item.prompt)}
-                    className="w-full min-h-[54px] px-4 py-3 active:bg-slate-100/80 dark:active:bg-[#1a1f2b] flex items-center gap-3 text-left transition"
-                  >
-                    <Icon className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                    <span className="text-[14.5px] font-medium text-slate-900 dark:text-[#f4f6fa] flex-1 leading-snug">
-                      {item.label}
-                    </span>
-                    <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365] shrink-0" />
-                  </button>
-                );
-              })}
+        {empty && chatLoaded && (showStarters || isHandsFree) && (
+          <div className="flex min-h-full flex-col items-center justify-center gap-6 py-4">
+            <div
+              aria-hidden="true"
+              className={`steward-orb ${isHandsFree ? 'size-[min(36vw,20dvh)]' : 'size-16'}`}
+              data-muted={isHandsFree && !handsFree.isListening}
+              style={{ '--level': isHandsFree ? handsFree.audioLevel : 0 } as React.CSSProperties}
+            />
+            <div className="space-y-2 text-center">
+              <h2 className="text-balance text-lg font-semibold text-slate-950 dark:text-white">
+                {isHandsFree ? 'Hands-free voice' : 'How can I help?'}
+              </h2>
+              {isHandsFree && (
+                <p className="max-w-[28ch] text-pretty text-sm text-slate-600 dark:text-slate-400">
+                  {!voiceEnabled ? 'Enable Voice-to-Text on your Mac to get started.'
+                    : isPaused ? 'Resume Steward to use voice.'
+                    : handsFree.muted ? 'Tap the mic to start listening.'
+                    : 'Speak naturally. Steward sends your message when you pause.'}
+                </p>
+              )}
             </div>
+            {!isHandsFree && (
+              <div className="w-full max-w-xs divide-y divide-slate-950/7 dark:divide-white/8">
+                {STARTER_PROMPTS.map(({ icon: Icon, label, prompt }) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    onClick={() => void submitPrompt(prompt)}
+                    className="flex min-h-13 w-full items-center gap-3 px-2 text-left text-[0.9375rem] font-medium text-slate-800 active:bg-slate-900/5 dark:text-slate-100 dark:active:bg-white/5"
+                  >
+                    <Icon className="size-4 shrink-0 stroke-emerald-700 dark:stroke-emerald-400" />
+                    <span className="min-w-0 flex-1">{label}</span>
+                    <ChevronRight className="size-4 shrink-0 stroke-slate-400 dark:stroke-slate-500" />
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -522,12 +717,12 @@ export const GeneralChat: React.FC<Props> = ({
                     />
                   )}
                   {m.markdown.trim() && (
-                    <div className="rounded-[20px] rounded-br-[4px] bg-[#e6f7f0] text-[#064e3b] dark:bg-[#182722] dark:text-[#ecfdf5] px-4 py-2.5">
-                      <MarkdownView content={m.markdown} />
+                    <div className="rounded-3xl rounded-br-lg bg-emerald-600/9 px-4 py-2.5 dark:bg-emerald-400/12">
+                      <MarkdownView content={m.markdown} variant="user" />
                     </div>
                   )}
                 </div>
-                <span className="text-[11.5px] text-slate-400 dark:text-[#687182] mt-1 px-1 tabular-nums">
+                <span className="text-xs text-slate-500 dark:text-slate-400 mt-1 px-1 tabular-nums">
                   {relativeTimeAgo(m.timestamp)}
                 </span>
               </div>
@@ -536,7 +731,7 @@ export const GeneralChat: React.FC<Props> = ({
 
           return (
             <div key={m.id} className="flex flex-col items-start">
-              <div className="w-full px-0.5">
+              <div className="w-full min-w-0">
                 <MessageTraceDrawer
                   trace={m.trace}
                   steps={m.steps}
@@ -674,7 +869,7 @@ export const GeneralChat: React.FC<Props> = ({
                 )}
               </div>
 
-              <span className="text-[11.5px] text-slate-400 dark:text-[#687182] mt-1.5 px-0.5 tabular-nums">
+              <span className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 px-0.5 tabular-nums">
                 {relativeTimeAgo(m.timestamp)}
               </span>
             </div>
@@ -692,7 +887,7 @@ export const GeneralChat: React.FC<Props> = ({
                 />
               )}
               {pendingUserText && (
-                <div className="rounded-[20px] rounded-br-[4px] px-4 py-2.5 bg-[#e6f7f0] text-[#064e3b] dark:bg-[#182722] dark:text-[#ecfdf5] text-[15px]">
+                <div className="rounded-3xl rounded-br-lg bg-emerald-600/9 px-4 py-2.5 text-[0.90625rem] text-emerald-900 [overflow-wrap:anywhere] dark:bg-emerald-400/12 dark:text-emerald-50">
                   {pendingUserText}
                 </div>
               )}
@@ -704,7 +899,7 @@ export const GeneralChat: React.FC<Props> = ({
         {isRunning && activeRun && (
           <LiveActivityCard
             run={activeRun}
-            onStop={() => void handleStop()}
+            onStop={isHandsFree || showStopInComposer ? undefined : handleStop}
             stopping={stopping}
             onInspectItem={(item) =>
               router.openSheet({ kind: 'trace', traceId: item.id, traceMsgId: 'live' })
@@ -713,9 +908,9 @@ export const GeneralChat: React.FC<Props> = ({
         )}
 
         {!isRunning && (submitting || awaitingReplySince !== null) && (
-          <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] text-[13px] text-slate-600 dark:text-[#9ba3b4]">
+          <div role="status" className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
             <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
-            <span>Starting Steward…</span>
+            <span>Thinking…</span>
           </div>
         )}
 
@@ -739,8 +934,7 @@ export const GeneralChat: React.FC<Props> = ({
         <div ref={bottomRef} />
       </div>
 
-      {/* Floating Clean Pill Composer */}
-      <div className="shrink-0 px-3 pt-2 pb-2.5 bg-[#f5f6f8] dark:bg-[#090b0f] space-y-2">
+      <div className="shrink-0 space-y-2 px-3.5 pt-2 pb-3">
         {isPaused && (
           <div className="px-3.5 py-2 rounded-2xl bg-amber-50 border border-amber-200/90 dark:bg-amber-500/10 dark:border-amber-500/25 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-[12.5px] text-amber-900 dark:text-amber-200 min-w-0">
@@ -758,11 +952,11 @@ export const GeneralChat: React.FC<Props> = ({
         )}
 
         {activeTaskContext && (
-          <div className="px-3 py-1.5 rounded-full bg-white border border-emerald-500/30 dark:bg-[#12151c] dark:border-emerald-500/30 flex items-center justify-between gap-2">
+          <div className="flex items-center justify-between gap-2 pl-2">
             <button
               type="button"
               onClick={() => onOpenTask(activeTaskContext.id)}
-              className="flex items-center gap-2 min-w-0 text-left pl-1"
+              className="flex min-h-11 min-w-0 items-center gap-2 text-left active:opacity-60"
             >
               <span className="text-[12px] font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums shrink-0">
                 #{activeTaskContext.shortId}
@@ -775,7 +969,7 @@ export const GeneralChat: React.FC<Props> = ({
               type="button"
               onClick={() => onSelectTaskContext(null)}
               aria-label="Clear task context"
-              className="w-9 h-9 rounded-full flex items-center justify-center text-slate-400 active:bg-slate-100 dark:active:bg-white/[0.06] shrink-0"
+              className="size-11 rounded-full flex items-center justify-center text-slate-400 active:bg-slate-100 dark:active:bg-white/[0.06] shrink-0"
             >
               <X className="w-4 h-4" />
             </button>
@@ -789,29 +983,34 @@ export const GeneralChat: React.FC<Props> = ({
           onDelete={(id) => void handleDeleteQueued(id)}
         />
 
-        <PendingAttachmentsBar
-          items={media.items}
-          onRemove={media.removeItem}
-          onRetry={media.retryItem}
-          onPreviewImage={onPreviewImage}
-        />
+        {isHandsFree ? (
+          <HandsFreeVoiceDock
+            handsFree={handsFree}
+            voiceEnabled={voiceEnabled}
+            isRunning={isRunning}
+            stopping={stopping}
+            onStop={() => void handleStop()}
+            isPaused={isPaused}
+            onOpenVoiceSetup={onOpenVoiceSetup}
+            onExit={onToggleHandsFree}
+          />
+        ) : (
+          <>
+            <PendingAttachmentsBar
+              items={media.items}
+              onRemove={media.removeItem}
+              onRetry={media.retryItem}
+              onPreviewImage={onPreviewImage}
+            />
 
-        <div className="relative">
-          {showComposerMenu && tasks.length > 0 && (
-            <>
-              <div
-                className="fixed inset-0 z-30"
-                aria-hidden="true"
-                onClick={() => router.closeSheet()}
-              />
-              <div
-                role="menu"
-                aria-label="Add to message"
-                className="absolute left-0 bottom-[calc(100%+8px)] z-40 w-[216px] rounded-2xl bg-white/95 dark:bg-[#161a23]/95 backdrop-blur-xl border border-slate-200/90 dark:border-white/[0.1] shadow-[0_10px_30px_rgba(15,23,42,0.14)] dark:shadow-[0_12px_32px_rgba(0,0,0,0.5)] p-1.5 space-y-0.5 animate-fade-in"
+            <div className="relative">
+              <BottomSheet
+                open={showComposerMenu && tasks.length > 0}
+                onClose={() => router.closeSheet()}
+                title="Add to message"
               >
                 <button
                   type="button"
-                  role="menuitem"
                   onClick={() => {
                     router.openSheet({ kind: 'attach' }, { replace: true });
                   }}
@@ -830,7 +1029,6 @@ export const GeneralChat: React.FC<Props> = ({
                 </button>
                 <button
                   type="button"
-                  role="menuitem"
                   onClick={() => {
                     router.openSheet({ kind: 'task-picker' }, { replace: true });
                   }}
@@ -846,98 +1044,126 @@ export const GeneralChat: React.FC<Props> = ({
                     </span>
                   )}
                 </button>
-              </div>
-            </>
-          )}
+              </BottomSheet>
 
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (hasComposerContent) {
-                if (showComposerMenu) router.closeSheet();
-                void submitPrompt(draft);
-              }
-            }}
-            className="flex items-end gap-0.5 rounded-[26px] bg-white border border-slate-200/80 dark:bg-[#12151c] dark:border-white/[0.08] p-1"
-          >
-            <button
-              type="button"
-              onClick={() => {
-                if (tasks.length > 0) {
-                  if (showComposerMenu) {
-                    router.closeSheet();
-                  } else {
-                    router.openSheet({ kind: 'composer-menu' });
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (hasComposerContent) {
+                    if (showComposerMenu) router.closeSheet();
+                    void submitPrompt(draft);
                   }
-                } else {
-                  router.openSheet({ kind: 'attach' });
-                }
-              }}
-              disabled={submitting && tasks.length === 0}
-              aria-label={tasks.length > 0 ? 'Add to message' : 'Attach media'}
-              aria-haspopup={tasks.length > 0 ? 'menu' : 'dialog'}
-              aria-expanded={tasks.length > 0 ? showComposerMenu : undefined}
-              className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-40 ${
-                showComposerMenu
-                  ? 'bg-slate-100 text-slate-900 dark:bg-white/[0.1] dark:text-white'
-                  : media.items.length > 0 || activeTaskContext
-                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
-                    : 'text-slate-500 active:bg-slate-100 dark:text-[#687182] dark:active:bg-white/[0.06]'
-              }`}
-            >
-              <Plus className={`w-[18px] h-[18px] transition-transform duration-150 ${showComposerMenu ? 'rotate-45' : ''}`} />
-            </button>
-
-            <textarea
-              ref={textareaRef}
-              rows={1}
-              value={draft}
-              onChange={(e) => {
-                setDraft(e.target.value);
-                resizeTextarea();
-              }}
-              onFocus={() => {
-                if (showComposerMenu) router.closeSheet();
-              }}
-              onPaste={media.handlePaste}
-              enterKeyHint="enter"
-              placeholder={
-                isRunning
-                  ? 'Queue a follow-up…'
-                  : media.items.length > 0
-                    ? 'Add a note…'
-                    : activeTaskContext
-                      ? `Message #${activeTaskContext.shortId}…`
-                      : 'Ask Steward…'
-              }
-              className="flex-1 min-w-0 min-h-[44px] max-h-[120px] bg-transparent pl-1.5 pr-1 py-2.5 text-[16px] leading-snug text-slate-950 placeholder:text-slate-400 focus:outline-none dark:text-[#f4f6fa] dark:placeholder:text-[#687182] resize-none"
-            />
-
-            <VoiceMicButton voice={voice} enabled={voiceEnabled} disabled={media.isUploading} />
-
-            {showStopInComposer ? (
-              <button
-                type="button"
-                onClick={() => void handleStop()}
-                disabled={stopping}
-                aria-label="Stop Steward"
-                className="w-11 h-11 rounded-full bg-rose-600 active:bg-rose-700 dark:bg-rose-500 dark:active:bg-rose-400 active:scale-95 disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition"
+                }}
+                className="flex items-end rounded-[1.75rem] bg-(--surface-1) p-1.5 shadow-[0_3px_16px_rgba(15,23,42,0.06)] ring-1 ring-slate-950/8 focus-within:ring-emerald-600/45 dark:shadow-none dark:ring-white/12 dark:focus-within:ring-emerald-400/50"
               >
-                {stopping ? <Loader2 className="w-4 h-4 animate-spin" /> : <Square className="w-3.5 h-3.5 fill-current" />}
-              </button>
-            ) : (
-              <button
-                type="submit"
-                disabled={submitting || media.isUploading || voice.state === 'transcribing' || !hasComposerContent}
-                aria-label={isRunning ? 'Queue message' : 'Send message'}
-                className="w-11 h-11 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-30 flex items-center justify-center shrink-0 transition"
-              >
-                {submitting || media.isUploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUp className="w-5 h-5" />}
-              </button>
-            )}
-          </form>
-        </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (tasks.length > 0) {
+                      if (showComposerMenu) {
+                        router.closeSheet();
+                      } else {
+                        router.openSheet({ kind: 'composer-menu' });
+                      }
+                    } else {
+                      router.openSheet({ kind: 'attach' });
+                    }
+                  }}
+                  disabled={submitting && tasks.length === 0}
+                  aria-label={tasks.length > 0 ? 'Add to message' : 'Attach media'}
+                  aria-haspopup="dialog"
+                  aria-expanded={tasks.length > 0 ? showComposerMenu : undefined}
+                  className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-40 ${
+                    showComposerMenu
+                      ? 'bg-slate-100 text-slate-900 dark:bg-white/[0.1] dark:text-white'
+                      : media.items.length > 0 || activeTaskContext
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
+                        : 'text-slate-500 active:bg-slate-100 dark:text-[#687182] dark:active:bg-white/[0.06]'
+                  }`}
+                >
+                  <Plus className={`w-[18px] h-[18px] transition-transform duration-150 ${showComposerMenu ? 'rotate-45' : ''}`} />
+                </button>
+
+                <textarea
+                  ref={textareaRef}
+                  name="message"
+                  aria-label="Message Steward"
+                  autoComplete="off"
+                  inputMode="text"
+                  rows={1}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onFocus={() => {
+                    if (showComposerMenu) router.closeSheet();
+                  }}
+                  onPaste={media.handlePaste}
+                  enterKeyHint="enter"
+                  placeholder={
+                    isRunning
+                      ? 'Queue a follow-up…'
+                      : media.items.length > 0
+                        ? 'Add a note…'
+                        : activeTaskContext
+                          ? `Message #${activeTaskContext.shortId}…`
+                          : 'Ask Steward…'
+                  }
+                  className="flex-1 min-w-0 min-h-[44px] max-h-[120px] bg-transparent px-1 py-2.5 text-base text-slate-950 placeholder:text-slate-500 focus:outline-none dark:text-[#f4f6fa] dark:placeholder:text-slate-400 resize-none"
+                />
+
+                <VoiceMicButton voice={voice} enabled={voiceEnabled} disabled={media.isUploading} />
+
+                {showStopInComposer ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleStop()}
+                    disabled={stopping}
+                    aria-label="Stop Steward"
+                    className="w-11 h-11 rounded-full bg-rose-600 active:bg-rose-700 dark:bg-rose-500 dark:active:bg-rose-400 active:scale-95 disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition"
+                  >
+                    {stopping ? <Loader2 className="w-4 h-4 animate-spin" /> : <Square className="w-3.5 h-3.5 fill-current" />}
+                  </button>
+                ) : showLiveButton ? (
+                  <button
+                    type="button"
+                    aria-label={voiceEnabled ? 'Enable Hands-Free mode' : 'Set up hands-free voice'}
+                    onClick={() => {
+                      if (!voiceEnabled && onOpenVoiceSetup) return onOpenVoiceSetup();
+                      if (!isPaused && !effectiveHandsFreeMuted) unlockHandsFreeAudioGesture();
+                      onToggleHandsFree();
+                    }}
+                    className="flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-slate-950 pl-3 pr-3.5 text-sm font-medium text-white active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 dark:bg-slate-100 dark:text-slate-950"
+                  >
+                    <AudioLines className="size-4 shrink-0" />
+                    Live
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={submitting || media.isUploading || voice.state === 'transcribing' || !hasComposerContent}
+                    aria-label={isRunning ? 'Queue message' : 'Send message'}
+                    className="w-11 h-11 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-30 flex items-center justify-center shrink-0 transition"
+                  >
+                    {submitting || media.isUploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUp className="w-5 h-5" />}
+                  </button>
+                )}
+              </form>
+            </div>
+          </>
+        )}
       </div>
+
+      <ConfirmSheet
+        open={confirmReset}
+        onClose={() => setConfirmReset(false)}
+        title="Start a new session?"
+        description="Start with a blank chat. Your previous messages will stay saved on your Mac."
+        confirmLabel="Start new session"
+        busy={busy}
+        onConfirm={() => {
+          setConfirmReset(false);
+          onResetSession?.();
+        }}
+      />
 
       {/* Attach Media Bottom Sheet */}
       <AttachMediaSheet
@@ -986,7 +1212,7 @@ export const GeneralChat: React.FC<Props> = ({
                       {t.title}
                     </div>
                     <div className="text-[12px] text-slate-500 dark:text-[#9ba3b4] mt-0.5 truncate tabular-nums">
-                      {t.shortId} · {t.progress}%{t.windowApp ? ` · ${t.windowApp}` : ''}
+                      {t.shortId} · {t.status === 'stale' ? 'Stale · ' : ''}{t.progress}%{t.windowApp ? ` · ${t.windowApp}` : ''}
                     </div>
                   </div>
                   {selected && <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />}

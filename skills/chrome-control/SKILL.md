@@ -3,16 +3,13 @@ name: chrome-control
 description: Control the user's real logged-in Google Chrome in the background (tabs, URLs, JS, same-origin GET) or guarded foreground (scroll, CSS element click) via scripts/steward-os.sh chrome.
 ---
 
-# chrome-controlyou are using a lot of memory, keep working but reduce usage
-you are using a lot of memory, keep working but reduce usage
-you are using a lot of memory, keep working but reduce usage
-you are using a lot of memory, keep working but reduce usage
-
+# chrome-control
 
 Prefer **background** operations first so you never steal focus or move the user's mouse.
 
 ## Background Operations (Zero Focus / Zero Cursor)
 - `scripts/steward-os.sh chrome windows` — list open Chrome windows (`index`, `window-id`, `tab-count`, `active-url`)
+- `scripts/steward-os.sh chrome list-tabs` — list all open browser tabs (window index, tab index, active flag, title, URL) across Chrome (plus Safari/Arc if open)
 - `scripts/steward-os.sh chrome open <window-id> <url>` — opens a background tab without switching away from the user's current tab; prints `<tab-id>`
 - `scripts/steward-os.sh chrome wait <tab-id>` — wait until finished loading (max 20s)
 - `scripts/steward-os.sh chrome goto <tab-id> <url>` — navigate tab

@@ -1,67 +1,54 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Activity,
   ArrowLeft,
-  Check,
   ChevronDown,
-  Gauge,
   Loader2,
   Maximize2,
+  Mic,
   Minimize2,
   Monitor,
   RotateCcw,
   Send,
-  Wifi,
+  Sparkles,
+  Square,
+  Terminal,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api';
 import { type LiveTransportOption, useAppRoute, useRouter } from '../router';
 import { AdaptiveStreamClient, type StreamQualityPref, type StreamStats } from '../streamClient';
-import type { WindowEntry } from '../types';
-import { BottomSheet } from './BottomSheet';
+import { DEFAULT_LIVE_CONFIG, type ChatRunState, type LiveConfig, type OverlayAnnotation, type WindowEntry } from '../types';
+import { HandsFreeVoiceDock, useHandsFreeVoice } from './HandsFreeVoiceDock';
+import { ClearOverlaysPill, LiveOverlayLayer } from './LiveOverlayLayer';
+import { LiveViewSheets } from './LiveViewSheets';
+import {
+  isVoiceStopCommand,
+  useVoiceInput,
+  VoiceMicButton,
+  VoiceRecordingPill,
+} from './VoiceInputButton';
 
 interface Props {
   targetWindow: WindowEntry | null;
   windows: WindowEntry[];
   onSelectWindow: (win: WindowEntry | null) => void;
   screenBounds: { width: number; height: number };
+  overlays?: OverlayAnnotation[];
+  onClearOverlays?: () => void;
+  liveConfig?: LiveConfig;
+  activeRun?: ChatRunState | null;
+  onStopRun?: () => Promise<void> | void;
+  voiceEnabled?: boolean;
+  isPaused?: boolean;
+  handsFreeMuted?: boolean;
+  onHandsFreeMutedChange?: (muted: boolean) => void;
+  onOpenVoiceSetup?: () => void;
   onBack?: () => void;
 }
 
 type TransportMode = LiveTransportOption;
-
-const QUALITY_OPTIONS: Array<{
-  id: StreamQualityPref;
-  title: string;
-  subtitle: string;
-  badge: string;
-}> = [
-  {
-    id: 'auto',
-    title: 'Auto (Adaptive)',
-    subtitle: 'Adjusts bitrate & resolution live to keep latency low on any connection',
-    badge: 'Recommended',
-  },
-  {
-    id: 'saver',
-    title: 'Data Saver',
-    subtitle: '854px · ~375–500 kbps · up to 12 fps for slow cellular',
-    badge: 'Low Data',
-  },
-  {
-    id: 'balanced',
-    title: 'Balanced',
-    subtitle: '1440px · ~1.4–1.8 Mbps · crisp everyday clarity up to 18 fps',
-    badge: '1440px',
-  },
-  {
-    id: 'crisp',
-    title: 'Crisp Text HD',
-    subtitle: '1920px Full HD · ~3.4–4.5 Mbps · razor-sharp code & UI text at 24 fps',
-    badge: 'Full HD',
-  },
-];
 
 function formatBitrate(kbps: number): string {
   if (kbps <= 0) return 'Idle';
@@ -74,6 +61,16 @@ export const LiveView: React.FC<Props> = ({
   windows,
   onSelectWindow,
   screenBounds,
+  overlays = [],
+  onClearOverlays,
+  liveConfig = DEFAULT_LIVE_CONFIG,
+  activeRun = null,
+  onStopRun,
+  voiceEnabled = false,
+  isPaused = false,
+  handsFreeMuted,
+  onHandsFreeMutedChange,
+  onOpenVoiceSetup,
   onBack,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -127,10 +124,20 @@ export const LiveView: React.FC<Props> = ({
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [command, setCommand] = useState('');
+  const [commandTarget, setCommandTarget] = useState<'steward' | 'direct'>('steward');
   const [sending, setSending] = useState(false);
+  const [stoppingRun, setStoppingRun] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [displayFrameUrl, setDisplayFrameUrl] = useState<string>('');
   const [vncPasswordInput, setVncPasswordInput] = useState('');
+
+  const isStewardRunning = Boolean(activeRun && activeRun.status === 'running');
+
+  useEffect(() => {
+    if (!isStewardRunning) {
+      setStoppingRun(false);
+    }
+  }, [isStewardRunning]);
 
   const touchState = useRef<{
     lastDist: number | null;
@@ -401,22 +408,62 @@ export const LiveView: React.FC<Props> = ({
     touchState.current.lastSingle = null;
   };
 
-  const handleLiveCommand = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!command.trim() || sending) return;
+  const dispatchLiveText = async (
+    rawText: string,
+    opts?: { forceSteward?: boolean; skipBusyGuard?: boolean },
+  ) => {
+    const trimmed = rawText.trim();
+    if (!trimmed || (!opts?.skipBusyGuard && sending)) return;
+    if (isStewardRunning && isVoiceStopCommand(trimmed) && onStopRun) {
+      setStoppingRun(true);
+      try {
+        await onStopRun();
+        setStatusNote('Stopped Steward');
+      } finally {
+        setStoppingRun(false);
+      }
+      return;
+    }
+
     setSending(true);
     setStatusNote(null);
     try {
-      if (targetWindow && mode === 'window') {
-        await api.relayToWindow(targetWindow.id, command.trim(), true);
-        setStatusNote(`Sent to ${targetWindow.app}`);
+      const useDirectRelay = Boolean(
+        !opts?.forceSteward &&
+          targetWindow &&
+          mode === 'window' &&
+          commandTarget === 'direct' &&
+          !isStewardRunning,
+      );
+      if (useDirectRelay && targetWindow) {
+        await api.relayToWindow(targetWindow.id, trimmed, true);
+        setStatusNote(`Typed into ${targetWindow.app}`);
       } else {
-        await api.sendChat(command.trim(), 'general', true);
-        setStatusNote('Steward executed command');
+        const res = await api.sendChat(trimmed, 'general', true, true, {
+          clientContext: {
+            activeTab: 'now',
+            route: '/live',
+            liveViewWindowId: targetWindow?.id,
+            lastViewedWindowId: targetWindow?.id,
+          },
+        });
+        if (
+          opts?.forceSteward &&
+          'queued' in res &&
+          res.queued &&
+          res.queueItem?.id &&
+          Array.isArray(res.queue) &&
+          res.queue.length === 1
+        ) {
+          await api.sendQueuedChatNow(res.queueItem.id, 'general').catch(() => null);
+        }
+        setStatusNote(isStewardRunning ? 'Steering Steward live…' : 'Steward acting on screen…');
       }
-      setCommand('');
-      if (commandTextareaRef.current) {
-        commandTextareaRef.current.style.height = 'auto';
+      if (!opts?.forceSteward) {
+        setCommand('');
+        if (commandTextareaRef.current) {
+          commandTextareaRef.current.style.height = 'auto';
+        }
       }
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : 'Action failed');
@@ -424,6 +471,72 @@ export const LiveView: React.FC<Props> = ({
       setSending(false);
     }
   };
+
+  const handleLiveCommand = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await dispatchLiveText(command);
+  };
+
+  const handleStopSteward = async () => {
+    if (!onStopRun || stoppingRun) return;
+    setStoppingRun(true);
+    try {
+      await onStopRun();
+      setStatusNote('Stopping Steward…');
+    } catch (err) {
+      setStoppingRun(false);
+      setStatusNote(err instanceof Error ? err.message : 'Could not stop Steward');
+    }
+  };
+
+  const isHandsFree = Boolean(liveConfig.handsFreeVoice);
+  const [localHandsFreeMuted, setLocalHandsFreeMuted] = useState(false);
+  const effectiveHandsFreeMuted = handsFreeMuted ?? localHandsFreeMuted;
+  const setEffectiveHandsFreeMuted = onHandsFreeMutedChange ?? setLocalHandsFreeMuted;
+  const handsFreeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const liveVoiceRef = useRef<(t: string) => Promise<void>>(async () => undefined);
+  liveVoiceRef.current = async (text: string) => {
+    if (isStewardRunning && isVoiceStopCommand(text)) {
+      await handleStopSteward();
+      return;
+    }
+    await dispatchLiveText(text, { forceSteward: true, skipBusyGuard: true });
+  };
+
+  const voice = useVoiceInput({
+    enabled: voiceEnabled && !isHandsFree,
+    autoFinishOnSilence: false,
+    onTranscript: (text) => {
+      if (isStewardRunning && isVoiceStopCommand(text)) {
+        void handleStopSteward();
+        return;
+      }
+      setCommand((prev) => {
+        const trimmed = prev.trimEnd();
+        return trimmed ? `${trimmed} ${text}` : text;
+      });
+      window.requestAnimationFrame(() => {
+        const el = commandTextareaRef.current;
+        if (!el) return;
+        el.style.height = 'auto';
+        el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+        el.focus();
+      });
+    },
+    onError: (msg) => setStatusNote(msg),
+  });
+
+  const handsFree = useHandsFreeVoice({
+    active: isHandsFree && voiceEnabled && !isPaused,
+    muted: effectiveHandsFreeMuted,
+    onMutedChange: setEffectiveHandsFreeMuted,
+    onUtterance: (text) => {
+      handsFreeChainRef.current = handsFreeChainRef.current
+        .then(() => liveVoiceRef.current(text))
+        .catch(() => undefined);
+    },
+    onError: (msg) => setStatusNote(msg),
+  });
 
   const handleSubmitVncPassword = (e: React.FormEvent) => {
     e.preventDefault();
@@ -469,11 +582,21 @@ export const LiveView: React.FC<Props> = ({
           ? 'Connecting'
           : `${codecLabel} · ${formatBitrate(stats.txKbps)}`;
 
+  const speedShortLabel =
+    liveConfig.modelSpeed === 'fast'
+      ? 'Fast'
+      : liveConfig.modelSpeed === 'deep'
+        ? 'Deep'
+        : 'Auto';
+
   return (
     <div className="flex-1 min-h-0 flex flex-col bg-slate-950 dark:bg-black">
+      {/* Live Voice Recording Pill (only during manual single-shot recording) */}
+      {!isHandsFree && <VoiceRecordingPill voice={voice} />}
+
       {/* Clean Mobile Top Toolbar */}
-      <div className="safe-top shrink-0 px-3 pb-2 bg-white border-b border-slate-200/70 dark:bg-[#0b0d12] dark:border-white/[0.06] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+      <div className="safe-top shrink-0 px-3 pb-2 bg-white border-b border-slate-200/70 dark:bg-[#0b0d12] dark:border-white/[0.06] flex items-center justify-between gap-1.5">
+        <div className="flex items-center gap-1 min-w-0 flex-1">
           {onBack && (
             <button
               type="button"
@@ -488,27 +611,82 @@ export const LiveView: React.FC<Props> = ({
           <button
             type="button"
             onClick={() => router.openSheet({ kind: 'live-target' })}
-            className="h-11 px-3 rounded-xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 dark:bg-[#161b24] dark:border-white/[0.09] dark:active:bg-[#1e2532] active:scale-[0.98] flex items-center gap-2 min-w-0 max-w-full transition"
+            className="h-11 px-2.5 rounded-xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 dark:bg-[#161b24] dark:border-white/[0.09] dark:active:bg-[#1e2532] active:scale-[0.98] flex items-center gap-1.5 min-w-0 max-w-full transition"
           >
             <Monitor className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            <span className="text-[14px] font-semibold text-slate-950 dark:text-white truncate">{activeTitle}</span>
-            <ChevronDown className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+            <span className="text-[13.5px] font-semibold text-slate-950 dark:text-white truncate">{activeTitle}</span>
+            <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
           </button>
         </div>
 
-        {/* Tappable Live Stream Quality & Network Stats Pill (44px tap target) */}
-        <button
-          type="button"
-          onClick={() => router.openSheet({ kind: 'live-quality' })}
-          aria-label="Stream quality and network stats"
-          className="h-11 px-3 rounded-xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 dark:bg-white/[0.05] dark:border-white/[0.09] dark:active:bg-white/[0.12] active:scale-95 flex items-center gap-2 shrink-0 transition"
-        >
-          <span className={`w-2 h-2 rounded-full shrink-0 ${healthDotClass}`} />
-          <span className="text-[12px] font-semibold text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
-            {pillLabel}
-          </span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* Co-Pilot Speed & Live Controls Pill (44px tap target) */}
+          <button
+            type="button"
+            onClick={() => router.openSheet({ kind: 'live-speed' })}
+            aria-label="Co-pilot speed and live controls"
+            className={`h-11 px-2.5 rounded-xl border active:scale-95 flex items-center gap-1 shrink-0 transition ${
+              isHandsFree
+                ? 'bg-emerald-50 border-emerald-400/80 active:bg-emerald-100 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:active:bg-emerald-500/25'
+                : 'bg-slate-100 border-slate-200/90 active:bg-slate-200 dark:bg-white/[0.05] dark:border-white/[0.09] dark:active:bg-white/[0.12]'
+            }`}
+          >
+            {isHandsFree ? (
+              <Mic className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            ) : (
+              <Zap className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400 shrink-0" />
+            )}
+            <span
+              className={`text-[12px] font-semibold whitespace-nowrap ${
+                isHandsFree ? 'text-emerald-900 dark:text-emerald-200' : 'text-slate-800 dark:text-slate-200'
+              }`}
+            >
+              {speedShortLabel}
+            </span>
+          </button>
+
+          {/* Tappable Live Stream Quality & Network Stats Pill (44px tap target) */}
+          <button
+            type="button"
+            onClick={() => router.openSheet({ kind: 'live-quality' })}
+            aria-label="Stream quality and network stats"
+            className="h-11 px-2.5 rounded-xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 dark:bg-white/[0.05] dark:border-white/[0.09] dark:active:bg-white/[0.12] active:scale-95 flex items-center gap-1.5 shrink-0 transition"
+          >
+            <span className={`w-2 h-2 rounded-full shrink-0 ${healthDotClass}`} />
+            <span className="text-[12px] font-semibold text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
+              {pillLabel}
+            </span>
+          </button>
+        </div>
       </div>
+
+      {/* Live Steward Run Banner with 1-Tap Stop (44px hit target) */}
+      {isStewardRunning && activeRun && (
+        <div className="shrink-0 px-3 py-1.5 bg-emerald-950/90 border-b border-emerald-500/25 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+            <span className="text-[13px] font-medium text-emerald-100 truncate">
+              {activeRun.statusText || 'Steward is acting on screen…'}
+            </span>
+          </div>
+          {onStopRun && (
+            <button
+              type="button"
+              onClick={() => void handleStopSteward()}
+              disabled={stoppingRun}
+              aria-label="Stop Steward"
+              className="h-11 px-3.5 rounded-xl bg-rose-600 active:bg-rose-700 text-white text-[13px] font-semibold flex items-center gap-1.5 shrink-0 active:scale-95 disabled:opacity-50 transition"
+            >
+              {stoppingRun ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Square className="w-3 h-3 fill-current" />
+              )}
+              <span>Stop</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Pinch-to-zoom Live Canvas */}
       <div
@@ -548,6 +726,18 @@ export const LiveView: React.FC<Props> = ({
             />
           )}
 
+          {/* Synchronized "Show vs. Do" Vector Annotations */}
+          {liveConfig.annotationsEnabled && (
+            <LiveOverlayLayer
+              annotations={overlays}
+              mode={mode}
+              targetWindow={targetWindow}
+              screenBounds={screenBounds}
+              streamWidth={stats.width}
+              streamHeight={stats.height}
+            />
+          )}
+
           {/* Loading State */}
           {((transport === 'adaptive' && !hasFirstFrame) ||
             (transport === 'snapshot' && !displayFrameUrl)) && (
@@ -564,6 +754,11 @@ export const LiveView: React.FC<Props> = ({
             </div>
           )}
         </div>
+
+        {/* Clear Annotations Pill (44px touch target) */}
+        {liveConfig.annotationsEnabled && (
+          <ClearOverlaysPill annotations={overlays} onClear={onClearOverlays} />
+        )}
 
         {/* Status Feedback Pill */}
         {statusNote && (
@@ -613,281 +808,121 @@ export const LiveView: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* Bottom Live Command Bar */}
-      <form
-        onSubmit={handleLiveCommand}
-        className="shrink-0 safe-bottom px-3.5 py-2.5 bg-white/95 border-t border-slate-200/70 dark:bg-[#0b0d12]/95 dark:border-white/[0.06] backdrop-blur-xl flex items-end gap-2"
-      >
-        <textarea
-          ref={commandTextareaRef}
-          rows={1}
-          value={command}
-          onChange={(e) => {
-            setCommand(e.target.value);
-            e.currentTarget.style.height = 'auto';
-            e.currentTarget.style.height = `${Math.min(e.currentTarget.scrollHeight, 120)}px`;
-          }}
-          enterKeyHint="enter"
-          placeholder={
-            targetWindow && mode === 'window'
-              ? `Tell Steward to act in ${targetWindow.app}…`
-              : 'Tell Steward to act on screen…'
-          }
-          className="flex-1 min-h-[44px] max-h-[120px] rounded-2xl bg-slate-100 border border-slate-300/90 px-4 py-2.5 text-[16px] leading-snug text-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-emerald-600 dark:bg-[#161b24] dark:border-white/[0.1] dark:text-white dark:placeholder:text-slate-500 dark:focus:border-emerald-500 resize-none"
-        />
-        <button
-          type="submit"
-          disabled={sending || !command.trim()}
-          aria-label="Send live command"
-          className="w-11 h-11 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-35 flex items-center justify-center shrink-0 transition"
-        >
-          {sending ? <Loader2 className="w-5 h-5 animate-spin" /> : <Send className="w-5 h-5" />}
-        </button>
-      </form>
-
-      {/* Window / Desktop Target Picker Sheet */}
-      <BottomSheet
-        open={showPickerSheet}
-        onClose={() => router.closeSheet()}
-        title="Choose Live View Target"
-        subtitle="Switch between full desktop or any open window"
-      >
-        <div className="space-y-2">
-          <button
-            type="button"
-            onClick={() => {
-              onSelectWindow(null);
-            }}
-            className={`w-full min-h-[54px] px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition ${
-              mode === 'desktop'
-                ? 'bg-emerald-50 border-emerald-400 text-slate-950 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-white'
-                : 'bg-slate-50 border-slate-200 text-slate-800 active:bg-slate-100 dark:bg-[#161b24] dark:border-white/[0.07] dark:text-slate-200 dark:active:bg-[#1e2532]'
-            }`}
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <Monitor className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-              <div className="min-w-0">
-                <div className="text-[15px] font-semibold">Full Desktop</div>
-                <div className="text-[12px] text-slate-600 dark:text-slate-400">View your entire Mac screen</div>
-              </div>
-            </div>
-            {mode === 'desktop' && <Check className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />}
-          </button>
-
-          {windows.map((w) => {
-            const selected = mode === 'window' && targetWindow?.id === w.id;
-            return (
-              <button
-                key={w.id}
-                type="button"
-                onClick={() => {
-                  onSelectWindow(w);
-                  if (w.onCurrentSpace === false || w.minimized) {
-                    setStatusNote(`Switching to ${w.app}…`);
-                    void api
-                      .focusWindow(w.id, { captureScreenshot: false, readOutput: false })
-                      .then(() => setStatusNote(`Switched to ${w.app}`))
-                      .catch((err) =>
-                        setStatusNote(err instanceof Error ? err.message : `Could not focus ${w.app}`),
-                      );
-                  }
-                }}
-                className={`w-full min-h-[54px] px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition ${
-                  selected
-                    ? 'bg-emerald-50 border-emerald-400 text-slate-950 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-white'
-                    : 'bg-slate-50 border-slate-200 text-slate-800 active:bg-slate-100 dark:bg-[#161b24] dark:border-white/[0.07] dark:text-slate-200 dark:active:bg-[#1e2532]'
-                }`}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="text-[15px] font-semibold truncate">{w.app}</div>
-                  <div className="text-[12px] text-slate-600 dark:text-slate-400 truncate mt-0.5">{w.title}</div>
-                </div>
-                {selected && <Check className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />}
-              </button>
-            );
-          })}
-        </div>
-      </BottomSheet>
-
-      {/* Stream Quality & Live Network Diagnostics Sheet */}
-      <BottomSheet
-        open={showQualitySheet}
-        onClose={() => router.closeSheet()}
-        title="Stream Quality & Latency"
-        subtitle="Google Meet-style adaptive video for low bandwidth"
-      >
-        <div className="space-y-4">
-          {/* Live Telemetry Summary Strip */}
-          <div className="grid grid-cols-3 gap-2">
-            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
-              <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-600 dark:text-slate-400">
-                <Gauge className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>Bandwidth</span>
-              </div>
-              <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
-                {transport === 'adaptive' ? `${stats.txKbps} kbps` : transport === 'vnc' ? 'VNC' : 'JPEG'}
-              </div>
-              <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5 truncate">
-                {transport === 'adaptive' ? stats.tierLabel : 'Fallback'}
-              </div>
-            </div>
-
-            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
-              <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-600 dark:text-slate-400">
-                <Wifi className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-                <span>Latency</span>
-              </div>
-              <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
-                {transport === 'adaptive' && stats.rttMs > 0 ? `${stats.rttMs} ms` : '—'}
-              </div>
-              <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5">
-                {stats.health === 'good' ? 'Smooth' : stats.health === 'fair' ? 'Adapting' : 'Congested'}
-              </div>
-            </div>
-
-            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
-              <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-600 dark:text-slate-400">
-                <Activity className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
-                <span>Video</span>
-              </div>
-              <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
-                {transport === 'adaptive' ? `${stats.fps} fps` : '—'}
-              </div>
-              <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums truncate">
-                {stats.width > 0 ? `${stats.width}×${stats.height}` : stats.codec}
-              </div>
-            </div>
-          </div>
-
-          {/* Quality Mode Cards */}
-          <div className="space-y-2">
-            <div className="text-[13px] font-semibold text-slate-600 dark:text-[#9ba3b4] px-1">
-              Quality Mode
-            </div>
-            {QUALITY_OPTIONS.map((opt) => {
-              const active = qualityPref === opt.id;
-              return (
+      {/* Bottom Thumb-Zone Live Co-Pilot Bar */}
+      <div className="shrink-0 safe-bottom px-3.5 pt-2 pb-2.5 bg-white/95 border-t border-slate-200/70 dark:bg-[#0b0d12]/95 dark:border-white/[0.06] backdrop-blur-xl space-y-2">
+        {isHandsFree ? (
+          <HandsFreeVoiceDock
+            handsFree={handsFree}
+            voiceEnabled={voiceEnabled}
+            isRunning={isStewardRunning}
+            stopping={stoppingRun}
+            onStop={onStopRun ? () => void handleStopSteward() : undefined}
+            isPaused={isPaused}
+            onOpenVoiceSetup={onOpenVoiceSetup}
+          />
+        ) : (
+          <>
+            {targetWindow && mode === 'window' && !isStewardRunning && (
+              <div className="grid grid-cols-2 gap-1.5">
                 <button
-                  key={opt.id}
                   type="button"
-                  onClick={() => {
-                    if (liveRoute) {
-                      router.navigatePage({ ...liveRoute, quality: opt.id, transport: 'adaptive' });
-                    } else {
-                      router.closeSheet();
-                    }
-                  }}
-                  className={`w-full min-h-[56px] px-4 py-3 rounded-2xl border flex items-center justify-between gap-3 text-left transition active:scale-[0.99] ${
-                    active
-                      ? 'bg-emerald-50 border-emerald-400 text-slate-950 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-white'
-                      : 'bg-slate-50 border-slate-200 text-slate-800 active:bg-slate-100 dark:bg-[#161b24] dark:border-white/[0.07] dark:text-slate-200 dark:active:bg-[#1e2532]'
+                  onClick={() => setCommandTarget('steward')}
+                  className={`min-h-[44px] px-3 rounded-xl border text-[13px] font-semibold flex items-center justify-center gap-1.5 transition active:scale-95 ${
+                    commandTarget === 'steward'
+                      ? 'bg-emerald-50 border-emerald-400 text-emerald-900 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
+                      : 'bg-slate-100 border-slate-200/80 text-slate-600 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
                   }`}
                 >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[15px] font-semibold">{opt.title}</span>
-                      <span className="text-[12px] font-semibold px-2 py-0.5 rounded-full bg-slate-200/80 text-slate-700 dark:bg-white/[0.08] dark:text-slate-300">
-                        {opt.badge}
-                      </span>
-                    </div>
-                    <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5 leading-snug">{opt.subtitle}</div>
-                  </div>
-                  {active && <Check className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />}
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Steward Co-Pilot</span>
                 </button>
-              );
-            })}
-          </div>
+                <button
+                  type="button"
+                  onClick={() => setCommandTarget('direct')}
+                  className={`min-h-[44px] px-3 rounded-xl border text-[13px] font-semibold flex items-center justify-center gap-1.5 transition active:scale-95 ${
+                    commandTarget === 'direct'
+                      ? 'bg-emerald-50 border-emerald-400 text-emerald-900 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
+                      : 'bg-slate-100 border-slate-200/80 text-slate-600 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
+                  }`}
+                >
+                  <Terminal className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">Type in {targetWindow.app}</span>
+                </button>
+              </div>
+            )}
 
-          {/* Transport Switcher */}
-          <div className="space-y-2 pt-1 border-t border-slate-200/70 dark:border-white/[0.06]">
-            <div className="text-[13px] font-semibold text-slate-600 dark:text-[#9ba3b4] px-1">
-              Transport Engine
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  if (liveRoute) {
-                    router.navigatePage({ ...liveRoute, transport: 'adaptive' });
-                  } else {
-                    router.closeSheet();
-                  }
+            <form onSubmit={handleLiveCommand} className="flex items-end gap-1.5">
+              <textarea
+                ref={commandTextareaRef}
+                rows={1}
+                value={command}
+                onChange={(e) => {
+                  setCommand(e.target.value);
+                  e.currentTarget.style.height = 'auto';
+                  e.currentTarget.style.height = `${Math.min(e.currentTarget.scrollHeight, 120)}px`;
                 }}
-                className={`min-h-[48px] px-3 py-2.5 rounded-2xl border text-[13px] font-semibold transition active:scale-95 ${
-                  transport === 'adaptive'
-                    ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
-                    : 'bg-slate-50 border-slate-200 text-slate-700 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
-                }`}
-              >
-                Adaptive HEVC/H.264
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (liveRoute) {
-                    router.navigatePage({ ...liveRoute, transport: 'vnc' });
-                  } else {
-                    router.closeSheet();
-                  }
-                }}
-                className={`min-h-[48px] px-3 py-2.5 rounded-2xl border text-[13px] font-semibold transition active:scale-95 ${
-                  transport === 'vnc'
-                    ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
-                    : 'bg-slate-50 border-slate-200 text-slate-700 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
-                }`}
-              >
-                Legacy VNC
-              </button>
-            </div>
-          </div>
-        </div>
-      </BottomSheet>
-
-      {/* VNC Password Bottom Sheet (replaces browser window.prompt) */}
-      <BottomSheet
-        open={showVncPasswordSheet}
-        onClose={() => {
-          if (liveRoute) {
-            router.navigatePage({ ...liveRoute, transport: 'adaptive' });
-          } else {
-            router.closeSheet();
-          }
-        }}
-        title="Screen Sharing Password"
-        subtitle="Enter your Mac VNC password or switch back to Adaptive Stream"
-      >
-        <form onSubmit={handleSubmitVncPassword} className="space-y-4">
-          <input
-            type="password"
-            value={vncPasswordInput}
-            onChange={(e) => setVncPasswordInput(e.target.value)}
-            placeholder="VNC Password"
-            className="w-full h-12 rounded-xl bg-slate-50 border border-slate-300 px-4 text-[16px] text-slate-950 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600 dark:bg-[#06080c] dark:border-white/[0.12] dark:text-white dark:placeholder:text-slate-500 dark:focus:border-emerald-500"
-            autoFocus
-          />
-          <div className="space-y-2.5">
-            <button
-              type="submit"
-              className="w-full h-12 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[15px]"
-            >
-              Connect VNC
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (liveRoute) {
-                  router.navigatePage({ ...liveRoute, transport: 'adaptive' });
-                } else {
-                  router.closeSheet();
+                enterKeyHint="enter"
+                placeholder={
+                  isStewardRunning
+                    ? 'Steer Steward mid-task…'
+                    : targetWindow && mode === 'window' && commandTarget === 'direct'
+                      ? `Type directly into ${targetWindow.app}…`
+                      : targetWindow && mode === 'window'
+                        ? `Ask Steward to act in ${targetWindow.app}…`
+                        : 'Tell Steward to act or show on screen…'
                 }
-              }}
-              className="w-full h-12 rounded-2xl bg-slate-100 active:bg-slate-200 text-slate-800 dark:bg-white/[0.07] dark:active:bg-white/[0.12] dark:text-slate-200 font-medium text-[15px]"
-            >
-              Use Adaptive Video Stream
-            </button>
-          </div>
-        </form>
-      </BottomSheet>
+                className="flex-1 min-h-[44px] max-h-[120px] rounded-2xl bg-slate-100 border border-slate-300/90 px-4 py-2.5 text-[16px] leading-snug text-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-emerald-600 dark:bg-[#161b24] dark:border-white/[0.1] dark:text-white dark:placeholder:text-slate-500 dark:focus:border-emerald-500 resize-none"
+              />
+
+              <VoiceMicButton
+                voice={voice}
+                enabled={voiceEnabled}
+                variant="bordered"
+                disabled={sending}
+              />
+
+              {isStewardRunning && !command.trim() && onStopRun ? (
+                <button
+                  type="button"
+                  onClick={() => void handleStopSteward()}
+                  disabled={stoppingRun}
+                  aria-label="Stop Steward"
+                  className="w-11 h-11 rounded-2xl bg-rose-600 active:bg-rose-700 text-white active:scale-95 disabled:opacity-40 flex items-center justify-center shrink-0 transition"
+                >
+                  {stoppingRun ? <Loader2 className="w-4 h-4 animate-spin" /> : <Square className="w-4 h-4 fill-current" />}
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={sending || voice.state === 'transcribing' || !command.trim()}
+                  aria-label={isStewardRunning ? 'Steer Steward' : 'Send live command'}
+                  className="w-11 h-11 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-35 flex items-center justify-center shrink-0 transition"
+                >
+                  {sending ? <Loader2 className="w-5 h-5 animate-spin" /> : <Send className="w-5 h-5" />}
+                </button>
+              )}
+            </form>
+          </>
+        )}
+      </div>
+
+      <LiveViewSheets
+        showPickerSheet={showPickerSheet}
+        showQualitySheet={showQualitySheet}
+        showVncPasswordSheet={showVncPasswordSheet}
+        mode={mode}
+        targetWindow={targetWindow}
+        windows={windows}
+        onSelectWindow={onSelectWindow}
+        onStatusNote={setStatusNote}
+        transport={transport}
+        qualityPref={qualityPref}
+        stats={stats}
+        liveRoute={liveRoute}
+        vncPasswordInput={vncPasswordInput}
+        onChangeVncPassword={setVncPasswordInput}
+        onSubmitVncPassword={handleSubmitVncPassword}
+      />
     </div>
   );
 };

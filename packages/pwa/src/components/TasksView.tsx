@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Check,
   CheckCircle2,
   ChevronRight,
   Clock,
   ListChecks,
+  Loader2,
   MoreHorizontal,
   Pause,
   Play,
@@ -29,6 +31,7 @@ interface Props {
   onDiscussTask: (task: AgentTask) => void;
   onTasksChanged: (tasks: AgentTask[]) => void;
   onTaskUpdated: (task: AgentTask) => void;
+  onTaskDeleted?: (taskId: string) => void;
   onSchedulesChanged: (schedules: ScheduleItem[]) => void;
   onRecheckPending?: (req?: PendingRecheckRequest) => void;
   onNotify: (title: string, body: string) => void;
@@ -268,6 +271,94 @@ const AutonomousTaskRow = React.memo<{
   );
 });
 
+const StaleTaskCard = React.memo<{
+  task: AgentTask;
+  busy: boolean;
+  onSelect: (task: AgentTask) => void;
+  onComplete: (task: AgentTask) => void;
+  onResume: (task: AgentTask) => void;
+  onDelete: (task: AgentTask) => void;
+}>(({ task: t, busy, onSelect, onComplete, onResume, onDelete }) => {
+  const showLastSummary = Boolean(t.lastSummary && t.lastSummary !== t.staleNote);
+  return (
+    <div
+      data-task-card={t.shortId}
+      data-task-id={t.id}
+      data-task-status={t.status}
+      data-task-progress={t.progress}
+      className="rounded-[18px] bg-white border border-amber-300/75 dark:bg-[#12151c] dark:border-amber-500/28 p-4 space-y-3 transition"
+    >
+      <button
+        type="button"
+        onClick={() => onSelect(t)}
+        className="w-full text-left space-y-1.5 active:opacity-80 transition"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 flex-wrap text-[12px] min-w-0">
+            <span className="font-semibold text-slate-400 dark:text-[#687182] tabular-nums">{t.shortId}</span>
+            <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-amber-100/90 text-amber-800 dark:bg-amber-500/18 dark:text-amber-300 font-semibold text-[11.5px]">
+              Stale
+            </span>
+            <span className="text-slate-500 dark:text-[#9ba3b4] tabular-nums">
+              {t.progress}%{t.windowApp ? ` · ${t.windowApp}` : ''}
+            </span>
+          </div>
+          <ChevronRight className="w-4 h-4 text-slate-300 dark:text-[#4b5365] shrink-0" />
+        </div>
+
+        <div className="text-[15.5px] font-semibold text-slate-950 dark:text-[#f4f6fa] leading-snug">
+          {t.title}
+        </div>
+
+        <div className="text-[13px] font-medium text-amber-800 dark:text-amber-300/90 leading-snug">
+          {t.staleNote || 'No recent activity — moved out of Active'}
+        </div>
+
+        {showLastSummary && (
+          <div className="text-[12.5px] text-slate-500 dark:text-[#9ba3b4] line-clamp-2 leading-snug">
+            Last state: {t.lastSummary}
+          </div>
+        )}
+      </button>
+
+      <div className="grid grid-cols-3 gap-2 pt-0.5">
+        <button
+          type="button"
+          disabled={busy}
+          data-stale-action="complete"
+          onClick={() => onComplete(t)}
+          className="h-11 px-2 rounded-xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[13px] flex items-center justify-center gap-1 disabled:opacity-50 transition active:scale-[0.98]"
+        >
+          {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+          <span className="truncate">Complete</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={busy}
+          data-stale-action="resume"
+          onClick={() => onResume(t)}
+          className="h-11 px-2 rounded-xl bg-[#f5f6f8] border border-slate-200/80 active:bg-slate-200 text-slate-900 dark:bg-[#181c26] dark:border-white/[0.08] dark:active:bg-[#222836] dark:text-[#f4f6fa] font-semibold text-[13px] flex items-center justify-center gap-1 disabled:opacity-50 transition active:scale-[0.98]"
+        >
+          <Play className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <span className="truncate">Resume</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={busy}
+          data-stale-action="delete"
+          onClick={() => onDelete(t)}
+          className="h-11 px-2 rounded-xl bg-rose-50 active:bg-rose-100 text-rose-700 dark:bg-rose-500/12 dark:active:bg-rose-500/20 dark:text-rose-300 font-semibold text-[13px] flex items-center justify-center gap-1 disabled:opacity-50 transition active:scale-[0.98]"
+        >
+          <Trash2 className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">Delete</span>
+        </button>
+      </div>
+    </div>
+  );
+});
+
 const DoneTaskRow = React.memo<{
   task: AgentTask;
   onSelect: (task: AgentTask) => void;
@@ -320,6 +411,7 @@ export const TasksView: React.FC<Props> = ({
   onSelectTask,
   onTasksChanged,
   onTaskUpdated,
+  onTaskDeleted,
   onSchedulesChanged,
   onRecheckPending,
   onNotify,
@@ -331,6 +423,7 @@ export const TasksView: React.FC<Props> = ({
   const showReminderSheet = route.sheet?.kind === 'new-reminder';
   const scheduleSheetId = route.sheet?.kind === 'schedule-actions' ? route.sheet.scheduleId ?? null : null;
   const deleteScheduleId = route.sheet?.kind === 'delete-schedule' ? route.sheet.scheduleId ?? null : null;
+  const deleteTaskId = route.sheet?.kind === 'delete-task' ? route.sheet.taskId ?? null : null;
   const promptTaskId = route.sheet?.kind === 'prompt-actions' ? route.sheet.promptTaskId ?? null : null;
 
   const activeScheduleSheet = useMemo(
@@ -341,11 +434,16 @@ export const TasksView: React.FC<Props> = ({
     () => (deleteScheduleId ? schedules.find((s) => s.id === deleteScheduleId) ?? null : null),
     [deleteScheduleId, schedules],
   );
+  const confirmDeleteTask = useMemo(
+    () => (deleteTaskId ? tasks.find((t) => t.id === deleteTaskId) ?? null : null),
+    [deleteTaskId, tasks],
+  );
   const promptActionTask = useMemo(
     () => (promptTaskId ? tasks.find((t) => t.id === promptTaskId) ?? null : null),
     [promptTaskId, tasks],
   );
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [cleaningUp, setCleaningUp] = useState(false);
 
   // Clean up stale sheet deep links if target item no longer exists after snapshot loads
   useEffect(() => {
@@ -353,6 +451,7 @@ export const TasksView: React.FC<Props> = ({
     if (
       (scheduleSheetId && !activeScheduleSheet) ||
       (deleteScheduleId && !confirmDeleteSched) ||
+      (deleteTaskId && !confirmDeleteTask) ||
       (promptTaskId && !promptActionTask)
     ) {
       router.closeSheet({ replace: true });
@@ -363,6 +462,8 @@ export const TasksView: React.FC<Props> = ({
     activeScheduleSheet,
     deleteScheduleId,
     confirmDeleteSched,
+    deleteTaskId,
+    confirmDeleteTask,
     promptTaskId,
     promptActionTask,
     router,
@@ -405,22 +506,36 @@ export const TasksView: React.FC<Props> = ({
   }, [tasks]);
 
   const activeTasks = useMemo(
-    () => sortedTasks.filter((t) => t.status !== 'completed' && t.status !== 'failed'),
+    () =>
+      sortedTasks.filter(
+        (t) => t.status !== 'completed' && t.status !== 'failed' && t.status !== 'stale',
+      ),
+    [sortedTasks],
+  );
+  const staleTasks = useMemo(
+    () =>
+      sortedTasks
+        .filter((t) => t.status === 'stale')
+        .sort(
+          (a, b) =>
+            new Date(b.staleAt ?? b.updatedAt).getTime() -
+            new Date(a.staleAt ?? a.updatedAt).getTime(),
+        ),
     [sortedTasks],
   );
   const needsYouTasks = useMemo(
     () => activeTasks.filter((t) => t.status === 'waiting_user' || t.status === 'blocked'),
     [activeTasks],
   );
-  const needsYouTaskIdsKey = useMemo(
-    () => needsYouTasks.map((t) => t.id).join(','),
-    [needsYouTasks],
+  const recheckTaskIdsKey = useMemo(
+    () => activeTasks.map((t) => t.id).join(','),
+    [activeTasks],
   );
 
   useEffect(() => {
-    if (!onRecheckPending || !needsYouTaskIdsKey) return;
-    onRecheckPending({ scope: 'tasks', taskIds: needsYouTaskIdsKey.split(',') });
-  }, [onRecheckPending, needsYouTaskIdsKey]);
+    if (!onRecheckPending || !recheckTaskIdsKey) return;
+    onRecheckPending({ scope: 'tasks', taskIds: recheckTaskIdsKey.split(',') });
+  }, [onRecheckPending, recheckTaskIdsKey]);
   const autonomousTasks = useMemo(
     () => activeTasks.filter((t) => t.status !== 'waiting_user' && t.status !== 'blocked'),
     [activeTasks],
@@ -604,6 +719,75 @@ export const TasksView: React.FC<Props> = ({
     }
   };
 
+  const handleCompleteStaleTask = useCallback(async (task: AgentTask) => {
+    setBusyId(task.id);
+    try {
+      const updated = await api.completeTask(task.id, 'Marked complete by user');
+      onTaskUpdated(updated);
+      onNotify('Task Completed', `Marked "${task.title}" complete`);
+    } catch (err) {
+      onNotify('Error', err instanceof Error ? err.message : 'Could not complete task');
+    } finally {
+      setBusyId(null);
+    }
+  }, [onTaskUpdated, onNotify]);
+
+  const handleResumeStaleTask = useCallback(async (task: AgentTask) => {
+    setBusyId(task.id);
+    try {
+      const updated = await api.resumeTask(task.id, false);
+      onTaskUpdated(updated);
+      onNotify('Task Resumed', `Moved "${task.title}" back to Active`);
+    } catch (err) {
+      onNotify('Error', err instanceof Error ? err.message : 'Could not resume task');
+    } finally {
+      setBusyId(null);
+    }
+  }, [onTaskUpdated, onNotify]);
+
+  const handleRequestDeleteTask = useCallback((task: AgentTask) => {
+    router.openSheet({ kind: 'delete-task', taskId: task.id });
+  }, [router]);
+
+  const handleDeleteTaskConfirmed = async () => {
+    if (!confirmDeleteTask) return;
+    setBusyId(confirmDeleteTask.id);
+    try {
+      await api.deleteTask(confirmDeleteTask.id);
+      if (onTaskDeleted) {
+        onTaskDeleted(confirmDeleteTask.id);
+      } else {
+        onTasksChanged(tasks.filter((t) => t.id !== confirmDeleteTask.id));
+      }
+      router.closeSheet();
+      onNotify('Task Deleted', `Removed "${confirmDeleteTask.title}"`);
+    } catch (err) {
+      onNotify('Delete Failed', err instanceof Error ? err.message : 'Could not delete task');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRunCleanup = async () => {
+    if (cleaningUp) return;
+    setCleaningUp(true);
+    try {
+      const res = await api.cleanupTasks({ force: true, refreshWindows: true });
+      onTasksChanged(res.tasks);
+      const parts: string[] = [];
+      if (res.completed.length > 0) parts.push(`${res.completed.length} auto-completed`);
+      if (res.markedStale.length > 0) parts.push(`${res.markedStale.length} moved to Stale`);
+      onNotify(
+        'Cleanup Complete',
+        parts.length > 0 ? parts.join(' · ') : 'All active tasks look current.',
+      );
+    } catch (err) {
+      onNotify('Cleanup Failed', err instanceof Error ? err.message : 'Could not check stale tasks');
+    } finally {
+      setCleaningUp(false);
+    }
+  };
+
   const handleDeleteScheduleConfirmed = async () => {
     if (!confirmDeleteSched) return;
     setBusyId(confirmDeleteSched.id);
@@ -639,13 +823,14 @@ export const TasksView: React.FC<Props> = ({
         <div
           role="tablist"
           aria-label="Task views"
-          className="grid grid-cols-3 gap-1 p-1 rounded-[14px] bg-[#e8ecf1] dark:bg-[#151922]"
+          className="grid grid-cols-4 gap-1 p-1 rounded-[14px] bg-[#e8ecf1] dark:bg-[#151922]"
         >
           {(
             [
-              { id: 'active' as TaskTab, label: 'Active', count: activeTasks.length },
-              { id: 'schedule' as TaskTab, label: 'Schedule', count: upcomingChecks.length },
-              { id: 'done' as TaskTab, label: 'Done', count: doneTasks.length },
+              { id: 'active' as TaskTab, label: 'Active', count: activeTasks.length, tone: 'neutral' as const },
+              { id: 'stale' as TaskTab, label: 'Stale', count: staleTasks.length, tone: 'amber' as const },
+              { id: 'schedule' as TaskTab, label: 'Schedule', count: upcomingChecks.length, tone: 'neutral' as const },
+              { id: 'done' as TaskTab, label: 'Done', count: doneTasks.length, tone: 'neutral' as const },
             ] as const
           ).map((item) => {
             const active = segment === item.id;
@@ -655,16 +840,25 @@ export const TasksView: React.FC<Props> = ({
                 type="button"
                 role="tab"
                 aria-selected={active}
+                data-tasks-tab={item.id}
                 onClick={() => router.navigatePage({ kind: 'tasks', segment: item.id })}
-                className={`min-h-[40px] rounded-[10px] text-[13px] font-semibold flex items-center justify-center gap-1.5 transition ${
+                className={`min-h-[44px] px-1 rounded-[10px] text-[12.5px] font-semibold flex items-center justify-center gap-1 transition min-w-0 ${
                   active
                     ? 'bg-white text-slate-950 shadow-xs dark:bg-[#232938] dark:text-[#f4f6fa] dark:shadow-none'
                     : 'text-slate-600 dark:text-[#9ba3b4]'
                 }`}
               >
-                <span>{item.label}</span>
+                <span className="truncate">{item.label}</span>
                 {item.count > 0 && (
-                  <span className="text-[12px] opacity-70 tabular-nums">{item.count}</span>
+                  <span
+                    className={`text-[11.5px] tabular-nums shrink-0 ${
+                      item.tone === 'amber' && !active
+                        ? 'text-amber-700 dark:text-amber-400 font-bold'
+                        : 'opacity-70'
+                    }`}
+                  >
+                    {item.count}
+                  </span>
                 )}
               </button>
             );
@@ -732,7 +926,74 @@ export const TasksView: React.FC<Props> = ({
                 )}
               </>
             )}
+
+            {staleTasks.length > 0 && (
+              <button
+                type="button"
+                data-stale-banner
+                onClick={() => router.navigatePage({ kind: 'tasks', segment: 'stale' })}
+                className="w-full min-h-[52px] rounded-[18px] bg-amber-50/85 border border-amber-300/75 dark:bg-amber-500/[0.08] dark:border-amber-500/25 px-4 py-3 flex items-center justify-between gap-3 text-left active:scale-[0.99] transition"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Archive className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-[13.5px] font-semibold text-amber-950 dark:text-amber-200 truncate">
+                      {staleTasks.length} stale {staleTasks.length === 1 ? 'task' : 'tasks'} moved out of Active
+                    </div>
+                    <div className="text-[12px] text-amber-800/80 dark:text-amber-300/80 truncate">
+                      Tap to complete, resume, or delete
+                    </div>
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 text-amber-700/70 dark:text-amber-400/70 shrink-0" />
+              </button>
+            )}
           </>
+        )}
+
+        {/* Stale / Abandoned Tasks Tab */}
+        {segment === 'stale' && (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="text-[13px] font-semibold text-slate-500 dark:text-[#9ba3b4]">
+                Stale &amp; Abandoned{staleTasks.length > 0 ? ` · ${staleTasks.length}` : ''}
+              </div>
+              <button
+                type="button"
+                disabled={cleaningUp}
+                onClick={() => void handleRunCleanup()}
+                className="min-h-[44px] -my-2 px-3 rounded-xl text-[12.5px] font-semibold text-emerald-700 dark:text-emerald-400 active:bg-slate-200/70 dark:active:bg-white/[0.06] inline-flex items-center gap-1.5 disabled:opacity-50 transition"
+              >
+                {cleaningUp ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                <span>Check Now</span>
+              </button>
+            </div>
+
+            {staleTasks.length === 0 ? (
+              <div className="rounded-[18px] bg-white border border-slate-200/70 dark:bg-[#12151c] dark:border-white/[0.07] p-6 text-center space-y-1.5">
+                <div className="text-[15px] font-semibold text-slate-900 dark:text-white">
+                  No stale tasks
+                </div>
+                <p className="text-[13px] text-slate-500 dark:text-[#9ba3b4] leading-relaxed">
+                  Old tasks with paused schedules, closed windows, or stalled progress move here automatically unless verified complete.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {staleTasks.map((t) => (
+                  <StaleTaskCard
+                    key={t.id}
+                    task={t}
+                    busy={busyId === t.id}
+                    onSelect={onSelectTask}
+                    onComplete={(task) => void handleCompleteStaleTask(task)}
+                    onResume={(task) => void handleResumeStaleTask(task)}
+                    onDelete={handleRequestDeleteTask}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
         )}
 
         {/* Unified Schedule Tab */}
@@ -1157,6 +1418,17 @@ export const TasksView: React.FC<Props> = ({
           </div>
         )}
       </BottomSheet>
+
+      <ConfirmSheet
+        open={Boolean(confirmDeleteTask)}
+        onClose={() => router.closeSheet()}
+        onConfirm={() => void handleDeleteTaskConfirmed()}
+        title={confirmDeleteTask ? `Delete "${confirmDeleteTask.title}"?` : 'Delete Task?'}
+        description="This permanently removes the task and its activity log."
+        confirmLabel="Delete Task"
+        destructive
+        busy={Boolean(busyId)}
+      />
 
       <ConfirmSheet
         open={Boolean(confirmDeleteSched)}

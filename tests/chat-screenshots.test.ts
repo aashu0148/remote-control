@@ -93,8 +93,10 @@ describe('On-demand / Necessary-Only Chat Screenshots & Mobile Bandwidth Compres
         await fs.writeFile(outPath, Buffer.from('RIFF....WEBP', 'utf8'));
         return outPath;
       }
-      if (action === 'open-app') return JSON.stringify({ opened: true });
-      if (action === 'list-windows') return JSON.stringify([]);
+      if (action === 'open-app') return JSON.stringify({ ok: true, opened: true, pid: 321, windowId: 'mac-303' });
+      if (action === 'list-windows') return JSON.stringify([{
+        app: 'Calculator', title: 'Calculator', id: 'mac-303', pid: 321, x: 0, y: 0, width: 380, height: 520,
+      }]);
       return '{}';
     });
 

@@ -2,7 +2,7 @@ import React, { createContext, useContext, useSyncExternalStore } from 'react';
 import type { HostDrilldown } from './components/SystemPanel';
 
 export type PrimaryTab = 'now' | 'tasks' | 'chat' | 'host';
-export type TasksSegment = 'active' | 'schedule' | 'done';
+export type TasksSegment = 'active' | 'stale' | 'schedule' | 'done';
 export type TaskWorkspaceTab = 'thread' | 'plan';
 export type AuditActorFilter = 'all' | 'agent' | 'phone';
 export type SkillsMemorySection = null | 'working' | 'projects' | 'review';
@@ -31,6 +31,7 @@ export type SheetKind =
   | 'close-window'
   | 'live-target'
   | 'live-quality'
+  | 'live-speed'
   | 'vnc-password'
   | 'rollback-review'
   | 'delete-passkey'
@@ -60,6 +61,7 @@ export type PageRoute =
 export interface SheetState {
   kind: SheetKind;
   promptTaskId?: string;
+  taskId?: string;
   scheduleId?: string;
   traceId?: string;
   traceMsgId?: string;
@@ -118,6 +120,7 @@ const VALID_SHEETS = new Set<SheetKind>([
   'close-window',
   'live-target',
   'live-quality',
+  'live-speed',
   'vnc-password',
   'rollback-review',
   'delete-passkey',
@@ -140,7 +143,7 @@ function safeDecode(segment: string): string {
 }
 
 function parseTasksSegment(value: string | null): TasksSegment {
-  if (value === 'schedule' || value === 'done') return value;
+  if (value === 'stale' || value === 'schedule' || value === 'done') return value;
   return 'active';
 }
 
@@ -179,6 +182,11 @@ function parseSheet(params: URLSearchParams, page: PageRoute): SheetState | null
       const promptTaskId = nonEmpty(params.get('promptTask')) ?? undefined;
       if (page.kind !== 'task' && !promptTaskId) return null;
       return promptTaskId ? { kind, promptTaskId } : { kind };
+    }
+    case 'delete-task': {
+      const taskId = nonEmpty(params.get('taskId')) ?? undefined;
+      if (page.kind !== 'task' && !taskId) return null;
+      return taskId ? { kind, taskId } : { kind };
     }
     case 'schedule-actions':
     case 'delete-schedule': {
@@ -329,6 +337,7 @@ export function serializeRoute(route: AppRoute): string {
   if (route.sheet) {
     params.set('sheet', route.sheet.kind);
     if (route.sheet.promptTaskId) params.set('promptTask', route.sheet.promptTaskId);
+    if (route.sheet.taskId) params.set('taskId', route.sheet.taskId);
     if (route.sheet.scheduleId) params.set('scheduleId', route.sheet.scheduleId);
     if (route.sheet.traceId) params.set('traceId', route.sheet.traceId);
     if (route.sheet.traceMsgId) params.set('traceMsg', route.sheet.traceMsgId);

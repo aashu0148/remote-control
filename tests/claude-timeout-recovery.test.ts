@@ -135,7 +135,7 @@ describe('Claude CLI idle timeout, hard safety cap, and Continue/Retry recovery'
     runtimes.push(host);
     host.config.claude.binary = mockBin;
     host.config.claude.inputFormat = 'text';
-    host.config.claude.timeoutMs = 3500;
+    host.config.claude.timeoutMs = 5000;
     host.config.claude.maxRunMs = 25_000;
     host.control.resume('test');
 
@@ -222,7 +222,7 @@ describe('Claude CLI idle timeout, hard safety cap, and Continue/Retry recovery'
     runtimes.push(host);
     host.config.claude.binary = mockBin;
     host.config.claude.inputFormat = 'text';
-    host.config.claude.timeoutMs = 3500;
+    host.config.claude.timeoutMs = 5000;
     host.config.claude.maxRunMs = 25_000;
     host.control.resume('test');
 

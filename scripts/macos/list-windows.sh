@@ -19,7 +19,15 @@ for (const proc of se.applicationProcesses.whose({ backgroundOnly: false })()) {
     try {
       const pos = w.position();
       const size = w.size();
-      if (size[0] >= 80 && size[1] >= 60) {
+      let minimized = false;
+      try { minimized = Boolean(w.attributes.byName("AXMinimized").value()); } catch (e) {}
+      let docPath = null;
+      try {
+        const rawDoc = String(w.attributes.byName("AXDocument").value() || "");
+        if (rawDoc.startsWith("file://")) docPath = decodeURIComponent(rawDoc.replace(/^file:\/\//, ""));
+        else if (rawDoc.startsWith("/")) docPath = rawDoc;
+      } catch (e) {}
+      if (minimized || (size[0] >= 80 && size[1] >= 60)) {
         out.push({
           id: `mac-ax-${pid}-${idx}`,
           app: appName,
@@ -27,7 +35,10 @@ for (const proc of se.applicationProcesses.whose({ backgroundOnly: false })()) {
           pid,
           title: w.name() || appName,
           x: pos[0], y: pos[1], width: size[0], height: size[1],
-          focused
+          focused: focused && idx === 0 && !minimized,
+          onCurrentSpace: !minimized,
+          minimized,
+          documentPath: docPath
         });
       }
     } catch (e) {}

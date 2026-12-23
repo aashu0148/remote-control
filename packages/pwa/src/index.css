@@ -347,3 +347,26 @@ select {
 .dark .steward-md hr {
   border-top-color: rgba(255, 255, 255, 0.08);
 }
+
+/* Shared chat mark and live input meter. */
+.steward-orb {
+  border-radius: 50%;
+  background:
+    radial-gradient(ellipse at 32% 23%, #effffb 0%, transparent 34%),
+    radial-gradient(ellipse at 72% 84%, #6ee7b7 0%, transparent 45%),
+    radial-gradient(ellipse at 78% 32%, #2dd4bf 0%, transparent 56%),
+    linear-gradient(150deg, #99f6e4 8%, #059669 56%, #115e59 86%);
+  box-shadow: inset 0 0 0 1px #ffffff45, 0 0 0 0.45rem #10b9810d, 0 0 0 1rem #10b98108;
+}
+
+.steward-orb[data-muted="true"] {
+  filter: saturate(0.15);
+  opacity: 0.65;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .steward-orb {
+    transform: scale(calc(1 + var(--level, 0) * 0.14));
+    transition: transform 120ms ease-out;
+  }
+}

@@ -39,7 +39,7 @@ export interface PendingRecheckResolution {
   kind: 'task' | 'confirmation' | 'prompt';
   id: string;
   channel?: string;
-  action: 'completed' | 'resumed' | 'answered' | 'expired';
+  action: 'completed' | 'resumed' | 'stale' | 'answered' | 'expired';
   note: string;
   reason: string;
 }
@@ -273,23 +273,33 @@ function extractKeywords(text: string): string[] {
   );
 }
 
-function commitsMatchTaskKeywords(
+const NON_COMPLETION_COMMIT_RE = /\b(?:wip|work\s+in\s+progress|draft|partial|todo|tmp|temp|revert(?:ed|ing)?|broken|checkpoint|savepoint)\b/i;
+
+export function findMatchingCompletionCommit(
   commits: Array<{ sha: string; subject: string }>,
   referenceText: string,
-): boolean {
-  if (commits.length === 0) return false;
+): { sha: string; subject: string } | null {
+  if (commits.length === 0) return null;
   const keywords = extractKeywords(referenceText);
-  if (keywords.length === 0) return false;
+  if (keywords.length === 0) return null;
   const threshold = keywords.length >= 2 ? 2 : 1;
   for (const c of commits) {
+    if (NON_COMPLETION_COMMIT_RE.test(c.subject)) continue;
     const lower = c.subject.toLowerCase();
     let hits = 0;
     for (const kw of keywords) {
       if (lower.includes(kw)) hits += 1;
     }
-    if (hits >= threshold) return true;
+    if (hits >= threshold) return c;
   }
-  return false;
+  return null;
+}
+
+function commitsMatchTaskKeywords(
+  commits: Array<{ sha: string; subject: string }>,
+  referenceText: string,
+): boolean {
+  return Boolean(findMatchingCompletionCommit(commits, referenceText));
 }
 
 async function execGit(cwd: string, args: string[]): Promise<string | null> {
@@ -829,7 +839,20 @@ export class PendingRecheckEngine {
       gitSnap = await inspectGitRepo(repoDir, askedAt, gitIntent.mentionedPaths);
     }
 
-    if (isGitIntent(gitIntent) && gitSnap) {
+    const pendingQuestionTextForGuard = [
+      freshTask.pendingQuestion?.question,
+      freshTask.pendingQuestion?.context,
+      freshTask.currentBlocker,
+      freshTask.lastSummary,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    const isChatBindingPrompt =
+      /\b(?:which\s+chat|bind(?:ing)?\s+(?:a\s+)?chat|no\s+bound\s+chat|unbound\s+chat|shared\s+.*window)\b/i.test(
+        pendingQuestionTextForGuard,
+      );
+
+    if (!isChatBindingPrompt && isGitIntent(gitIntent) && gitSnap) {
       let satisfied = false;
       let note = 'Done by you';
       let detail = '';
@@ -888,17 +911,38 @@ export class PendingRecheckEngine {
         liveOutput?.chatTitle ?? liveOutput?.conversation?.chatTitle ?? freshWin.activeChatTitle,
       );
       const isCrossWorkspace = Boolean(liveOutput?.workspaceMismatch || freshWin.workspaceMismatch);
+      const sharedWindowSiblings = this.deps.tasks
+        .list()
+        .filter(
+          (t) =>
+            t.id !== freshTask.id &&
+            t.windowId === freshWin.id &&
+            t.status !== 'completed' &&
+            t.status !== 'failed' &&
+            t.status !== 'stale',
+        );
+      const isUnboundOnSharedWindow =
+        !freshTask.chatTitle && isIdeQuickActionKind(freshWin.agentKind) && sharedWindowSiblings.length > 0;
+      const pendingQuestionText = pendingQuestionTextForGuard;
       const isChatMismatch = Boolean(
-        freshTask.chatTitle &&
-          ((observedChat && !chatTitlesMatch(freshTask.chatTitle, observedChat)) ||
-            (!observedChat && isIdeQuickActionKind(freshWin.agentKind))),
+        isUnboundOnSharedWindow ||
+          isChatBindingPrompt ||
+          (freshTask.chatTitle &&
+            ((observedChat && !chatTitlesMatch(freshTask.chatTitle, observedChat)) ||
+              (!observedChat && isIdeQuickActionKind(freshWin.agentKind)))),
       );
 
-      // Never auto-resolve a task using a cross-workspace conversation or a different chat on screen!
+      // Never auto-resolve a task using a cross-workspace conversation, an unbound shared window,
+      // a chat-binding disambiguation question, or a different chat on screen!
       const liveStatus = isCrossWorkspace || isChatMismatch ? null : (liveOutput?.status ?? freshWin.status);
 
       // 3a. Bound coding agent window is actively working again -> user unblocked/answered it directly!
-      if (liveStatus === 'working') {
+      // Only fire when the pending item was actually blocked/waiting on this window (not an unrelated question)
+      // and we observed a real working state (not an initial discovery artifact).
+      const wasWindowWaitingOrBlockedForWorking =
+        freshTask.status === 'blocked' ||
+        isWindowWaitingPromptText(pendingQuestionText, freshWin.app);
+      if (liveStatus === 'working' && wasWindowWaitingOrBlockedForWorking) {
         const note = `Done by you — ${freshWin.app} is working again`;
         const detail = `Live check saw ${freshWin.app} actively running (${liveOutput?.oneLineStatus || freshWin.oneLineStatus || 'working'}).`;
         const updated = await this.deps.tasks.autoResolvePendingTask(freshTask.id, {
@@ -1123,13 +1167,16 @@ export class PendingRecheckEngine {
         linkedTask &&
         (linkedTask.status === 'completed' ||
           linkedTask.status === 'failed' ||
+          linkedTask.status === 'stale' ||
           (linkedTask.status === 'active' && !linkedTask.pendingQuestion))
       ) {
         const note = linkedTask.lastSummary?.startsWith('Done by you')
           ? linkedTask.lastSummary
           : linkedTask.status === 'completed'
             ? 'Done by you'
-            : 'Already handled';
+            : linkedTask.status === 'stale'
+              ? 'Moved to stale'
+              : 'Already handled';
         const patched = this.deps.agent.markInteractivePromptAnswered(msg.id, { customAnswer: note });
         if (patched) {
           outMessages.push(patched);
@@ -1299,12 +1346,24 @@ export class PendingRecheckEngine {
       }
     }
 
-    // Refresh window inventory once if we have tasks or attention windows to inspect
-    const hasPendingWork =
+    const sweepCandidateTasks = includeTasks
+      ? allTasks.filter(
+          (t) =>
+            (t.status === 'active' ||
+              t.status === 'paused' ||
+              t.status === 'waiting_user' ||
+              t.status === 'blocked') &&
+            (!taskFilter || taskFilter.has(t.id)),
+        )
+      : [];
+
+    // Refresh window inventory once if we have pending items or an explicit forced task sweep
+    const shouldRefreshWindows =
       pendingTasks.length > 0 ||
       pendingConfirmations.length > 0 ||
-      channelSet.size > 0;
-    if (hasPendingWork) {
+      channelSet.size > 0 ||
+      (force && sweepCandidateTasks.length > 0);
+    if (shouldRefreshWindows) {
       await this.ensureFreshWindows(force);
     }
 
@@ -1347,6 +1406,37 @@ export class PendingRecheckEngine {
         this.evaluatePendingTask(task, updatedTasks, updatedMessages),
       );
     });
+
+    // 1b. Sweep stale / abandoned / idle-completed tasks (active, paused, blocked, waiting_user)
+    if (includeTasks && sweepCandidateTasks.length > 0) {
+      const sweepKey = taskFilter
+        ? `tasks:stale_sweep:${Array.from(taskFilter).sort().join(',')}`
+        : 'tasks:stale_sweep';
+      await runGated(sweepKey, async () => {
+        const sweepRes = await this.deps.tasks.sweepStaleTasks({
+          force,
+          taskIds: taskFilter ? Array.from(taskFilter) : undefined,
+        });
+        const seenIds = new Set(updatedTasks.map((t) => t.id));
+        for (const outcome of sweepRes.outcomes) {
+          if (!seenIds.has(outcome.task.id)) {
+            updatedTasks.push(outcome.task);
+            seenIds.add(outcome.task.id);
+          }
+          if (outcome.action === 'completed' || outcome.action === 'marked_stale') {
+            updatedMessages.push(...this.markTaskThreadPromptsAnswered(outcome.task.id, outcome.note));
+            resolved.push({
+              kind: 'task',
+              id: outcome.task.id,
+              action: outcome.action === 'completed' ? 'completed' : 'stale',
+              note: outcome.note,
+              reason: outcome.reason,
+            });
+          }
+        }
+        return null;
+      });
+    }
 
     // 2. Recheck pending confirmations
     await runWithConcurrency(pendingConfirmations, MAX_CONCURRENT_CHECKS, async (conf) => {

@@ -11,6 +11,7 @@ export interface ProjectSummary {
   projectPath: string;
   projectName: string;
   gitBranch?: string;
+  gitDirtyCount?: number;
   rootEntries: string[];
 }
 
@@ -131,31 +132,80 @@ export async function readRootEntriesFast(projectPath: string, limit = 18): Prom
   }
 }
 
+export async function readGitDirtyCountFast(projectPath: string): Promise<number | undefined> {
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', projectPath, 'status', '--porcelain'], {
+      timeout: 650,
+      maxBuffer: 512 * 1024,
+    });
+    const lines = stdout.split('\n').filter((l) => l.trim().length > 0);
+    return lines.length;
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveCodeWorkspaceFolder(filePath: string): Promise<string> {
+  if (!filePath.endsWith('.code-workspace')) return filePath;
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as { folders?: Array<{ path?: string }> };
+    const first = parsed.folders?.[0]?.path;
+    if (typeof first === 'string' && first.trim()) {
+      return path.resolve(path.dirname(filePath), first.trim());
+    }
+  } catch {
+    // fall back to workspace file's directory
+  }
+  return path.dirname(filePath);
+}
+
+const GENERIC_SUBSTRING_STOPWORDS = new Set([
+  'app', 'api', 'web', 'log', 'doc', 'docs', 'bot', 'dev', 'cli', 'test', 'tests',
+  'code', 'chat', 'src', 'lib', 'bin', 'run', 'new', 'main', 'home', 'work', 'data',
+]);
+
+const DEV_PREVIEW_NON_AGENT_RE = /\b(?:godot|blender|xcode|simulator|unity|unreal|electron|figma)\b/i;
+
 export async function findNearestProjectRoot(candidatePath: string, allowedRoots: string[] = []): Promise<string | null> {
   let cur = path.resolve(candidatePath);
+  let directory = false;
   try {
     const st = await fs.stat(cur);
+    directory = st.isDirectory();
     if (st.isFile()) cur = path.dirname(cur);
   } catch {
     return null;
   }
 
   const home = os.homedir();
-  for (let depth = 0; depth < 6; depth++) {
+  let firstNonGitRoot: string | null = null;
+  for (let depth = 0; depth < 8; depth++) {
     if (!isMeaningfulProjectDir(cur, allowedRoots)) break;
-    for (const marker of ['.git', 'package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod']) {
-      try {
-        await fs.access(path.join(cur, marker));
-        return cur;
-      } catch {
-        // continue
+    // Prefer enclosing .git root over inner monorepo package.json/Cargo.toml manifests
+    try {
+      await fs.access(path.join(cur, '.git'));
+      return cur;
+    } catch {
+      // keep walking upward for .git
+    }
+    if (!firstNonGitRoot) {
+      for (const marker of ['package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod']) {
+        try {
+          await fs.access(path.join(cur, marker));
+          firstNonGitRoot = cur;
+          break;
+        } catch {
+          // continue
+        }
       }
     }
     const parent = path.dirname(cur);
     if (parent === cur || parent === home || parent === '/') break;
     cur = parent;
   }
-  return isMeaningfulProjectDir(candidatePath, allowedRoots) ? path.resolve(candidatePath) : null;
+  if (firstNonGitRoot) return firstNonGitRoot;
+  return directory && isMeaningfulProjectDir(candidatePath, allowedRoots) ? path.resolve(candidatePath) : null;
 }
 
 /**
@@ -166,7 +216,8 @@ export class WindowContextEnricher {
   private readonly getProjectRoots: () => string[];
   private repoIndexCache: CachedEntry<string[]> | null = null;
   private ideStorageCache: CachedEntry<Map<string, string[]>> | null = null;
-  private procCwdCache: CachedEntry<Map<number, string[]>> | null = null;
+  private procCwdCache: { key: string; value: Map<number, string[]>; expiresAt: number } | null = null;
+  private tmuxCwdsCache: CachedEntry<string[]> | null = null;
   private readonly projectSummaryCache = new Map<string, CachedEntry<ProjectSummary>>();
 
   constructor(getProjectRoots: () => string[]) {
@@ -275,9 +326,11 @@ export class WindowContextEnricher {
           if (ow.workspaceIdentifier?.configURIPath) uris.push(ow.workspaceIdentifier.configURIPath);
         }
         const folders = map.get(c.appKey) ?? [];
+        const allowedRoots = this.getProjectRoots();
         for (const u of uris) {
-          const p = decodeFileUri(u);
-          if (p && isMeaningfulProjectDir(p) && !folders.includes(p)) {
+          const decoded = decodeFileUri(u);
+          const p = decoded ? await resolveCodeWorkspaceFolder(decoded) : null;
+          if (p && isMeaningfulProjectDir(p, allowedRoots) && !folders.includes(p)) {
             folders.push(p);
           }
         }
@@ -291,18 +344,45 @@ export class WindowContextEnricher {
     return map;
   }
 
+  private async getTmuxPaneCwds(): Promise<string[]> {
+    const now = Date.now();
+    if (this.tmuxCwdsCache && this.tmuxCwdsCache.expiresAt > now) {
+      return this.tmuxCwdsCache.value;
+    }
+    const allowedRoots = this.getProjectRoots();
+    const cwds: string[] = [];
+    try {
+      const { stdout } = await execFileAsync('tmux', ['list-panes', '-a', '-F', '#{pane_current_path}'], {
+        timeout: 1200,
+      });
+      for (const line of stdout.split('\n')) {
+        const dir = line.trim();
+        if (dir && isMeaningfulProjectDir(dir, allowedRoots) && !cwds.includes(dir)) {
+          cwds.push(dir);
+        }
+      }
+    } catch {
+      // tmux not installed or no running server
+    }
+    this.tmuxCwdsCache = { value: cwds, expiresAt: now + 15_000 };
+    return cwds;
+  }
+
   /**
    * Inspects child process working directories for open IDE / Conductor / Terminal PIDs.
-   * Uses a single batched `ps` + `lsof` call cached for 15s (zero overhead).
+   * Partitions lsof PID budgets per root PID (so Electron IDEs never starve Terminal PIDs)
+   * and keys the 15s cache by the sorted set of root PIDs.
    */
-  private async getProcessTreeCwds(rootPids: number[]): Promise<Map<number, string[]>> {
+  private async getProcessTreeCwds(rootPids: number[], terminalPids = new Set<number>()): Promise<Map<number, string[]>> {
+    const sortedKey = [...rootPids].sort((a, b) => a - b).join(',');
     const now = Date.now();
-    if (this.procCwdCache && this.procCwdCache.expiresAt > now) {
+    if (this.procCwdCache && this.procCwdCache.key === sortedKey && this.procCwdCache.expiresAt > now) {
       return this.procCwdCache.value;
     }
 
     const result = new Map<number, string[]>();
     if (rootPids.length === 0) return result;
+    const allowedRoots = this.getProjectRoots();
 
     try {
       const { stdout: psOut } = await execFileAsync('ps', ['-axo', 'pid=,ppid='], { timeout: 2500 });
@@ -318,13 +398,19 @@ export class WindowContextEnricher {
         childrenByParent.set(ppid, arr);
       }
 
-      // Collect descendants up to depth 4 for each root window PID
+      // Prioritize terminal PIDs first and cap per-root PID budget fairly so 1 Electron IDE cannot starve terminals
+      const orderedRoots = [...rootPids].sort((a, b) => {
+        const at = terminalPids.has(a) ? 0 : 1;
+        const bt = terminalPids.has(b) ? 0 : 1;
+        return at - bt || a - b;
+      });
+      const perRootCap = Math.max(12, Math.min(30, Math.floor(180 / Math.max(1, orderedRoots.length))));
       const pidToRoot = new Map<number, number>();
       const allPids: number[] = [];
-      for (const root of rootPids) {
+      for (const root of orderedRoots) {
         const queue: Array<{ pid: number; depth: number }> = [{ pid: root, depth: 0 }];
         const visited = new Set<number>();
-        while (queue.length > 0 && visited.size < 40) {
+        while (queue.length > 0 && visited.size < perRootCap) {
           const cur = queue.shift()!;
           if (visited.has(cur.pid)) continue;
           visited.add(cur.pid);
@@ -341,7 +427,7 @@ export class WindowContextEnricher {
       if (allPids.length > 0) {
         const { stdout: lsofOut } = await execFileAsync(
           'lsof',
-          ['-a', '-d', 'cwd', '-Fn', '-p', allPids.slice(0, 120).join(',')],
+          ['-a', '-d', 'cwd', '-Fn', '-p', allPids.slice(0, 180).join(',')],
           { timeout: 3000, maxBuffer: 2 * 1024 * 1024 },
         ).catch(() => ({ stdout: '' }));
 
@@ -352,7 +438,7 @@ export class WindowContextEnricher {
           } else if (line.startsWith('n') && curPid !== null) {
             const dir = line.slice(1).trim();
             const root = pidToRoot.get(curPid);
-            if (root !== undefined && dir && isMeaningfulProjectDir(dir)) {
+            if (root !== undefined && dir && isMeaningfulProjectDir(dir, allowedRoots)) {
               const list = result.get(root) ?? [];
               if (!list.includes(dir)) {
                 list.push(dir);
@@ -366,7 +452,7 @@ export class WindowContextEnricher {
       // lsof/ps unavailable in restricted environments
     }
 
-    this.procCwdCache = { value: result, expiresAt: now + 15_000 };
+    this.procCwdCache = { key: sortedKey, value: result, expiresAt: now + 15_000 };
     return result;
   }
 
@@ -382,13 +468,21 @@ export class WindowContextEnricher {
       readGitBranchFast(resolved),
       readRootEntriesFast(resolved, 18),
     ]);
+    const gitDirtyCount = gitBranch ? await readGitDirtyCountFast(resolved) : undefined;
     const summary: ProjectSummary = {
       projectPath: resolved,
       projectName: path.basename(resolved) || resolved,
       gitBranch,
+      gitDirtyCount,
       rootEntries,
     };
     this.projectSummaryCache.set(resolved, { value: summary, expiresAt: now + 15_000 });
+    // Evict stale entries if cache grows large
+    if (this.projectSummaryCache.size > 120) {
+      for (const [k, v] of this.projectSummaryCache.entries()) {
+        if (v.expiresAt <= now) this.projectSummaryCache.delete(k);
+      }
+    }
     return summary;
   }
 
@@ -402,8 +496,9 @@ export class WindowContextEnricher {
     // Exact basename match against any title segment (prefer rightmost workspace segment in VS Code / Antigravity)
     for (let i = segments.length - 1; i >= 0; i--) {
       const segLower = segments[i].toLowerCase().replace(/\s*\[.*\]$/, '').trim();
-      const exact = candidates.find((p) => path.basename(p).toLowerCase() === segLower);
-      if (exact) return exact;
+      const exact = candidates.filter(p => path.basename(p).toLowerCase() === segLower);
+      if (exact.length > 1) return null;
+      if (exact.length === 1) return exact[0];
     }
     return null;
   }
@@ -411,11 +506,15 @@ export class WindowContextEnricher {
   private matchTitleSubstring(title: string, candidates: string[]): string | null {
     if (!title || candidates.length === 0) return null;
     const titleLower = title.toLowerCase();
-    // Exact path/basename containment in title (longest repo basename wins to avoid partial collisions)
+    // Word-boundary containment in title (longest repo basename wins; skip generic short names like "app"/"api"/"log"/"code")
     const sorted = [...candidates].sort((a, b) => path.basename(b).length - path.basename(a).length);
     for (const p of sorted) {
       const base = path.basename(p).toLowerCase();
-      if (base.length >= 3 && titleLower.includes(base)) {
+      if (base.length < 4 || GENERIC_SUBSTRING_STOPWORDS.has(base)) continue;
+      const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const boundaryRe = new RegExp(`(?:^|[\\s\\-—–|/:()\\[\\]])${escaped}(?:$|[\\s\\-—–|/:()\\[\\]])`, 'i');
+      if (boundaryRe.test(titleLower)) {
+        if (candidates.some(other => other !== p && path.basename(other).toLowerCase() === base)) return null;
         return p;
       }
     }
@@ -427,8 +526,14 @@ export class WindowContextEnricher {
   }
 
   public async enrichWindows(windows: WindowEntry[]): Promise<WindowEntry[]> {
-    const agentPids = Array.from(
-      new Set(windows.filter((w) => w.isAgentApp && w.pid > 0).map((w) => w.pid)),
+    const isEnrichableWindow = (w: WindowEntry): boolean =>
+      w.isAgentApp || Boolean(w.documentPath) || DEV_PREVIEW_NON_AGENT_RE.test(w.app);
+
+    const terminalPids = new Set(
+      windows.filter((w) => w.agentKind === 'terminal' && w.pid > 0).map((w) => w.pid),
+    );
+    const targetPids = Array.from(
+      new Set(windows.filter((w) => isEnrichableWindow(w) && w.pid > 0).map((w) => w.pid)),
     );
     const pidWindowCount = new Map<number, number>();
     for (const w of windows) {
@@ -437,16 +542,18 @@ export class WindowContextEnricher {
       }
     }
 
-    const [repos, ideFolders, procCwds] = await Promise.all([
+    const [repos, ideFolders, procCwds, tmuxCwds] = await Promise.all([
       this.getDiscoveredRepos(),
       this.getIdeOpenedFolders(),
-      this.getProcessTreeCwds(agentPids),
+      this.getProcessTreeCwds(targetPids, terminalPids),
+      terminalPids.size > 0 ? this.getTmuxPaneCwds() : Promise.resolve([]),
     ]);
 
     const getIdeDirsForWindow = (win: WindowEntry): string[] => {
       const exactApp = win.app.trim().toLowerCase();
       if (ideFolders.has(exactApp)) return ideFolders.get(exactApp) ?? [];
       if (exactApp === 'visual studio code') return ideFolders.get('code') ?? [];
+      if (exactApp === 'visual studio code - insiders') return ideFolders.get('code - insiders') ?? [];
       return [];
     };
 
@@ -454,8 +561,11 @@ export class WindowContextEnricher {
     const allowedRoots = this.getProjectRoots();
     const pass1Roots = await Promise.all(
       windows.map(async (win): Promise<string | null> => {
-        if (!win.isAgentApp && !win.documentPath) return null;
-        const pidDirs = procCwds.get(win.pid) ?? [];
+        if (!isEnrichableWindow(win)) return null;
+        const basePidDirs = procCwds.get(win.pid) ?? [];
+        const pidDirs = win.agentKind === 'terminal' && tmuxCwds.length > 0
+          ? Array.from(new Set([...basePidDirs, ...tmuxCwds]))
+          : basePidDirs;
         const ideDirs = getIdeDirsForWindow(win);
         const allCandidates = Array.from(new Set([...ideDirs, ...pidDirs, ...repos]));
 
@@ -486,31 +596,46 @@ export class WindowContextEnricher {
 
     return Promise.all(
       windows.map(async (win, idx): Promise<WindowEntry> => {
-        if (!win.isAgentApp && !win.documentPath) {
+        if (!isEnrichableWindow(win)) {
           return win;
         }
 
-        const pidDirs = procCwds.get(win.pid) ?? [];
+        const basePidDirs = procCwds.get(win.pid) ?? [];
+        const pidDirs = win.agentKind === 'terminal' && tmuxCwds.length > 0
+          ? Array.from(new Set([...basePidDirs, ...tmuxCwds]))
+          : basePidDirs;
         const ideDirs = getIdeDirsForWindow(win);
         const isMultiWindowPid = win.pid > 0 && (pidWindowCount.get(win.pid) ?? 0) > 1;
 
         let resolvedRoot: string | null = pass1Roots[idx];
 
-        // Pass 2: PID-level fallback ONLY for single-window processes (e.g. Conductor, single Terminal).
+        // Pass 2: PID-level fallback ONLY for single-window processes (e.g. Conductor, single Terminal, Godot preview).
         // For multi-window PIDs (e.g. VS Code with 2 windows), never blindly copy pidDirs[0] from a sibling window!
         if (!resolvedRoot && !isMultiWindowPid) {
-          if (pidDirs.length > 0) {
-            resolvedRoot = await findNearestProjectRoot(pidDirs[0]);
+          if (pidDirs.length === 1) {
+            resolvedRoot = await findNearestProjectRoot(pidDirs[0], allowedRoots);
+          } else if (pidDirs.length > 1) {
+            // Multiple tabs/CWDs inside one terminal: only bind if all CWDs share one project root
+            const distinctRoots = new Set<string>();
+            for (const d of pidDirs.slice(0, 6)) {
+              const r = await findNearestProjectRoot(d, allowedRoots);
+              if (r) distinctRoots.add(r);
+            }
+            if (distinctRoots.size === 1) {
+              resolvedRoot = Array.from(distinctRoots)[0];
+            } else if (win.agentKind !== 'terminal') {
+              resolvedRoot = await findNearestProjectRoot(pidDirs[0], allowedRoots);
+            }
           }
           if (!resolvedRoot && ideDirs.length === 1) {
-            resolvedRoot = await findNearestProjectRoot(ideDirs[0]);
+            resolvedRoot = await findNearestProjectRoot(ideDirs[0], allowedRoots);
           }
         } else if (!resolvedRoot && isMultiWindowPid && pidDirs.length > 0) {
           // Only if a single unclaimed PID cwd remains after subtracting sibling windows' matched roots
           const claimed = claimedRootsByPid.get(win.pid) ?? new Set<string>();
           const unclaimedRoots: string[] = [];
           for (const d of pidDirs) {
-            const candidate = await findNearestProjectRoot(d);
+            const candidate = await findNearestProjectRoot(d, allowedRoots);
             if (candidate && !claimed.has(path.resolve(candidate)) && !unclaimedRoots.includes(candidate)) {
               unclaimedRoots.push(candidate);
             }
@@ -525,7 +650,7 @@ export class WindowContextEnricher {
         if (resolvedRoot) workspaceSet.add(resolvedRoot);
         if (win.agentKind === 'conductor') {
           for (const d of pidDirs) {
-            const root = await findNearestProjectRoot(d);
+            const root = await findNearestProjectRoot(d, allowedRoots);
             if (root) workspaceSet.add(root);
           }
           for (const r of repos) {
@@ -543,6 +668,7 @@ export class WindowContextEnricher {
           projectPath: summary?.projectPath ?? win.projectPath,
           projectName: summary?.projectName ?? win.projectName,
           gitBranch: summary?.gitBranch ?? win.gitBranch,
+          gitDirtyCount: summary?.gitDirtyCount ?? win.gitDirtyCount,
           rootEntries: summary && summary.rootEntries.length > 0 ? summary.rootEntries : win.rootEntries,
           activeWorkspaces: workspaceSet.size > 1 ? Array.from(workspaceSet).slice(0, 8) : win.activeWorkspaces,
         };

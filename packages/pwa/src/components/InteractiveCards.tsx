@@ -380,6 +380,8 @@ function actionLabel(action: TaskUpdateSummary['action']): string {
       return 'Task Paused';
     case 'resumed':
       return 'Task Resumed';
+    case 'stale':
+      return 'Moved to Stale';
     case 'completed':
       return 'Completed';
     case 'deleted':
@@ -405,11 +407,13 @@ export const TaskUpdatesBlock: React.FC<TaskUpdatesProps> = ({ updates, liveTask
               ? 'Checking…'
               : live.status === 'paused'
                 ? 'Paused'
-                : live.status === 'waiting_user'
-                  ? 'Waiting on You'
-                  : live.status === 'blocked'
-                    ? 'Blocked'
-                    : actionLabel(u.action)
+                : live.status === 'stale'
+                  ? 'Stale'
+                  : live.status === 'waiting_user'
+                    ? 'Waiting on You'
+                    : live.status === 'blocked'
+                      ? 'Blocked'
+                      : actionLabel(u.action)
           : actionLabel(u.action);
         const nextCheckAt = live ? live.schedule.nextCheckAt : u.nextCheckAt;
         return (

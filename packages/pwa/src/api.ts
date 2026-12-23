@@ -11,7 +11,9 @@ import type {
   IdeActionKind,
   IdeActionResult,
   KeepAwakeStatus,
+  LiveConfig,
   MediaAttachment,
+  OverlayAnnotation,
   PasskeyListResponse,
   PendingRecheckRequest,
   PendingRecheckResult,
@@ -177,6 +179,8 @@ export const api = {
       tasks?: AgentTask[];
       schedules?: ScheduleItem[];
       chatQueues?: Record<string, QueuedChatItem[]>;
+      overlays?: OverlayAnnotation[];
+      live?: LiveConfig;
       vncConfigured: boolean;
     }>('/api/snapshot'),
   getKeepAwake: () => apiFetch<KeepAwakeStatus>('/api/keep-awake'),
@@ -325,6 +329,7 @@ export const api = {
       customAnswer?: string;
       attachmentIds?: string[];
       recoveryAction?: 'continue' | 'retry';
+      clientContext?: import('./types').ClientViewportContext;
     },
   ) =>
     apiFetch<
@@ -359,6 +364,26 @@ export const api = {
     apiFetch<{ cancelled: boolean; channel: string }>('/api/chat/cancel', {
       method: 'POST',
       body: JSON.stringify({ channel }),
+    }),
+  resetChat: (channel = 'general', clearHistory = false) =>
+    apiFetch<{ ok: boolean; channel: string; hadSession: boolean; clearedMessages: number }>('/api/chat/reset', {
+      method: 'POST',
+      body: JSON.stringify({ channel, clearHistory }),
+    }),
+  compactChat: (channel = 'general') =>
+    apiFetch<{ ok: boolean; channel: string; compacted: boolean; summary: string }>('/api/chat/compact', {
+      method: 'POST',
+      body: JSON.stringify({ channel }),
+    }),
+  getOverlays: () => apiFetch<{ overlays: OverlayAnnotation[] }>('/api/overlay'),
+  clearOverlays: () =>
+    apiFetch<{ ok: boolean; overlays: OverlayAnnotation[] }>('/api/overlay', {
+      method: 'DELETE',
+    }),
+  updateLiveConfig: (live: Partial<LiveConfig>) =>
+    apiFetch<{ live?: LiveConfig }>('/api/config', {
+      method: 'PATCH',
+      body: JSON.stringify({ live }),
     }),
   getAudit: (limit = 150, actor?: string) =>
     apiFetch<{ entries: AuditEntry[] }>(
@@ -458,6 +483,14 @@ export const api = {
     }),
   deleteTask: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  cleanupTasks: (body: { taskIds?: string[]; force?: boolean; refreshWindows?: boolean } = {}) =>
+    apiFetch<{
+      checkedAt: string;
+      checkedCount: number;
+      completed: AgentTask[];
+      markedStale: AgentTask[];
+      tasks: AgentTask[];
+    }>('/api/tasks/cleanup', { method: 'POST', body: JSON.stringify(body) }),
   getSchedules: () => apiFetch<{ schedules: ScheduleItem[] }>('/api/schedules'),
   addSchedule: (body: { label: string; prompt: string; kind: 'once' | 'cron'; runAt?: string; cron?: string }) =>
     apiFetch<ScheduleItem>('/api/schedules', { method: 'POST', body: JSON.stringify(body) }),

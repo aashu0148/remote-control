@@ -7,7 +7,10 @@
  */
 
 const PLACEHOLDER_CHAT_TITLE_RE =
-  /^(?:untitled(?:[-\s]*\d+)?|new\s+(?:chat|session|conversation|thread|task)|claude(?:\s+code)?|codex|cursor|conductor|chat|copilot)$/i;
+  /^(?:untitled(?:[-\s]*\d+)?|new\s+(?:chat|session|conversation|thread|task)|claude(?:\s+code)?|codex|cursor|conductor|chat|copilot|welcome|settings|explorer|search|source\s+control|run\s+and\s+debug|extensions|problems|output|terminal|debug\s+console|outline|timeline)$/i;
+
+const FILENAME_LIKE_CHAT_TITLE_RE =
+  /^(?:[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}|makefile|dockerfile|jenkinsfile|procfile|gemfile|rakefile|podfile|cartfile|brewfile|vagrantfile|cmakelists\.txt|readme|license|changelog|notice)$/i;
 
 export function normalizeChatTitle(title?: string | null): string {
   return String(title ?? '')
@@ -25,16 +28,17 @@ export function normalizeChatPanel(panel?: string | null): string | undefined {
 
 export function isPlaceholderChatTitle(title?: string | null): boolean {
   const clean = normalizeChatTitle(title);
-  return !clean || PLACEHOLDER_CHAT_TITLE_RE.test(clean);
+  return !clean || PLACEHOLDER_CHAT_TITLE_RE.test(clean) || FILENAME_LIKE_CHAT_TITLE_RE.test(clean);
 }
 
 /**
  * Returns a clean chat title suitable for persisting as a task's bound chat,
- * or `undefined` if empty or a generic placeholder (e.g. "Untitled", "Claude Code", "New chat").
+ * or `undefined` if empty, a generic placeholder (e.g. "Untitled", "Claude Code", "New chat"),
+ * or a code/editor filename (e.g. "server.ts", "package.json", "Makefile").
  */
 export function sanitizeBoundChatTitle(title?: string | null): string | undefined {
   const clean = normalizeChatTitle(title);
-  if (!clean || PLACEHOLDER_CHAT_TITLE_RE.test(clean)) return undefined;
+  if (!clean || PLACEHOLDER_CHAT_TITLE_RE.test(clean) || FILENAME_LIKE_CHAT_TITLE_RE.test(clean)) return undefined;
   return clean;
 }
 

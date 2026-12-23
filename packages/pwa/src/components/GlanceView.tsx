@@ -54,6 +54,8 @@ function statusDotClass(status: WindowEntry['status']): string {
       return 'bg-rose-500';
     case 'working':
       return 'bg-emerald-500 animate-pulse';
+    case 'unknown':
+      return 'bg-slate-300 dark:bg-slate-600';
     default:
       return 'bg-slate-400 dark:bg-slate-500';
   }
@@ -102,7 +104,9 @@ const GlanceWindowRow = React.memo<{
           ? 'Waiting for your reply'
           : win.status === 'error'
             ? 'Needs attention'
-            : 'Idle';
+            : win.status === 'unknown'
+              ? 'On another Space'
+              : 'Idle';
   }
 
   return (
@@ -219,7 +223,10 @@ export const GlanceView: React.FC<Props> = ({
   );
 
   const activeTasks = useMemo(
-    () => tasks.filter((t) => t.status !== 'completed' && t.status !== 'failed'),
+    () =>
+      tasks.filter(
+        (t) => t.status !== 'completed' && t.status !== 'failed' && t.status !== 'stale',
+      ),
     [tasks],
   );
 

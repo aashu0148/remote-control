@@ -95,7 +95,7 @@ async function startTestHost(vncPort = 5999): Promise<StewardHostRuntime> {
         return outPath;
       }
       case 'open-app':
-        return JSON.stringify({ opened: true });
+        return JSON.stringify({ ok: true, opened: true, pid: 4101, windowId: 'mac-101' });
       case 'close-app':
         return JSON.stringify({ closed: true });
       case 'idle-time':

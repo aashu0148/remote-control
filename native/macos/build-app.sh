@@ -99,14 +99,20 @@ mkdir -p "$RUNTIME_DIR/packages/pwa"
 cp -R "$REPO_ROOT/packages/pwa/dist" "$RUNTIME_DIR/packages/pwa/dist"
 cp -R "$REPO_ROOT/scripts" "$RUNTIME_DIR/scripts"
 cp -R "$REPO_ROOT/skills" "$RUNTIME_DIR/skills"
-chmod +x "$RUNTIME_DIR/scripts/steward-os.sh" "$RUNTIME_DIR/scripts/steward-tool-guard.mjs" "$RUNTIME_DIR/scripts/macos/"*.sh "$RUNTIME_DIR/scripts/macos/"*.mjs "$RUNTIME_DIR/scripts/linux/"*.sh
+chmod +x "$RUNTIME_DIR/scripts/steward-os.sh" "$RUNTIME_DIR/scripts/steward-tool-guard.mjs" "$RUNTIME_DIR/scripts/lib/"*.mjs "$RUNTIME_DIR/scripts/macos/"*.sh "$RUNTIME_DIR/scripts/macos/"*.mjs "$RUNTIME_DIR/scripts/linux/"*.sh
 
 echo "==> Building StewardHelper binary..."
-swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardHelper.swift" \
+swiftc -O -module-cache-path "$CACHE_DIR" \
+  "$SCRIPT_DIR/StewardHelper.swift" \
+  "$SCRIPT_DIR/StewardHelperSocket.swift" \
+  "$SCRIPT_DIR/StewardHelperLive.swift" \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
+  -framework ImageIO \
   -framework IOKit \
+  -framework ScreenCaptureKit \
+  -framework UniformTypeIdentifiers \
   -framework Vision \
   -o "$SCRIPT_DIR/bin/steward-helper"
 cp "$SCRIPT_DIR/bin/steward-helper" "$MACOS_DIR/steward-helper"
@@ -154,7 +160,9 @@ if [[ "$EMBED_SPARKLE" == "1" ]] && [[ -d "$SPARKLE_DIR/Sparkle.framework" ]]; t
 fi
 
 echo "==> Compiling native SwiftUI Steward.app executable (v${APP_VERSION}, build ${BUILD_NUMBER})..."
-swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardApp.swift" \
+swiftc -O -module-cache-path "$CACHE_DIR" \
+  "$SCRIPT_DIR/StewardOverlayWindow.swift" \
+  "$SCRIPT_DIR/StewardApp.swift" \
   -framework SwiftUI \
   -framework AppKit \
   -framework ApplicationServices \

@@ -227,7 +227,7 @@ function normalizeTaskActions(raw: unknown): TaskActionDirective[] {
         ? o.scheduleMode
         : undefined;
 
-    const validStatuses = new Set(['active', 'waiting_user', 'blocked', 'paused', 'completed', 'failed']);
+    const validStatuses = new Set(['active', 'waiting_user', 'blocked', 'paused', 'stale', 'completed', 'failed']);
     const status: TaskStatus | undefined =
       typeof o.status === 'string' && validStatuses.has(o.status) ? (o.status as TaskStatus) : undefined;
     const noteText =
@@ -300,10 +300,13 @@ function normalizeTaskActions(raw: unknown): TaskActionDirective[] {
 function normalizeTaskCheckResult(raw: unknown): TaskCheckResultDirective | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const o = raw as Record<string, unknown>;
-  const decision = typeof o.decision === 'string' && o.decision.trim() ? o.decision.trim() : 'Checked task progress';
-  const actionTaken = typeof o.actionTaken === 'string' && o.actionTaken.trim() ? o.actionTaken.trim() : 'Reviewed live window and workspace state';
+  const decision = typeof o.decision === 'string' && o.decision.trim() ? o.decision.trim() : '';
+  const actionTaken = typeof o.actionTaken === 'string' && o.actionTaken.trim() ? o.actionTaken.trim() : '';
   const summary = typeof o.summary === 'string' && o.summary.trim() ? o.summary.trim() : decision;
-  const validStatuses = new Set(['active', 'waiting_user', 'blocked', 'paused', 'completed', 'failed']);
+  if (!decision && !actionTaken && !summary && typeof o.status !== 'string' && typeof o.progress !== 'number') {
+    return undefined;
+  }
+  const validStatuses = new Set(['active', 'waiting_user', 'blocked', 'paused', 'stale', 'completed', 'failed']);
   const status = typeof o.status === 'string' && validStatuses.has(o.status) ? (o.status as TaskStatus) : undefined;
 
   let relayInstruction: TaskCheckResultDirective['relayInstruction'];

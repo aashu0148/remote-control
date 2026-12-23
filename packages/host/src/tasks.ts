@@ -26,6 +26,7 @@ import {
   type TaskMilestone,
   type TaskPriority,
   type TaskSchedule,
+  type TaskStaleReason,
   type TaskStatus,
   type TaskUpdateSummary,
   type WindowEntry,
@@ -34,6 +35,16 @@ import type { AuditAndJournalStore } from './audit.js';
 import type { StewardPaths } from './config.js';
 import type { ControlManager } from './control.js';
 import type { WindowInventory, WindowTransitionEvent } from './inventory.js';
+import {
+  detectGitQuestionIntent,
+  evaluateGitResolution,
+  findMatchingCompletionCommit,
+  gitBranchExists,
+  inspectGitRepo,
+  isGitIntent,
+  isUserCompletionReply,
+  type GitRepoSnapshot,
+} from './pending-recheck.js';
 import type { RelayEngine } from './relay.js';
 import { appsMatch, pathsMatchRepo } from './repo-context.js';
 import { computeNextCronDate } from './scheduler.js';
@@ -76,6 +87,7 @@ export interface TaskCheckContext {
     | 'reconcile_startup'
     | 'reconcile_human_return';
   effectiveActing: boolean;
+  verifiedChatSwitched?: boolean;
 }
 
 export interface TaskCheckExecutionResult {
@@ -87,6 +99,7 @@ export interface TaskCheckExecutionResult {
 
 export interface TaskOrchestratorCallbacks {
   executeTaskCheck: (ctx: TaskCheckContext) => Promise<TaskCheckExecutionResult>;
+  getTaskChatHistory?: (taskId: string) => ChatMessage[];
   onTasksChanged?: (tasks: AgentTask[]) => void;
   onTaskUpdated?: (task: AgentTask) => void;
   onTasksDelta?: (delta: TaskDelta) => void;
@@ -99,10 +112,60 @@ export interface TaskOrchestratorCallbacks {
   ) => void;
 }
 
+export interface StaleTaskPolicy {
+  /** Active task with disabled/missing schedule and no activity */
+  pausedScheduleStaleMs: number;
+  /** Explicitly paused task untouched for this duration */
+  pausedTaskStaleMs: number;
+  /** Task whose bound window/app is closed and untouched */
+  windowClosedStaleMs: number;
+  /** Task whose bound window/app is closed AND schedule is paused */
+  windowClosedPausedStaleMs: number;
+  /** Task stuck at >= highProgressThreshold% with no new activity/progress */
+  highProgressStaleMs: number;
+  /** Progress percentage threshold considered high-progress stuck */
+  highProgressThreshold: number;
+  /** Any non-terminal task untouched for this long */
+  inactiveStaleMs: number;
+  /** Minimum idle age before checking idle bound chat for completion proof */
+  idleCompletionMinAgeMs: number;
+  /** How often tick() runs the deterministic stale sweep */
+  sweepIntervalMs: number;
+}
+
+export const DEFAULT_STALE_TASK_POLICY: StaleTaskPolicy = {
+  pausedScheduleStaleMs: 24 * 60 * 60_000,
+  pausedTaskStaleMs: 48 * 60 * 60_000,
+  windowClosedStaleMs: 4 * 60 * 60_000,
+  windowClosedPausedStaleMs: 60 * 60_000,
+  highProgressStaleMs: 24 * 60 * 60_000,
+  highProgressThreshold: 80,
+  inactiveStaleMs: 72 * 60 * 60_000,
+  idleCompletionMinAgeMs: 10 * 60_000,
+  sweepIntervalMs: 5 * 60_000,
+};
+
+export interface StaleSweepOutcome {
+  task: AgentTask;
+  action: 'completed' | 'marked_stale';
+  reason: string;
+  note: string;
+  detail?: string;
+}
+
+export interface StaleSweepResult {
+  checkedAt: string;
+  checkedCount: number;
+  completed: AgentTask[];
+  markedStale: AgentTask[];
+  outcomes: StaleSweepOutcome[];
+}
+
 export interface TaskOrchestratorOptions {
   deltaBatchMs?: number;
   windowCooldownMs?: number;
   windowDebounceMs?: number;
+  stalePolicy?: Partial<StaleTaskPolicy>;
 }
 
 export interface CreateTaskInput {
@@ -166,6 +229,71 @@ interface PersistedTasksFile {
 
 const MAX_ACTIVITY_ENTRIES = 80;
 const PRIORITY_RANK: Record<TaskPriority, number> = { high: 0, normal: 1, low: 2 };
+const MEANINGFUL_PROGRESS_KINDS = new Set<TaskActivityEntry['kind']>([
+  'created',
+  'instructed_window',
+  'milestone_done',
+  'review_result',
+  'user_answered',
+  'user_updated',
+  'resumed',
+]);
+
+function parseValidIsoMs(iso?: string): number | null {
+  if (!iso) return null;
+  const ms = new Date(iso).getTime();
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function formatAgeCompact(ms: number): string {
+  const safeMs = Math.max(0, ms);
+  const mins = Math.floor(safeMs / 60_000);
+  if (mins < 60) return `${Math.max(1, mins)}m`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  return `${days}d`;
+}
+
+function getTaskLastTouchMs(task: AgentTask, fallbackNowMs: number): number {
+  const candidates = [
+    parseValidIsoMs(task.updatedAt),
+    parseValidIsoMs(task.schedule.lastCheckAt),
+    task.status === 'waiting_user' ? parseValidIsoMs(task.pendingQuestion?.askedAt) : null,
+  ].filter((v): v is number => v !== null);
+  if (candidates.length > 0) return Math.max(...candidates);
+  return parseValidIsoMs(task.createdAt) ?? fallbackNowMs;
+}
+
+function getTaskProgressIdleMs(task: AgentTask, nowMs: number, lastTouchMs: number): number {
+  const baseIdleMs = Math.max(0, nowMs - lastTouchMs);
+  const createdMs = parseValidIsoMs(task.createdAt);
+  if (createdMs === null || createdMs > lastTouchMs + 1_000) {
+    return baseIdleMs;
+  }
+  let latestMeaningfulMs: number | null = null;
+  for (const act of task.activity) {
+    if (!MEANINGFUL_PROGRESS_KINDS.has(act.kind)) continue;
+    const ts = parseValidIsoMs(act.timestamp);
+    if (ts !== null && (latestMeaningfulMs === null || ts > latestMeaningfulMs)) {
+      latestMeaningfulMs = ts;
+    }
+  }
+  if (latestMeaningfulMs !== null && latestMeaningfulMs < lastTouchMs) {
+    return Math.max(baseIdleMs, nowMs - latestMeaningfulMs);
+  }
+  return baseIdleMs;
+}
+
+function getTaskEarliestReferenceIso(task: AgentTask): string {
+  const candidates = [
+    parseValidIsoMs(task.createdAt),
+    parseValidIsoMs(task.updatedAt),
+    parseValidIsoMs(task.schedule.lastCheckAt),
+  ].filter((v): v is number => v !== null);
+  if (candidates.length === 0) return task.createdAt;
+  return new Date(Math.min(...candidates)).toISOString();
+}
 
 /**
  * Returns a stable workspace/window label for persistence on AgentTask so we never
@@ -242,6 +370,8 @@ export class TaskOrchestrator extends EventEmitter {
   private readonly deltaBatchMs: number;
   private readonly windowCooldownMs: number;
   private readonly windowDebounceMs: number;
+  private readonly stalePolicy: StaleTaskPolicy;
+  private lastStaleSweepMs = 0;
 
   constructor(
     paths: StewardPaths,
@@ -262,6 +392,7 @@ export class TaskOrchestrator extends EventEmitter {
     this.deltaBatchMs = Math.max(0, options.deltaBatchMs ?? 40);
     this.windowCooldownMs = Math.max(0, options.windowCooldownMs ?? 20_000);
     this.windowDebounceMs = Math.max(0, options.windowDebounceMs ?? 2_500);
+    this.stalePolicy = { ...DEFAULT_STALE_TASK_POLICY, ...(options.stalePolicy ?? {}) };
   }
 
   public setCallbacks(callbacks: Partial<TaskOrchestratorCallbacks>): void {
@@ -490,7 +621,7 @@ export class TaskOrchestrator extends EventEmitter {
 
     const byWindow = new Map<string, AgentTask[]>();
     for (const t of this.tasks) {
-      if (t.status === 'completed' || t.status === 'failed' || t.status === 'paused') continue;
+      if (t.status === 'completed' || t.status === 'failed' || t.status === 'paused' || t.status === 'stale') continue;
       const key = this.windowKeyForTask(t);
       if (!key) continue;
       const arr = byWindow.get(key) ?? [];
@@ -536,7 +667,7 @@ export class TaskOrchestrator extends EventEmitter {
 
     const lower = cleaned.toLowerCase();
     const activeMatch = this.tasks.find(
-      (t) => t.status !== 'completed' && t.status !== 'failed' && t.title.toLowerCase().includes(lower),
+      (t) => t.status !== 'completed' && t.status !== 'failed' && t.status !== 'stale' && t.title.toLowerCase().includes(lower),
     );
     if (activeMatch) return activeMatch;
     return this.tasks.find((t) => t.title.toLowerCase().includes(lower));
@@ -833,12 +964,28 @@ export class TaskOrchestrator extends EventEmitter {
         task.currentBlocker = undefined;
         task.pendingQuestion = undefined;
         task.staleNote = undefined;
+        task.staleReason = undefined;
+        task.staleAt = undefined;
         for (const m of task.milestones) {
           if (!m.done) {
             m.done = true;
             m.completedAt = nowIso;
           }
         }
+      } else if (patch.status === 'stale') {
+        task.staleAt = nowIso;
+        task.staleReason = task.staleReason ?? 'abandoned';
+        task.schedule.enabled = false;
+        task.schedule.nextCheckAt = undefined;
+        task.currentBlocker = undefined;
+        task.pendingQuestion = undefined;
+        task.waitingOnTaskId = undefined;
+        task.waitingOnTaskShortId = undefined;
+        task.waitingOnReason = undefined;
+      } else if (patch.status === 'active') {
+        task.staleNote = undefined;
+        task.staleReason = undefined;
+        task.staleAt = undefined;
       }
       changedParts.push(`status=${patch.status}`);
     }
@@ -942,8 +1089,11 @@ export class TaskOrchestrator extends EventEmitter {
       });
     }
 
-    if (patch.status === 'completed') {
-      this.releaseTaskResourcesAndWakeWaiters(task, task.lastSummary || 'Objective completed');
+    if (patch.status === 'completed' || patch.status === 'stale') {
+      this.releaseTaskResourcesAndWakeWaiters(
+        task,
+        task.lastSummary || (patch.status === 'stale' ? 'Moved to stale' : 'Objective completed'),
+      );
     }
 
     this.markTaskDirty(task.id);
@@ -957,6 +1107,9 @@ export class TaskOrchestrator extends EventEmitter {
     task.status = 'paused';
     task.schedule.enabled = false;
     task.schedule.nextCheckAt = undefined;
+    task.staleNote = undefined;
+    task.staleReason = undefined;
+    task.staleAt = undefined;
     task.waitingOnTaskId = undefined;
     task.waitingOnTaskShortId = undefined;
     task.waitingOnReason = undefined;
@@ -975,6 +1128,11 @@ export class TaskOrchestrator extends EventEmitter {
     if (!task) return null;
     task.status = 'active';
     task.currentBlocker = undefined;
+    task.pendingQuestion = undefined;
+    task.staleNote = undefined;
+    task.staleReason = undefined;
+    task.staleAt = undefined;
+    task.completedAt = undefined;
     task.schedule.enabled = true;
     const now = new Date();
     task.schedule.nextCheckAt = triggerSoon
@@ -986,6 +1144,54 @@ export class TaskOrchestrator extends EventEmitter {
     });
     this.markTaskDirty(task.id);
     await this.save();
+    return this.cloneTask(task);
+  }
+
+  public async markTaskStale(
+    idOrRef: string,
+    options: { reason: TaskStaleReason; note: string; detail?: string; now?: Date },
+  ): Promise<AgentTask | null> {
+    const task = this.findTaskMutable(idOrRef);
+    if (!task) return null;
+    if (task.status === 'completed' || task.status === 'failed') {
+      return this.cloneTask(task);
+    }
+    const nowIso = (options.now ?? new Date()).toISOString();
+    task.status = 'stale';
+    task.staleReason = options.reason;
+    task.staleAt = nowIso;
+    task.staleNote = options.note;
+    task.schedule.enabled = false;
+    task.schedule.nextCheckAt = undefined;
+    task.currentBlocker = undefined;
+    task.pendingQuestion = undefined;
+    task.waitingOnTaskId = undefined;
+    task.waitingOnTaskShortId = undefined;
+    task.waitingOnReason = undefined;
+    if (!task.lastSummary?.trim()) {
+      task.lastSummary = options.note;
+    }
+    this.appendActivity(task, {
+      kind: 'stale',
+      summary: options.note,
+      detail: options.detail,
+      windowId: task.windowId,
+      windowApp: task.windowApp,
+    });
+    this.releaseTaskResourcesAndWakeWaiters(task, options.note);
+    this.markTaskDirty(task.id);
+    await this.save();
+    await this.store
+      .logAudit({
+        actor: 'host',
+        action: 'task_marked_stale',
+        target: `${task.shortId}: ${task.title}`,
+        summary: options.note,
+        details: { taskId: task.id, reason: options.reason, progress: task.progress },
+        outcome: 'ok',
+        controlState: this.control.getState(),
+      })
+      .catch(() => undefined);
     return this.cloneTask(task);
   }
 
@@ -1005,6 +1211,8 @@ export class TaskOrchestrator extends EventEmitter {
     task.currentBlocker = undefined;
     task.pendingQuestion = undefined;
     task.staleNote = undefined;
+    task.staleReason = undefined;
+    task.staleAt = undefined;
     task.waitingOnTaskId = undefined;
     task.waitingOnTaskShortId = undefined;
     task.waitingOnReason = undefined;
@@ -1053,6 +1261,8 @@ export class TaskOrchestrator extends EventEmitter {
     task.pendingQuestion = undefined;
     task.currentBlocker = undefined;
     task.staleNote = undefined;
+    task.staleReason = undefined;
+    task.staleAt = undefined;
     task.status = 'active';
     task.schedule.enabled = true;
     task.schedule.nextCheckAt = computeTaskNextCheckAt(task.schedule, new Date());
@@ -1128,6 +1338,8 @@ export class TaskOrchestrator extends EventEmitter {
     task.pendingQuestion = undefined;
     task.currentBlocker = undefined;
     task.staleNote = undefined;
+    task.staleReason = undefined;
+    task.staleAt = undefined;
     task.status = 'active';
     task.schedule.enabled = true;
     task.instructions = `${task.instructions}\n\n[User decision${questionTitle ? ` on "${questionTitle}"` : ''}]: ${answerText}`.trim();
@@ -1166,6 +1378,8 @@ export class TaskOrchestrator extends EventEmitter {
     task.pendingQuestion = undefined;
     task.currentBlocker = undefined;
     task.staleNote = undefined;
+    task.staleReason = undefined;
+    task.staleAt = undefined;
     if (pause && task.status !== 'completed' && task.status !== 'failed') {
       task.status = 'paused';
       task.schedule.nextCheckAt = undefined;
@@ -1300,28 +1514,413 @@ export class TaskOrchestrator extends EventEmitter {
   }
 
   /**
-   * Context-aware reconciliation: inspects stale `waiting_user` / `blocked` tasks after startup
-   * (or offline gap) or after the user finishes working directly on their Mac, so Steward
-   * notices work you already completed or windows you closed instead of replaying old prompts.
+   * Inspects real local state (milestones, task thread, git repository, and live idle coding-agent chat)
+   * to prove whether a task's work is genuinely finished before marking it complete or stale.
+   */
+  private async verifyTaskCompletionFromReality(
+    task: AgentTask,
+    resolvedWin: WindowEntry | null,
+    effectiveWinStatus: WindowEntry['status'] | undefined,
+  ): Promise<{ summary: string; detail: string; reason: string } | null> {
+    // 1. All milestones already marked done with no blocker or pending question
+    if (
+      task.milestones.length > 0 &&
+      task.milestones.every((m) => m.done) &&
+      !task.currentBlocker &&
+      !task.pendingQuestion
+    ) {
+      return {
+        summary: 'Auto-completed: all milestones finished',
+        detail: `All ${task.milestones.length} milestones are already marked done.`,
+        reason: 'milestones_done',
+      };
+    }
+
+    // 2. Task thread history (`task:<id>`)
+    const threadMsgs = this.callbacks.getTaskChatHistory?.(task.id) ?? [];
+    const askedAtIso = task.pendingQuestion?.askedAt || task.schedule.lastCheckAt || task.updatedAt;
+    const askedAtMs = parseValidIsoMs(askedAtIso) ?? 0;
+
+    if (threadMsgs.length > 0) {
+      const laterUserDone = [...threadMsgs].reverse().find((m) => {
+        if (m.role !== 'user') return false;
+        const ts = parseValidIsoMs(m.timestamp);
+        return ts !== null && ts >= askedAtMs && isUserCompletionReply(m.markdown);
+      });
+      if (laterUserDone) {
+        return {
+          summary: 'Auto-completed: confirmed done in task thread',
+          detail: `User message confirmed completion: "${laterUserDone.markdown.slice(0, 140)}"`,
+          reason: 'thread_user_done',
+        };
+      }
+
+      const lastMsg = threadMsgs[threadMsgs.length - 1];
+      if (
+        lastMsg &&
+        lastMsg.role === 'steward' &&
+        !lastMsg.interactivePrompt &&
+        !task.pendingQuestion &&
+        !task.currentBlocker
+      ) {
+        const threadSignal = analyzeTaskChatOutcome({
+          task,
+          text: lastMsg.markdown,
+          source: 'task_chat',
+        });
+        if (threadSignal.verifiedDone) {
+          return {
+            summary: threadSignal.summary
+              ? `Auto-completed: ${threadSignal.summary}`
+              : 'Auto-completed: verified complete in task thread',
+            detail: `Latest Steward thread update confirmed completion: "${lastMsg.markdown.slice(0, 180)}"`,
+            reason: 'thread_steward_done',
+          };
+        }
+      }
+    }
+
+    // 3. Git repository real state (fast, local-only)
+    const projectDir = task.projectPath || resolvedWin?.projectPath;
+    const taskText = `${task.title}\n${task.objective}`;
+    const taskGitIntent = detectGitQuestionIntent(taskText, {
+      allTextForFiles: `${taskText}\n${task.instructions}\n${task.lastSummary ?? ''}`,
+    });
+    const taskIsGitOp = isGitIntent(taskGitIntent);
+    const gitSinceIso =
+      task.status === 'waiting_user' && task.pendingQuestion?.askedAt
+        ? task.pendingQuestion.askedAt
+        : getTaskEarliestReferenceIso(task);
+
+    let gitSnap: GitRepoSnapshot | null = null;
+    if (projectDir) {
+      gitSnap = await inspectGitRepo(projectDir, gitSinceIso, taskGitIntent.mentionedPaths);
+    }
+
+    if (gitSnap && taskIsGitOp) {
+      if (taskGitIntent.branchToDelete) {
+        const exists = await gitBranchExists(gitSnap.rootDir, taskGitIntent.branchToDelete);
+        if (exists === false) {
+          return {
+            summary: `Auto-completed: branch ${taskGitIntent.branchToDelete} already deleted`,
+            detail: `Verified locally that branch ${taskGitIntent.branchToDelete} no longer exists.`,
+            reason: 'git_branch_deleted',
+          };
+        }
+      } else {
+        const evalRes = evaluateGitResolution(taskGitIntent, gitSnap);
+        if (evalRes.satisfied) {
+          return {
+            summary: `Auto-completed: ${evalRes.note}`,
+            detail: evalRes.detail,
+            reason: 'git_state_clean',
+          };
+        }
+      }
+    }
+
+    if (
+      gitSnap &&
+      gitSnap.isClean &&
+      !gitSnap.mergeOrRebaseInProgress &&
+      gitSnap.recentCommitsSinceAsked.length > 0 &&
+      !taskIsGitOp
+    ) {
+      const matchingCommit = findMatchingCompletionCommit(
+        gitSnap.recentCommitsSinceAsked,
+        `${task.title} ${task.objective}`,
+      );
+      if (matchingCommit) {
+        return {
+          summary: `Auto-completed: verified commit ${matchingCommit.sha} ("${matchingCommit.subject}")`,
+          detail: `Clean git tree on ${gitSnap.branch} with matching commit ${matchingCommit.sha}: "${matchingCommit.subject}".`,
+          reason: 'git_matching_commit',
+        };
+      }
+    }
+
+    // 4. Bound coding window / chat output when open and idle (strictly same workspace & bound chat)
+    if (resolvedWin && effectiveWinStatus === 'idle' && !taskIsGitOp) {
+      const prevCached = this.inventory.getCachedOutput(resolvedWin.id);
+      const liveOutput = await this.inventory
+        .readWindowOutput(resolvedWin.id, { allowOcr: false })
+        .catch(() => prevCached ?? null);
+      const freshWin = this.inventory.getWindow(resolvedWin.id) ?? resolvedWin;
+
+      if (liveOutput && liveOutput.source !== 'none') {
+        const observedChat = sanitizeBoundChatTitle(
+          liveOutput.chatTitle ?? liveOutput.conversation?.chatTitle ?? freshWin.activeChatTitle,
+        );
+        const isWorkspaceMismatch = Boolean(liveOutput.workspaceMismatch || freshWin.workspaceMismatch);
+        const isChatMismatch = Boolean(
+          task.chatTitle &&
+            ((observedChat && !chatTitlesMatch(task.chatTitle, observedChat)) ||
+              (!observedChat && isIdeQuickActionKind(freshWin.agentKind))),
+        );
+        const winStatusNow = isWorkspaceMismatch || isChatMismatch ? null : liveOutput.status;
+        const winChangedAfterQuestion =
+          task.status !== 'waiting_user' ||
+          (parseValidIsoMs(freshWin.lastChangedAt) ?? 0) > askedAtMs + 1_000;
+
+        if (
+          winStatusNow === 'idle' &&
+          !liveOutput.waitingPrompt &&
+          !liveOutput.errorSummary &&
+          winChangedAfterQuestion
+        ) {
+          const signal = analyzeTaskChatOutcome({
+            task,
+            text: liveOutput.markdown,
+            windowStatus: 'idle',
+            source: 'window_reply',
+          });
+          const remainingMilestones =
+            task.milestones.length > 0
+              ? task.milestones.filter(
+                  (m) =>
+                    !m.done &&
+                    !signal.matchedMilestones.some((t) => t.toLowerCase() === m.title.toLowerCase()),
+                ).length
+              : 0;
+          const gitHasNoConflicts =
+            !gitSnap || (!gitSnap.mergeOrRebaseInProgress && gitSnap.unmergedFiles.length === 0);
+          const chatProvesDone =
+            !signal.hasBlocker &&
+            !signal.hasIncompleteSignal &&
+            !signal.relayedWork &&
+            gitHasNoConflicts &&
+            (signal.verifiedDone ||
+              (signal.hasPositiveDone &&
+                (remainingMilestones === 0 || task.progress >= this.stalePolicy.highProgressThreshold)));
+
+          if (chatProvesDone) {
+            return {
+              summary: signal.summary
+                ? `Auto-completed: ${freshWin.app} finished — ${signal.summary}`
+                : `Auto-completed: ${freshWin.app} is idle and confirmed work complete`,
+              detail: `Verified ${freshWin.app} chat is idle with completion confirmation${gitSnap ? ` (git branch ${gitSnap.branch}, ${gitSnap.isClean ? 'clean tree' : `${gitSnap.dirtyFiles.length} edited file(s)`})` : ''}.`,
+              reason: 'idle_chat_verified_done',
+            };
+          }
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Deterministic real-state cleanup sweep across active, paused, waiting_user, and blocked tasks.
+   * Covers paused schedules, closed bound windows/apps, missing project directories, tasks stuck
+   * at high progress with no new activity, long-inactive tasks, and idle agents whose work is finished.
+   * Auto-completes when real state proves the work is done; otherwise marks `stale` and moves out of Active.
+   */
+  public async sweepStaleTasks(options?: {
+    now?: Date;
+    force?: boolean;
+    taskIds?: string[];
+    refreshWindows?: boolean;
+    skipTaskIds?: Set<string>;
+  }): Promise<StaleSweepResult> {
+    const now = options?.now ?? new Date();
+    const nowMs = now.getTime();
+    this.lastStaleSweepMs = nowMs;
+
+    if (options?.refreshWindows) {
+      await this.inventory.refresh(false).catch(() => undefined);
+    }
+
+    const filterIds = options?.taskIds && options.taskIds.length > 0 ? new Set(options.taskIds) : null;
+    const candidates = this.tasks.filter((t) => {
+      if (t.status === 'completed' || t.status === 'failed' || t.status === 'stale') return false;
+      if (this.checkingTaskIds.has(t.id)) return false;
+      if (options?.skipTaskIds?.has(t.id)) return false;
+      if (filterIds && !filterIds.has(t.id)) return false;
+      return true;
+    });
+
+    const completed: AgentTask[] = [];
+    const markedStale: AgentTask[] = [];
+    const outcomes: StaleSweepOutcome[] = [];
+    let checkedCount = 0;
+
+    for (const candidate of candidates) {
+      const task = this.findTaskMutable(candidate.id);
+      if (!task || task.status === 'completed' || task.status === 'failed' || task.status === 'stale') {
+        continue;
+      }
+
+      const resolvedWin = this.resolveTaskWindow(task);
+      const boundWindowExpected = Boolean(task.windowId || task.windowApp);
+      const windowMissing = boundWindowExpected && !resolvedWin;
+      const effectiveWinStatus = this.effectiveWindowStatusForTask(task, resolvedWin);
+
+      // Never touch a task whose bound coding agent is actively working right now
+      if (effectiveWinStatus === 'working') {
+        continue;
+      }
+
+      const lastTouchMs = getTaskLastTouchMs(task, nowMs);
+      const ageMs = Math.max(0, nowMs - lastTouchMs);
+      const progressIdleMs = getTaskProgressIdleMs(task, nowMs, lastTouchMs);
+
+      const schedulePaused =
+        !task.schedule.enabled || (task.status === 'active' && !task.schedule.nextCheckAt);
+      const isPausedStatus = task.status === 'paused';
+
+      let projectMissing = false;
+      if (task.projectPath && ageMs >= this.stalePolicy.windowClosedPausedStaleMs) {
+        try {
+          await fs.access(task.projectPath);
+        } catch {
+          projectMissing = true;
+        }
+      }
+
+      const triggerWindowClosedPaused =
+        windowMissing &&
+        (schedulePaused || isPausedStatus) &&
+        ageMs >= this.stalePolicy.windowClosedPausedStaleMs;
+      const triggerWindowClosed = windowMissing && ageMs >= this.stalePolicy.windowClosedStaleMs;
+      const triggerSchedulePaused =
+        (task.status === 'active' && schedulePaused && ageMs >= this.stalePolicy.pausedScheduleStaleMs) ||
+        (isPausedStatus && ageMs >= this.stalePolicy.pausedTaskStaleMs);
+      const triggerHighProgressStuck =
+        task.progress >= this.stalePolicy.highProgressThreshold &&
+        progressIdleMs >= this.stalePolicy.highProgressStaleMs;
+      const triggerInactive = ageMs >= this.stalePolicy.inactiveStaleMs;
+
+      const isStaleCandidate =
+        projectMissing ||
+        triggerWindowClosedPaused ||
+        triggerWindowClosed ||
+        triggerSchedulePaused ||
+        triggerHighProgressStuck ||
+        triggerInactive;
+
+      const isIdleCompletionCandidate = Boolean(
+        resolvedWin &&
+          effectiveWinStatus === 'idle' &&
+          (options?.force || ageMs >= this.stalePolicy.idleCompletionMinAgeMs),
+      );
+
+      if (!isStaleCandidate && !isIdleCompletionCandidate) {
+        continue;
+      }
+
+      checkedCount += 1;
+
+      // Always verify real state first before marking complete or stale
+      const completionProof = await this.verifyTaskCompletionFromReality(
+        task,
+        resolvedWin,
+        effectiveWinStatus,
+      );
+      if (completionProof) {
+        const done = await this.completeTask(task.id, completionProof.summary, {
+          silent: true,
+          detail: completionProof.detail,
+        });
+        if (done) {
+          completed.push(done);
+          outcomes.push({
+            task: done,
+            action: 'completed',
+            reason: completionProof.reason,
+            note: completionProof.summary,
+            detail: completionProof.detail,
+          });
+        }
+        continue;
+      }
+
+      if (!isStaleCandidate) {
+        continue;
+      }
+
+      // No proof of completion — decide clear stale reason & concise human-readable note
+      let staleReason: TaskStaleReason;
+      if (projectMissing) {
+        staleReason = 'project_missing';
+      } else if (triggerWindowClosedPaused || triggerWindowClosed) {
+        staleReason = 'window_closed';
+      } else if (triggerHighProgressStuck) {
+        staleReason = 'high_progress_inactive';
+      } else if (triggerSchedulePaused) {
+        staleReason = 'schedule_paused';
+      } else {
+        staleReason = 'inactive';
+      }
+
+      const noteParts: string[] = [];
+      if (projectMissing) {
+        noteParts.push('Project folder missing');
+      } else if (windowMissing) {
+        noteParts.push(`${task.windowApp || 'Bound window'} closed`);
+      }
+      if (triggerHighProgressStuck) {
+        noteParts.push(`Stuck at ${task.progress}%`);
+      }
+      if (schedulePaused || isPausedStatus) {
+        noteParts.push('Schedule paused');
+      }
+      const displayAgeMs = triggerHighProgressStuck ? Math.max(ageMs, progressIdleMs) : ageMs;
+      if (displayAgeMs >= 60_000) {
+        noteParts.push(`No activity ${formatAgeCompact(displayAgeMs)}`);
+      }
+      const staleNote = noteParts.join(' · ') || 'No recent activity';
+      const detail = `No completion proof found in git or chat (${staleNote}). Moved out of Active so you can complete, resume, or delete it.`;
+
+      const staled = await this.markTaskStale(task.id, {
+        reason: staleReason,
+        note: staleNote,
+        detail,
+        now,
+      });
+      if (staled) {
+        markedStale.push(staled);
+        outcomes.push({
+          task: staled,
+          action: 'marked_stale',
+          reason: staleReason,
+          note: staleNote,
+          detail,
+        });
+      }
+    }
+
+    return {
+      checkedAt: now.toISOString(),
+      checkedCount,
+      completed,
+      markedStale,
+      outcomes,
+    };
+  }
+
+  /**
+   * Context-aware reconciliation: inspects stale `waiting_user` / `blocked` tasks via LLM reality check
+   * AND sweeps all stale/abandoned/idle-completed tasks (paused schedules, closed windows, stuck high progress)
+   * after startup (or offline gap) or after the user finishes working directly on their Mac.
    */
   public async reconcileStaleTasks(
     reason: 'reconcile_startup' | 'reconcile_human_return',
-    options?: { staleAfterMs?: number; maxTasks?: number; force?: boolean },
+    options?: { staleAfterMs?: number; maxTasks?: number; force?: boolean; now?: Date },
   ): Promise<AgentTask[]> {
     const staleAfterMs = options?.staleAfterMs ?? (reason === 'reconcile_startup' ? 30 * 60_000 : 0);
     const maxTasks = options?.maxTasks ?? 4;
-    const nowMs = Date.now();
+    const now = options?.now ?? new Date();
+    const nowMs = now.getTime();
 
     const candidates = this.tasks.filter(
       (t) =>
         (t.status === 'waiting_user' || t.status === 'blocked') &&
         !this.checkingTaskIds.has(t.id),
     );
-    if (candidates.length === 0) return [];
 
-    const reconciled: AgentTask[] = [];
+    const reconciledById = new Map<string, AgentTask>();
     for (const task of candidates) {
-      if (reconciled.length >= maxTasks) break;
+      if (reconciledById.size >= maxTasks) break;
       const refIso = task.pendingQuestion?.askedAt || task.schedule.lastCheckAt || task.updatedAt;
       const ageMs = Math.max(0, nowMs - new Date(refIso).getTime());
       const resolvedWin = this.resolveTaskWindow(task);
@@ -1351,10 +1950,20 @@ export class TaskOrchestrator extends EventEmitter {
       }
 
       const updated = await this.runCheck(task.id, reason);
-      if (updated) reconciled.push(updated);
+      if (updated) reconciledById.set(updated.id, updated);
     }
 
-    return reconciled;
+    // Follow up with deterministic real-state sweep covering active (paused schedule, closed window,
+    // high progress stuck, idle finished), paused, and any unresolved multi-day waiting_user/blocked tasks
+    const sweepRes = await this.sweepStaleTasks({
+      now,
+      force: options?.force,
+    });
+    for (const outcome of sweepRes.outcomes) {
+      reconciledById.set(outcome.task.id, outcome.task);
+    }
+
+    return Array.from(reconciledById.values());
   }
 
   /**
@@ -1929,7 +2538,13 @@ export class TaskOrchestrator extends EventEmitter {
         targetTask = busyId ? boundForWin.find((t) => t.id === busyId) : undefined;
       }
     }
-    if (!targetTask || targetTask.status === 'completed' || targetTask.status === 'failed' || targetTask.status === 'paused') {
+    if (
+      !targetTask ||
+      targetTask.status === 'completed' ||
+      targetTask.status === 'failed' ||
+      targetTask.status === 'paused' ||
+      targetTask.status === 'stale'
+    ) {
       return;
     }
 
@@ -2106,11 +2721,12 @@ export class TaskOrchestrator extends EventEmitter {
     }
 
     const winId = win.id;
-    const prevHash = this.lastObservedContentHash.get(winId);
-    const hashChanged = prevHash !== output.contentHash;
-    this.lastObservedContentHash.set(winId, output.contentHash);
-
     const observedChat = output.chatTitle ?? output.conversation?.chatTitle ?? win.activeChatTitle;
+    const hashScopeKey = `${winId}::${observedChat ? observedChat.toLowerCase() : '_default'}`;
+    const prevHash = this.lastObservedContentHash.get(hashScopeKey);
+    const hashChanged = prevHash !== undefined && prevHash !== output.contentHash;
+    this.lastObservedContentHash.set(hashScopeKey, output.contentHash);
+
     const leadTask = this.resolveBoundTaskForObservedChat(win, observedChat, source);
     if (!leadTask) return;
 
@@ -2198,9 +2814,14 @@ export class TaskOrchestrator extends EventEmitter {
         ? `${win.app} posted: ${signal.summary}`
         : `${win.app} finished (${output.oneLineStatus || output.status})`;
 
-    if (nextProgress !== leadTask.progress || leadTask.lastSummary !== summaryLine) {
+    if (nextProgress !== leadTask.progress || leadTask.lastSummary !== summaryLine || (output.status === 'error' && !leadTask.currentBlocker)) {
       leadTask.progress = nextProgress;
       leadTask.lastSummary = summaryLine.slice(0, 220);
+      if (output.status === 'error') {
+        leadTask.currentBlocker = (output.errorSummary || output.oneLineStatus || 'Coding agent reported an error').slice(0, 220);
+      } else if (output.status === 'idle' && leadTask.currentBlocker && leadTask.status === 'active') {
+        leadTask.currentBlocker = undefined;
+      }
       this.appendActivity(leadTask, {
         kind: output.status === 'error' ? 'blocker' : 'observation',
         summary: leadTask.lastSummary,
@@ -2294,7 +2915,7 @@ export class TaskOrchestrator extends EventEmitter {
     const winKey = this.windowKeyForTask(task);
     return this.tasks
       .filter((t) => {
-        if (t.id === task.id || t.status === 'completed' || t.status === 'failed') return false;
+        if (t.id === task.id || t.status === 'completed' || t.status === 'failed' || t.status === 'stale') return false;
         if (win && this.resolveTaskWindow(t)?.id === win.id) return true;
         const otherKey = this.windowKeyForTask(t);
         return Boolean(winKey && otherKey && otherKey === winKey);
@@ -2449,7 +3070,11 @@ export class TaskOrchestrator extends EventEmitter {
       triggerReason !== 'manual' &&
       triggerReason !== 'user_answered' &&
       !isReconcile &&
-      (task.status === 'paused' || task.status === 'completed' || task.status === 'failed' || task.status === 'waiting_user')
+      (task.status === 'paused' ||
+        task.status === 'stale' ||
+        task.status === 'completed' ||
+        task.status === 'failed' ||
+        task.status === 'waiting_user')
     ) {
       return this.cloneTask(task);
     }
@@ -2779,6 +3404,7 @@ export class TaskOrchestrator extends EventEmitter {
         realitySnapshot,
         triggerReason,
         effectiveActing: isReconcile ? false : effectiveActing,
+        verifiedChatSwitched: !skipWindowReadForReconcile && Boolean(verifiedActiveChatTitle),
       });
 
       const dir = execRes.directive;
@@ -3033,7 +3659,7 @@ export class TaskOrchestrator extends EventEmitter {
         task.staleNote = `${task.windowApp || 'Bound window'} is closed · Still need this?`;
       }
 
-      // Completion handling
+      // Completion & terminal handling
       if (task.status === 'completed') {
         task.progress = 100;
         task.completedAt = finishIso;
@@ -3042,12 +3668,22 @@ export class TaskOrchestrator extends EventEmitter {
         task.currentBlocker = undefined;
         task.pendingQuestion = undefined;
         task.staleNote = undefined;
+        task.staleReason = undefined;
+        task.staleAt = undefined;
         for (const m of task.milestones) {
           if (!m.done) {
             m.done = true;
             m.completedAt = finishIso;
           }
         }
+      } else if (task.status === 'stale') {
+        task.staleAt = finishIso;
+        task.staleReason = task.staleReason ?? 'abandoned';
+        task.staleNote = task.staleNote || summaryText;
+        task.schedule.enabled = false;
+        task.schedule.nextCheckAt = undefined;
+        task.currentBlocker = undefined;
+        task.pendingQuestion = undefined;
       } else if (task.status === 'paused' || task.status === 'failed' || task.status === 'waiting_user') {
         task.schedule.nextCheckAt = undefined;
       } else {
@@ -3205,6 +3841,7 @@ export class TaskOrchestrator extends EventEmitter {
       const isTerminalOrPaused =
         task.status === 'completed' ||
         task.status === 'paused' ||
+        task.status === 'stale' ||
         task.status === 'waiting_user' ||
         task.status === 'failed';
       if (isTerminalOrPaused || (!stillOwnsBusyWindow && !stillOwnsBusyProject)) {
@@ -3239,11 +3876,23 @@ export class TaskOrchestrator extends EventEmitter {
    * Tasks on different windows run concurrently; tasks sharing the same window are automatically coordinated.
    */
   public async tick(now = new Date()): Promise<AgentTask[]> {
+    // Periodic deterministic stale-task sweep (auto-completes proven-done work, moves stale/abandoned out of active)
+    if (now.getTime() - this.lastStaleSweepMs >= this.stalePolicy.sweepIntervalMs) {
+      await this.sweepStaleTasks({ now }).catch(() => undefined);
+    }
+
     // Safety net: clear stale waitingOnTaskId references if the owner is gone or no longer holding resources
     for (const t of this.tasks) {
       if (!t.waitingOnTaskId) continue;
       const owner = this.tasks.find((o) => o.id === t.waitingOnTaskId);
-      if (!owner || owner.status === 'completed' || owner.status === 'paused' || owner.status === 'waiting_user' || owner.status === 'failed') {
+      if (
+        !owner ||
+        owner.status === 'completed' ||
+        owner.status === 'paused' ||
+        owner.status === 'stale' ||
+        owner.status === 'waiting_user' ||
+        owner.status === 'failed'
+      ) {
         t.waitingOnTaskId = undefined;
         t.waitingOnTaskShortId = undefined;
         t.waitingOnReason = undefined;
@@ -3310,8 +3959,12 @@ export class TaskOrchestrator extends EventEmitter {
       return '_No delegated tasks yet._';
     }
     const highlightSet = new Set(highlightRefs.map((r) => r.replace(/^#/, '').toUpperCase()));
-    const active = this.tasks.filter((t) => t.status !== 'completed' && t.status !== 'failed');
-    const recentDone = this.tasks.filter((t) => t.status === 'completed' || t.status === 'failed').slice(0, 4);
+    const active = this.tasks.filter(
+      (t) => t.status !== 'completed' && t.status !== 'failed' && t.status !== 'stale',
+    );
+    const recentDone = this.tasks
+      .filter((t) => t.status === 'completed' || t.status === 'failed' || t.status === 'stale')
+      .slice(0, 6);
     const lines: string[] = [];
 
     for (const t of [...active, ...recentDone]) {
@@ -3325,8 +3978,11 @@ export class TaskOrchestrator extends EventEmitter {
       ];
       if (t.schedule.nextCheckAt) parts.push(`nextCheck=${t.schedule.nextCheckAt}`);
       if (t.windowApp) {
+        // Only display check-turn serialization tag when a task has NO distinct bound chatTitle
+        // (distinct bound chats in an IDE run in parallel tabs, not sequentially queued!).
+        const queueTag = !t.chatTitle && t.queuePosition ? ` [checkTurn #${t.queuePosition}]` : '';
         parts.push(
-          `window=${t.windowApp}${t.windowId ? `(${t.windowId})` : ''}${t.queuePosition ? ` [queue #${t.queuePosition}]` : ''}`,
+          `window=${t.windowApp}${t.windowId ? `(${t.windowId})` : ''}${queueTag}`,
         );
       }
       if (t.chatTitle) {

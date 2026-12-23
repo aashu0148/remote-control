@@ -69,6 +69,9 @@ projects = []
 skip = {"node_modules", ".git", "dist", "build", ".next", ".turbo", ".DS_Store"}
 for p in target_paths:
     branch = run(["git", "-C", p, "rev-parse", "--abbrev-ref", "HEAD"]).strip() or None
+    if branch == "HEAD":
+        sha = run(["git", "-C", p, "rev-parse", "--short", "HEAD"]).strip()
+        branch = f"detached@{sha}" if sha else "HEAD"
     dirty = len([l for l in run(["git", "-C", p, "status", "--porcelain"]).splitlines() if l.strip()]) if branch else 0
     try:
         entries = sorted(

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { LiveConfigSchema, OverlayAnnotationSchema } from './live-types.js';
 
 export const ControlStateSchema = z.enum(['active', 'paused', 'quit']);
 export type ControlState = z.infer<typeof ControlStateSchema>;
@@ -8,6 +9,7 @@ export const WindowStatusSchema = z.enum([
   'idle',
   'waiting_for_input',
   'error',
+  'unknown',
 ]);
 export type WindowStatus = z.infer<typeof WindowStatusSchema>;
 
@@ -149,6 +151,27 @@ export const WindowBoundsSchema = z.object({
 });
 export type WindowBounds = z.infer<typeof WindowBoundsSchema>;
 
+export const ActiveProcessInfoSchema = z.object({
+  pid: z.number(),
+  name: z.string(),
+  command: z.string(),
+  projectPath: z.string().optional(),
+  cpuPercent: z.number().optional(),
+  elapsed: z.string().optional(),
+  kind: z.enum(['agent', 'test_runner', 'build', 'dev_server', 'other']).default('other'),
+});
+export type ActiveProcessInfo = z.infer<typeof ActiveProcessInfoSchema>;
+
+export const ClientViewportContextSchema = z.object({
+  activeTab: z.enum(['now', 'tasks', 'chat', 'host']).optional(),
+  route: z.string().optional(),
+  lastViewedWindowId: z.string().optional(),
+  lastViewedTaskId: z.string().optional(),
+  liveViewWindowId: z.string().optional(),
+  vsCodePanel: z.string().optional(),
+});
+export type ClientViewportContext = z.infer<typeof ClientViewportContextSchema>;
+
 export const WindowEntrySchema = z.object({
   id: z.string(),
   app: z.string(),
@@ -159,12 +182,24 @@ export const WindowEntrySchema = z.object({
   focused: z.boolean(),
   onCurrentSpace: z.boolean().optional(),
   minimized: z.boolean().optional(),
+  hidden: z.boolean().optional(),
+  fullscreen: z.boolean().optional(),
+  spaceIndex: z.number().int().positive().optional(),
+  activeSpaceIndex: z.number().int().positive().optional(),
+  displayId: z.number().int().optional(),
   documentPath: z.string().optional(),
   projectPath: z.string().optional(),
   projectName: z.string().optional(),
   gitBranch: z.string().optional(),
+  gitDirtyCount: z.number().int().min(0).optional(),
+  gitAheadCount: z.number().int().min(0).optional(),
+  gitBehindCount: z.number().int().min(0).optional(),
   rootEntries: z.array(z.string()).optional(),
   activeWorkspaces: z.array(z.string()).optional(),
+  activeUrl: z.string().optional(),
+  availableChats: z.array(z.string()).optional(),
+  activeChildProcesses: z.array(ActiveProcessInfoSchema).optional(),
+  axTruncated: z.boolean().optional(),
   isAgentApp: z.boolean(),
   agentKind: z
     .enum(['antigravity', 'claude', 'codex', 'chatgpt', 'cursor', 'vscode', 'conductor', 'terminal', 'other'])
@@ -510,6 +545,7 @@ export const QueuedChatItemSchema = z.object({
   attachmentIds: z.array(z.string()).optional(),
   liveViewActive: z.boolean().optional(),
   recoveryAction: z.enum(['continue', 'retry']).optional(),
+  clientContext: ClientViewportContextSchema.optional(),
 });
 export type QueuedChatItem = z.infer<typeof QueuedChatItemSchema>;
 
@@ -566,10 +602,21 @@ export const TaskStatusSchema = z.enum([
   'waiting_user',
   'blocked',
   'paused',
+  'stale',
   'completed',
   'failed',
 ]);
 export type TaskStatus = z.infer<typeof TaskStatusSchema>;
+
+export const TaskStaleReasonSchema = z.enum([
+  'schedule_paused',
+  'window_closed',
+  'high_progress_inactive',
+  'inactive',
+  'project_missing',
+  'abandoned',
+]);
+export type TaskStaleReason = z.infer<typeof TaskStaleReasonSchema>;
 
 export const TaskPrioritySchema = z.enum(['low', 'normal', 'high']);
 export type TaskPriority = z.infer<typeof TaskPrioritySchema>;
@@ -610,6 +657,7 @@ export const TaskActivityKindSchema = z.enum([
   'milestone_done',
   'paused',
   'resumed',
+  'stale',
   'completed',
   'error',
 ]);
@@ -659,6 +707,8 @@ export const AgentTaskSchema = z.object({
   waitingOnReason: z.string().optional(),
   handoffNote: z.string().optional(),
   staleNote: z.string().optional(),
+  staleReason: TaskStaleReasonSchema.optional(),
+  staleAt: z.string().optional(),
   pendingQuestion: InteractivePromptSchema.optional(),
   activity: z.array(TaskActivityEntrySchema).default([]),
   createdAt: z.string(),
@@ -671,7 +721,7 @@ export const TaskUpdateSummarySchema = z.object({
   taskId: z.string(),
   shortId: z.string(),
   title: z.string(),
-  action: z.enum(['created', 'updated', 'paused', 'resumed', 'completed', 'deleted', 'checked']),
+  action: z.enum(['created', 'updated', 'paused', 'resumed', 'stale', 'completed', 'deleted', 'checked']),
   status: TaskStatusSchema,
   progress: z.number().min(0).max(100),
   nextCheckAt: z.string().optional(),
@@ -846,6 +896,7 @@ export const StewardConfigSchema = z.object({
     autoDetectExternal: z.boolean().default(true),
     removeFillerWords: z.boolean().default(true),
   }).default({}),
+  live: LiveConfigSchema.default({}),
   rpId: z.string().default('localhost'),
   rpOrigin: z.string().default('http://localhost:8443'),
 });
@@ -889,6 +940,8 @@ export const WsEventSchema = z.discriminatedUnion('type', [
     chatQueues: z.record(z.string(), z.array(QueuedChatItemSchema)).optional(),
     tasks: z.array(AgentTaskSchema).optional(),
     schedules: z.array(ScheduleItemSchema).optional(),
+    overlays: z.array(OverlayAnnotationSchema).optional(),
+    live: LiveConfigSchema.optional(),
   }) }),
   z.object({ type: z.literal('ping'), payload: z.object({
     id: z.string(),
@@ -914,6 +967,8 @@ export const WsEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('schedules'), payload: z.array(ScheduleItemSchema) }),
   z.object({ type: z.literal('audit_entry'), payload: AuditEntrySchema }),
   z.object({ type: z.literal('confirmation'), payload: ConfirmationRequestSchema }),
+  z.object({ type: z.literal('overlay_updated'), payload: z.array(OverlayAnnotationSchema) }),
+  z.object({ type: z.literal('live_config'), payload: LiveConfigSchema }),
   z.object({ type: z.literal('notification'), payload: z.object({
     kind: z.enum([
       'agent_waiting',

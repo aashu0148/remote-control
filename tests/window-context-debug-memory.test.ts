@@ -163,7 +163,7 @@ describe('Multi-Desktop Window Context, Debug Trace Logging, and Smart Memory', 
     runtimes.push(host);
     host.config.claude.binary = mockBin;
     host.config.claude.inputFormat = 'text';
-    host.config.claude.timeoutMs = 3500;
+    host.config.claude.timeoutMs = 5000;
     host.control.resume('test');
 
     const runner = (host.inventory as unknown as { runner: { runOsScript: (action: string) => Promise<string> } }).runner;

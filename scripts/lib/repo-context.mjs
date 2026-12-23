@@ -104,13 +104,44 @@ export function isSameAppFamily(expectedApp, actualApp) {
   return false;
 }
 
+export function resolveGitCommonDirSync(projectPath) {
+  if (!projectPath) return null;
+  try {
+    const resolved = path.resolve(expandHomePath(projectPath));
+    const dotGit = path.join(resolved, '.git');
+    const st = fs.statSync(dotGit);
+    if (st.isDirectory()) return normalizeRepoPath(dotGit);
+    if (st.isFile()) {
+      const pointer = fs.readFileSync(dotGit, 'utf8').trim();
+      const m = pointer.match(/^gitdir:\s*(.+)$/i);
+      if (m) {
+        const gitDir = path.isAbsolute(m[1].trim()) ? m[1].trim() : path.resolve(resolved, m[1].trim());
+        const commonFile = path.join(gitDir, 'commondir');
+        if (fs.existsSync(commonFile)) {
+          const rel = fs.readFileSync(commonFile, 'utf8').trim();
+          return normalizeRepoPath(path.isAbsolute(rel) ? rel : path.resolve(gitDir, rel));
+        }
+        return normalizeRepoPath(gitDir);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export function pathsMatchRepo(actualPath, expectedRepoPath) {
   const act = normalizeRepoPath(actualPath);
   const exp = normalizeRepoPath(expectedRepoPath);
   if (!act || !exp) return false;
   if (act === exp) return true;
   // Allow a window opened inside a subfolder of the intended repo, never a parent or sibling dir
-  return act.startsWith(exp + path.sep);
+  if (act.startsWith(exp + path.sep)) return true;
+  // Recognize git worktrees that share the same git common dir
+  const actCommon = resolveGitCommonDirSync(act);
+  const expCommon = resolveGitCommonDirSync(exp);
+  if (actCommon && expCommon && actCommon === expCommon) return true;
+  return false;
 }
 
 export function isMeaningfulProjectDir(dir) {
@@ -135,29 +166,44 @@ export function isMeaningfulProjectDir(dir) {
 export function findNearestProjectRootSync(candidatePath) {
   if (!candidatePath) return null;
   let cur = path.resolve(expandHomePath(candidatePath));
+  let directory = false;
   try {
     const st = fs.statSync(cur);
+    directory = st.isDirectory();
     if (st.isFile()) cur = path.dirname(cur);
   } catch {
     return null;
   }
 
   const home = os.homedir();
-  for (let depth = 0; depth < 6; depth += 1) {
+  let firstNonGitRoot = null;
+  for (let depth = 0; depth < 8; depth += 1) {
     if (!isMeaningfulProjectDir(cur)) break;
-    for (const marker of PROJECT_MARKERS) {
-      try {
-        fs.accessSync(path.join(cur, marker));
-        return normalizeRepoPath(cur);
-      } catch {
-        // continue
+    // Prefer the enclosing git root over inner monorepo sub-package manifests (e.g. packages/host/package.json)
+    try {
+      fs.accessSync(path.join(cur, '.git'));
+      return normalizeRepoPath(cur);
+    } catch {
+      // continue searching upward for .git
+    }
+    if (!firstNonGitRoot) {
+      for (const marker of PROJECT_MARKERS) {
+        if (marker === '.git') continue;
+        try {
+          fs.accessSync(path.join(cur, marker));
+          firstNonGitRoot = normalizeRepoPath(cur);
+          break;
+        } catch {
+          // continue
+        }
       }
     }
     const parent = path.dirname(cur);
     if (parent === cur || parent === home || parent === '/') break;
     cur = parent;
   }
-  return isMeaningfulProjectDir(cur) ? normalizeRepoPath(cur) : null;
+  if (firstNonGitRoot) return firstNonGitRoot;
+  return directory && isMeaningfulProjectDir(candidatePath) ? normalizeRepoPath(candidatePath) : null;
 }
 
 export function readGitBranchSync(projectPath) {
@@ -388,6 +434,21 @@ function decodeFileUri(uri) {
  * Reads IDE opened folders keyed by EXACT lowercase app name so "Antigravity" and
  * "Antigravity IDE" never cross-contaminate each other's workspace lists.
  */
+function resolveCodeWorkspaceFolderSync(filePath) {
+  if (!filePath || !filePath.endsWith('.code-workspace')) return filePath;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const first = Array.isArray(parsed?.folders) ? parsed.folders[0]?.path : null;
+    if (typeof first === 'string' && first.trim()) {
+      return path.resolve(path.dirname(filePath), first.trim());
+    }
+  } catch {
+    // fall back to workspace file's parent directory
+  }
+  return path.dirname(filePath);
+}
+
 export function getIdeOpenedFoldersByAppSync() {
   const map = new Map();
   const home = os.homedir();
@@ -422,7 +483,8 @@ export function getIdeOpenedFoldersByAppSync() {
       }
       const folders = map.get(c.appKey) || [];
       for (const u of uris) {
-        const p = decodeFileUri(u);
+        const decoded = decodeFileUri(u);
+        const p = decoded ? resolveCodeWorkspaceFolderSync(decoded) : null;
         if (p && isMeaningfulProjectDir(p)) {
           const norm = normalizeRepoPath(p);
           if (!folders.includes(norm)) folders.push(norm);
@@ -499,8 +561,9 @@ export function matchTitleSegmentToPath(title, candidates) {
 
   for (let i = segments.length - 1; i >= 0; i -= 1) {
     const segLower = segments[i].toLowerCase().replace(/\s*\[.*\]$/, '').trim();
-    const exact = candidates.find((p) => path.basename(p).toLowerCase() === segLower);
-    if (exact) return normalizeRepoPath(exact);
+    const exact = new Set(candidates.filter(p => path.basename(p).toLowerCase() === segLower).map(normalizeRepoPath));
+    if (exact.size > 1) return null;
+    if (exact.size === 1) return [...exact][0];
   }
   return null;
 }
@@ -525,7 +588,14 @@ export async function resolveWindowWorkspacePath(win, options = {}) {
   }
 
   if (win.documentPath && String(win.documentPath).trim()) {
-    const root = findNearestProjectRootSync(win.documentPath) || normalizeRepoPath(win.documentPath);
+    // AXDocument can be a loose file (for example an image preview) outside
+    // the workspace. Only accept a real directory or an enclosing project.
+    let root = findNearestProjectRootSync(win.documentPath);
+    if (!root) {
+      try {
+        if (fs.statSync(win.documentPath).isDirectory()) root = normalizeRepoPath(win.documentPath);
+      } catch { /* An inaccessible document is not workspace evidence. */ }
+    }
     if (root) {
       return {
         projectPath: root,
@@ -556,12 +626,6 @@ export async function resolveWindowWorkspacePath(win, options = {}) {
     ? options.candidatePaths.map((p) => normalizeRepoPath(p)).filter(Boolean)
     : [];
 
-  let pidDirs = Array.isArray(options.pidCwds) ? options.pidCwds.map((p) => normalizeRepoPath(p)).filter(Boolean) : null;
-  if (!pidDirs && !options.skipDiskInspection && Number(win.pid) > 0) {
-    pidDirs = await getProcessTreeCwdsForPid(win.pid);
-  }
-  pidDirs = pidDirs || [];
-
   const title = String(win.title || options.windowTitle || '').trim();
 
   // 1. Exact window-title segment match against exact-app IDE storage -> PID CWDs -> Known Projects
@@ -569,6 +633,12 @@ export async function resolveWindowWorkspacePath(win, options = {}) {
   if (fromIdeTitle) {
     return { projectPath: fromIdeTitle, source: 'ide_storage_title', branch: readGitBranchSync(fromIdeTitle), confident: true };
   }
+  let pidDirs = Array.isArray(options.pidCwds) ? options.pidCwds.map((p) => normalizeRepoPath(p)).filter(Boolean) : null;
+  if (!pidDirs && !options.skipDiskInspection && Number(win.pid) > 0) {
+    pidDirs = await getProcessTreeCwdsForPid(win.pid);
+  }
+  pidDirs = pidDirs || [];
+
   const fromPidTitle = matchTitleSegmentToPath(title, pidDirs);
   if (fromPidTitle) {
     return { projectPath: fromPidTitle, source: 'pid_cwd_title', branch: readGitBranchSync(fromPidTitle), confident: true };
@@ -660,7 +730,7 @@ export async function verifyWindowMatchesRepo(win, expected = {}, options = {}) 
       detail:
         `Refused to send: target window "${win.title || win.id}" is in "${win.app}"` +
         `${ws.projectPath ? ` (workspace: ${ws.projectPath})` : ''}, ` +
-        `but this repo uses "${expectedApp}"` +
+        `but the requested app is "${expectedApp}"` +
         `${expectedRepo ? ` (${expectedRepo})` : ''}. ` +
         `Open "${expectedApp}" on "${expectedRepo || 'the repo'}" first, or pass an explicit override to force sending anyway.`,
     };
@@ -755,15 +825,18 @@ export async function resolveRepoHandoffTarget({
     });
   }
 
-  const exactMatches = inspected.filter((item) => item.appMatches && item.folderMatches);
+  // History can suggest what to launch, but cannot veto a verified live editor.
+  const requested = explicitApp?.trim();
+  const exactMatches = inspected.filter(item => item.folderMatches &&
+    (requested ? item.appMatches : isDedicatedIdeApp(item.win.app)));
   if (exactMatches.length === 1) {
     const m = exactMatches[0];
     return {
       status: 'matched',
       window: m.win,
       expectedRepo,
-      expectedApp: expectedApp || m.win.app,
-      appSource,
+      expectedApp: m.win.app,
+      appSource: requested ? 'explicit' : 'live_window',
       actualProjectPath: m.projectPath,
       actualBranch: m.branch || pref?.branch,
       workspaceSource: m.source,
@@ -777,11 +850,11 @@ export async function resolveRepoHandoffTarget({
       status: 'ambiguous',
       matches: exactMatches.map((m) => m.win),
       expectedRepo,
-      expectedApp,
-      appSource,
+      expectedApp: requested || undefined,
+      appSource: requested ? 'explicit' : 'live_window',
       mismatchedWindows: [],
       recommendedAction: 'ask_user',
-      detail: `Multiple open ${expectedApp || 'agent'} windows match ${expectedRepo}.`,
+      detail: `Multiple open ${requested || 'agent'} windows match ${expectedRepo}.`,
     };
   }
 
@@ -836,7 +909,7 @@ export async function resolveRepoHandoffTarget({
         mismatchedWindows: wrongAppWindows.map(summarizeMismatch),
         openApp: { app: expectedApp, folder: expectedRepo },
         recommendedAction: 'open_app',
-        detail: `${path.basename(expectedRepo)} uses "${expectedApp}" (${appSource || 'history'}), which is not open; found ${actualSummary}.`,
+        detail: `No window of "${expectedApp}" (${appSource || 'history'}) is open for ${expectedRepo}. Found ${actualSummary}.`,
       };
     }
   } else {

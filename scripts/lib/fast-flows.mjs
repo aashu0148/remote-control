@@ -23,9 +23,11 @@ import {
 } from '../macos/ide-adapters.mjs';
 import {
   appsMatch,
+  isDedicatedIdeApp,
   isSameAppFamily,
   loadRepoHistory,
   normalizeRepoPath,
+  pathsMatchRepo,
   resolveRepoHandoffTarget,
   resolveRepoPreference,
   resolveWindowWorkspacePath,
@@ -270,7 +272,10 @@ async function runPlatformScript(action, args = [], timeoutMs = 20000) {
 async function listLiveWindows() {
   const raw = await runPlatformScript('list-windows', [], 8000);
   const parsed = parseJsonLine(raw);
-  return Array.isArray(parsed) ? parsed : [];
+  if (!Array.isArray(parsed) || (process.platform === 'darwin' && parsed.length === 0)) {
+    throw new Error('Window inventory unavailable. Check desktop access before retrying through the host.');
+  }
+  return parsed;
 }
 
 function summarizeWin(w) {
@@ -423,39 +428,63 @@ export async function executeHandTask(args, injectedDeps = null) {
   const history = injectedDeps?.history || loadRepoHistory({ stewardHome });
   const skipDiskInspection = Boolean(injectedDeps?.skipDiskInspection);
 
-  const windows = await getWindows();
+  const windows = (await getWindows()).map(w => ({ ...w }));
   const exactIdWin = windows.find((w) => String(w.id || '').toLowerCase() === targetQuery.toLowerCase()) || null;
 
-  // Determine intended repo from explicit --repo flag OR from a targetQuery that names a known repo/path
+  if (!exactIdWin && /^(?:mac-(?:ax-)?\d|x11-)/i.test(targetQuery)) {
+    return { exitCode: 1, payload: {
+      ok: false, refused: true, verified: false, delivered: false, reason: 'no_window',
+      error: 'The selected window has closed. Choose a current window.',
+    } };
+  }
+
   const queryWithoutApp = stripAppTokensFromQuery(targetQuery);
+  const namedApp = windows.find(w => appsMatch(targetQuery, w.app))?.app;
+  const queryExplicitApp = !exactIdWin ? namedApp || detectExplicitAppInQuery(targetQuery) : '';
   const queryRepoPref = !exactIdWin
     ? resolveRepoPreference(targetQuery, history) || (queryWithoutApp ? resolveRepoPreference(queryWithoutApp, history) : null)
     : null;
-  const explicitRepoPref = repoFlag ? resolveRepoPreference(repoFlag, history) : null;
-  const intendedRepo = repoFlag
-    ? explicitRepoPref?.repoPath || normalizeRepoPath(repoFlag)
-    : queryRepoPref?.repoPath || '';
-  const activeRepoPref = explicitRepoPref || queryRepoPref;
+  const activeRepoPref = repoFlag ? resolveRepoPreference(repoFlag, history) : queryRepoPref;
+  let intendedRepo = activeRepoPref?.repoPath || '';
+  let expectedApp = appFlag.trim() || exactIdWin?.app || queryExplicitApp;
 
-  const queryExplicitApp = !exactIdWin ? detectExplicitAppInQuery(targetQuery) : '';
-  // Respect remembered app from Known Projects / past tasks when the query only gave a generic family name
-  // (e.g. "Antigravity" when Known Projects says this repo uses "Antigravity IDE"), while honoring a truly
-  // different explicit app (e.g. --app Cursor or "Cursor remote-control").
-  let expectedApp = '';
-  if (appFlag) {
-    expectedApp = appFlag.trim();
-  } else if (activeRepoPref?.preferredApp) {
-    if (queryExplicitApp && !isSameAppFamily(activeRepoPref.preferredApp, queryExplicitApp)) {
-      expectedApp = queryExplicitApp;
-    } else if (queryExplicitApp && appsMatch(queryExplicitApp, activeRepoPref.preferredApp)) {
-      expectedApp = activeRepoPref.preferredApp;
-    } else if (queryExplicitApp && queryExplicitApp.toLowerCase() === 'antigravity ide') {
-      expectedApp = 'Antigravity IDE';
-    } else {
-      expectedApp = activeRepoPref.preferredApp;
+  // A project name can refer to the selected checkout, even if an older
+  // checkout with the same name is in history. Absolute paths stay strict.
+  const name = repoFlag || (!exactIdWin ? queryWithoutApp : '');
+  if (name && !name.includes('/') && name !== '~') {
+    const key = s => s.toLowerCase().replace(/[\s_-]+/g, '-');
+    const scope = (exactIdWin ? [exactIdWin] : windows).filter(w =>
+      expectedApp ? appsMatch(expectedApp, w.app) : isDedicatedIdeApp(w.app));
+    // Raw OS inventory may have only AX document paths or IDE metadata.
+    // Do not seed this lookup with a guessed folder from history.
+    await Promise.all(scope.map(async w => {
+      if (w.projectPath) return;
+      const ws = injectedDeps?.resolveWorkspace ? await injectedDeps.resolveWorkspace(w)
+        : await resolveWindowWorkspacePath(w, { windows, skipDiskInspection });
+      if (ws?.projectPath) w.projectPath = ws.projectPath;
+    }));
+    const live = scope.filter(w => w.projectPath && key(path.basename(w.projectPath)) === key(name));
+    const paths = new Set(live.map(w => normalizeRepoPath(w.projectPath)));
+    if (paths.size > 1) {
+      return { exitCode: 1, payload: { ok: false, refused: true, delivered: false, verified: false,
+        reason: 'ambiguous', ambiguous: true, matches: live.map(summarizeWin), error: 'Choose a specific checkout.' } };
     }
-  } else if (queryExplicitApp) {
-    expectedApp = queryExplicitApp;
+    if (live.length) intendedRepo = normalizeRepoPath(live[0].projectPath);
+  }
+  if (!intendedRepo && repoFlag) {
+    if (!repoFlag.includes('/')) {
+      return { exitCode: 1, payload: { ok: false, refused: true, delivered: false, verified: false,
+        reason: 'no_repo', error: 'Could not verify the requested project. Specify its folder.' } };
+    }
+    intendedRepo = normalizeRepoPath(repoFlag);
+  }
+
+  // A generic family name may fall back to its remembered variant only
+  // when the requested variant has no live window on this project.
+  if (!appFlag && !exactIdWin && queryExplicitApp === 'Antigravity' &&
+      activeRepoPref?.preferredApp && isSameAppFamily(activeRepoPref.preferredApp, queryExplicitApp) &&
+      !windows.some(w => appsMatch(queryExplicitApp, w.app) && w.projectPath && pathsMatchRepo(w.projectPath, intendedRepo))) {
+    expectedApp = activeRepoPref.preferredApp;
   }
 
   let win = null;
@@ -469,7 +498,7 @@ export async function executeHandTask(args, injectedDeps = null) {
         exactIdWin,
         {
           expectedRepo: intendedRepo,
-          expectedApp: appFlag || activeRepoPref?.preferredApp || '',
+          expectedApp,
           allowProjectMismatch,
         },
         {
@@ -523,6 +552,7 @@ export async function executeHandTask(args, injectedDeps = null) {
 
       if (handoffRes.status === 'matched' && handoffRes.window) {
         win = handoffRes.window;
+        expectedApp = win.app;
         checkedWorkspace = {
           app: win.app,
           folder: handoffRes.actualProjectPath || win.projectPath || undefined,
@@ -631,7 +661,7 @@ export async function executeHandTask(args, injectedDeps = null) {
     }
   }
 
-  const effectiveProjectPath = checkedWorkspace?.folder || win.projectPath || win.documentPath || undefined;
+  const effectiveProjectPath = checkedWorkspace?.folder || win.projectPath || undefined;
   const message = rawMessage
     ? stripRoutingPreamble(rawMessage, {
         targetProjectPath: effectiveProjectPath,
@@ -727,6 +757,17 @@ export async function executeHandTask(args, injectedDeps = null) {
           ok,
           verified: ok,
           delivered: Boolean(sendJson.delivered ?? ok),
+          windowId: win.id,
+          window: summarizeWin(win),
+          panel: sendJson.panel || effectivePanel || undefined,
+          selectedChat: sendJson.selectedChat || undefined,
+          expectedChat: sendJson.expectedChat || undefined,
+          actualChat: sendJson.actualChat || undefined,
+          agentStatus: sendJson.agentStatus,
+          agentWorking: sendJson.agentWorking,
+          messageCount: sendJson.messageCount,
+          messageAppearedOnce: sendJson.messageAppearedOnce,
+          duplicateDetected: sendJson.duplicateDetected,
           refused: sendJson.refused || undefined,
           alreadyDelivered: sendJson.alreadyDelivered || undefined,
           queued: sendJson.queued || undefined,
@@ -734,20 +775,11 @@ export async function executeHandTask(args, injectedDeps = null) {
           partialPaste: sendJson.partialPaste || undefined,
           newChatOpened,
           method: sendJson.method || 'ide-action:send-message',
-          panel: sendJson.panel || effectivePanel || undefined,
-          selectedChat: sendJson.selectedChat || undefined,
-          expectedChat: sendJson.expectedChat || undefined,
-          actualChat: sendJson.actualChat || undefined,
           switchedFromTab: sendJson.switchedFromTab || undefined,
-          availableChats: sendJson.availableChats || undefined,
-          messageCount: sendJson.messageCount,
-          messageAppearedOnce: sendJson.messageAppearedOnce,
-          duplicateDetected: sendJson.duplicateDetected,
-          agentStatus: sendJson.agentStatus,
-          agentWorking: sendJson.agentWorking,
-          chatTail: sendJson.chatTail || undefined,
           deliveryCheck: sendJson.deliveryCheck || undefined,
           checked: checkedWorkspace || undefined,
+          availableChats: sendJson.availableChats || undefined,
+          chatTail: sendJson.chatTail || undefined,
           replyText: ok ? replyText : undefined,
           reason: ok ? undefined : sendJson.reason || undefined,
           expectedRepo: sendJson.expectedRepo || undefined,
@@ -756,7 +788,6 @@ export async function executeHandTask(args, injectedDeps = null) {
           workspaceMismatch: sendJson.workspaceMismatch || undefined,
           workspaceMismatchReason: sendJson.workspaceMismatchReason || undefined,
           conversationWorkspace: sendJson.conversationWorkspace || undefined,
-          window: summarizeWin(win),
           detail: ok ? sendJson.detail || `Delivered task to ${win.app} (${win.title})` : undefined,
           error: ok ? undefined : sendJson.error || 'Delivery verification failed',
         },

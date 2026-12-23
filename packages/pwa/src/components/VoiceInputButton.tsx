@@ -4,8 +4,8 @@ import { api } from '../api';
 
 export type VoiceRecorderState = 'idle' | 'recording' | 'transcribing';
 
-const TARGET_SAMPLE_RATE = 16000;
-const CHUNK_SAMPLES = 3200; // 200ms @ 16kHz = 6.4 KB per binary WS frame
+export const TARGET_SAMPLE_RATE = 16000;
+export const CHUNK_SAMPLES = 3200; // 200ms @ 16kHz = 6.4 KB per binary WS frame
 
 function writeAscii(view: DataView, offset: number, str: string): void {
   for (let i = 0; i < str.length; i++) {
@@ -17,7 +17,7 @@ function writeAscii(view: DataView, offset: number, str: string): void {
  * Wraps raw 16kHz mono Int16 LE PCM chunks into a valid WAV Blob (used only
  * if WebSocket streaming drops mid-recording and we fall back to HTTP POST).
  */
-function wrapInt16ChunksAsWav(chunks: Uint8Array[]): Blob {
+export function wrapInt16ChunksAsWav(chunks: Uint8Array[]): Blob {
   let totalBytes = 0;
   for (const c of chunks) totalBytes += c.byteLength;
   const header = new ArrayBuffer(44);
@@ -43,7 +43,7 @@ function wrapInt16ChunksAsWav(chunks: Uint8Array[]): Blob {
  * Downsamples a Float32 frame from `srcRate` to 16kHz Int16 LE using a continuous
  * phase accumulator so chunks stitch seamlessly with zero clicks or drift.
  */
-function downsampleFloatToInt16(
+export function downsampleFloatToInt16(
   input: Float32Array,
   srcRate: number,
   phaseRef: { phase: number },
@@ -68,7 +68,7 @@ function downsampleFloatToInt16(
   return out.subarray(0, outIdx);
 }
 
-const WORKLET_SOURCE = `
+export const WORKLET_SOURCE = `
 class StewardPcmProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
@@ -178,13 +178,27 @@ export function computeVoiceWaveformBars(
   return { level: normalized, isSpeaking: true, bars };
 }
 
+export function isVoiceStopCommand(text: string): boolean {
+  return /^[\s.,!?]*(?:(?:please|wait|hold\s+on)[\s,]+)?(?:stop|cancel|halt|abort|pause|stop\s+steward|stop\s+it|cancel\s+that|stop\s+now|stop\s+right\s+now)[\s.,!?]*$/i.test(
+    text,
+  );
+}
+
 export interface UseVoiceInputOptions {
   enabled: boolean;
   onTranscript: (text: string) => void;
+  onPartialTranscript?: (text: string) => void;
+  autoFinishOnSilence?: boolean;
   onError?: (message: string) => void;
 }
 
-export function useVoiceInput({ enabled, onTranscript, onError }: UseVoiceInputOptions) {
+export function useVoiceInput({
+  enabled,
+  onTranscript,
+  onPartialTranscript,
+  autoFinishOnSilence = false,
+  onError,
+}: UseVoiceInputOptions) {
   const [state, setState] = useState<VoiceRecorderState>('idle');
   const [elapsedSec, setElapsedSec] = useState(0);
   const [partialText, setPartialText] = useState('');
@@ -210,6 +224,10 @@ export function useVoiceInput({ enabled, onTranscript, onError }: UseVoiceInputO
   const finishedRef = useRef(false);
   const wsFailedRef = useRef(false);
   const stopRecordingRef = useRef<() => void>(() => undefined);
+  const onPartialRef = useRef(onPartialTranscript);
+  onPartialRef.current = onPartialTranscript;
+  const autoFinishRef = useRef(autoFinishOnSilence);
+  autoFinishRef.current = autoFinishOnSilence;
 
   const stopAudioCapture = useCallback(() => {
     if (meterRafRef.current !== null) {
@@ -408,6 +426,7 @@ export function useVoiceInput({ enabled, onTranscript, onError }: UseVoiceInputO
         };
         if (msg.type === 'partial' && typeof msg.text === 'string') {
           setPartialText(msg.text);
+          onPartialRef.current?.(msg.text);
         } else if (msg.type === 'final') {
           const finalText = (msg.text ?? '').trim();
           closeSocket();
@@ -482,9 +501,12 @@ export function useVoiceInput({ enabled, onTranscript, onError }: UseVoiceInputO
       let lastMeterUpdate = 0;
       let tick = 0;
       let smoothedRms = 0;
+      let speechAccumMs = 0;
+      let silenceSinceMs: number | null = null;
       const sampleMeter = (now: number) => {
         if (!analyserRef.current) return;
         if (now - lastMeterUpdate >= 55) {
+          const dt = lastMeterUpdate > 0 ? Math.min(200, now - lastMeterUpdate) : 55;
           lastMeterUpdate = now;
           tick += 1;
           let rms = 0;
@@ -507,6 +529,19 @@ export function useVoiceInput({ enabled, onTranscript, onError }: UseVoiceInputO
           setIsSpeaking(next.isSpeaking);
           setAudioLevel(next.level);
           setWaveformBars(next.bars);
+
+          if (next.isSpeaking) {
+            speechAccumMs += dt;
+            silenceSinceMs = null;
+          } else if (autoFinishRef.current && speechAccumMs >= 350 && !finishedRef.current) {
+            if (silenceSinceMs === null) {
+              silenceSinceMs = now;
+            } else if (now - silenceSinceMs >= 1150) {
+              silenceSinceMs = null;
+              stopRecordingRef.current();
+              return;
+            }
+          }
         }
         meterRafRef.current = window.requestAnimationFrame(sampleMeter);
       };
@@ -768,6 +803,14 @@ export const VoiceRecordingPill: React.FC<VoiceRecordingPillProps> = ({ voice })
           </span>
         </button>
       </div>
+      {voice.partialText.trim().length > 0 && (
+        <div
+          data-testid="voice-partial-caption"
+          className="mt-1.5 mx-auto max-w-[330px] px-3.5 py-1.5 rounded-2xl bg-slate-950/90 dark:bg-[#161c28]/95 border border-white/12 text-[13px] text-emerald-100 leading-snug text-center shadow-lg backdrop-blur-xl line-clamp-2"
+        >
+          {voice.partialText.trim()}
+        </div>
+      )}
     </div>
   );
 };

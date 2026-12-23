@@ -342,6 +342,7 @@ final class StewardStore: ObservableObject {
     @Published var claudeVersion: String = "Checking…"
     @Published var claudeHealthy: Bool = true
     @Published var claudeIssueReason: String?
+    @Published var codexReady: Bool = false
 
     // Editable Settings form (Anthropic Claude CLI only — default Opus 5.5)
     @Published var cfgModel: String = "opus"
@@ -802,18 +803,18 @@ final class StewardStore: ObservableObject {
                     self.postInternal("/internal/control/pause")
                 }
 
-                // Detect ONLY new Claude CLI runtime errors (after app launch or last Re-check)
+                // Detect ONLY new AI CLI runtime errors (after app launch or last Re-check)
                 if let latestAi = decoded.audit.first(where: { $0.action == "claude_cli_request" }) {
                     let entryDate = Self.isoFormatter.date(from: latestAi.timestamp)
                         ?? Self.isoFormatterPlain.date(from: latestAi.timestamp)
                     if let entryDate, entryDate > self.claudeAlertCutoff {
-                        if latestAi.outcome == "error" {
+                        if latestAi.outcome == "error" && !self.codexReady {
                             var clean = latestAi.summary.trimmingCharacters(in: .whitespacesAndNewlines)
                             while clean.hasPrefix("Error:") {
                                 clean = String(clean.dropFirst("Error:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                             }
                             self.claudeHealthy = false
-                            self.claudeIssueReason = "Claude CLI error: \(clean). Check that Claude Code is logged in."
+                            self.claudeIssueReason = "AI CLI error: \(clean). Check that Claude Code or Codex CLI is signed in."
                         } else if latestAi.outcome == "ok" && !self.claudeHealthy {
                             self.claudeHealthy = true
                             self.claudeIssueReason = nil
@@ -1645,32 +1646,69 @@ final class StewardStore: ObservableObject {
         conn.start(queue: .global(qos: .utility))
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            var foundBin: String?
-            var ver = "Not installed"
+            var foundClaudeBin: String?
+            var claudeVer = ""
             for bin in ["/opt/homebrew/bin/claude", "/usr/local/bin/claude"] {
                 if FileManager.default.isExecutableFile(atPath: bin) {
                     let (code, out, _) = Self.runCli(bin, ["--version"])
                     if code == 0 {
-                        foundBin = bin
-                        ver = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                        foundClaudeBin = bin
+                        claudeVer = out.trimmingCharacters(in: .whitespacesAndNewlines)
                         break
                     }
                 }
             }
-            var healthy = foundBin != nil
-            var reason: String? = foundBin == nil ? "Claude Code CLI was not found. Install & sign into `claude` so Steward's AI brain can run." : nil
 
-            if let bin = foundBin {
+            var claudeAuthOk = false
+            if let bin = foundClaudeBin {
                 let (authCode, authOut, authErr) = Self.runCli(bin, ["auth", "status"])
                 let combined = (authOut + " " + authErr).lowercased()
-                if authCode != 0 || combined.contains("not logged in") || combined.contains("unauthenticated") {
-                    healthy = false
-                    reason = "Claude Code CLI is not signed in. Run `claude auth login` in Terminal, then click Re-check."
+                claudeAuthOk = authCode == 0 && !combined.contains("not logged in") && !combined.contains("unauthenticated")
+            }
+
+            var foundCodexBin: String?
+            var codexVer = ""
+            for bin in ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"] {
+                if FileManager.default.isExecutableFile(atPath: bin) {
+                    let (code, out, _) = Self.runCli(bin, ["--version"])
+                    if code == 0 {
+                        foundCodexBin = bin
+                        codexVer = out.trimmingCharacters(in: .whitespacesAndNewlines)
+                        break
+                    }
                 }
             }
 
+            var codexAuthOk = false
+            if let bin = foundCodexBin {
+                let (loginCode, loginOut, loginErr) = Self.runCli(bin, ["login", "status"])
+                let combined = (loginOut + " " + loginErr).lowercased()
+                codexAuthOk = loginCode == 0 && !combined.contains("not logged in")
+            }
+
+            let healthy = claudeAuthOk || codexAuthOk
+            let displayVer: String
+            if claudeAuthOk && codexAuthOk {
+                displayVer = "\(claudeVer) · Codex fallback ready"
+            } else if claudeAuthOk {
+                displayVer = claudeVer
+            } else if codexAuthOk {
+                displayVer = "\(codexVer) (Codex active)"
+            } else if foundClaudeBin != nil {
+                displayVer = claudeVer
+            } else if foundCodexBin != nil {
+                displayVer = codexVer
+            } else {
+                displayVer = "Not installed"
+            }
+
+            let reason: String? = healthy
+                ? nil
+                : "Neither Claude Code nor Codex CLI is signed in. Run `claude auth login` or `codex login` in Terminal, then click Re-check."
+
             Task { @MainActor in
-                self?.claudeVersion = ver
+                self?.codexReady = codexAuthOk
+                self?.claudeVersion = displayVer
                 self?.claudeHealthy = healthy
                 self?.claudeIssueReason = reason
                 if healthy {
@@ -3648,6 +3686,7 @@ final class StewardMainWindow: NSWindow {
 final class StewardAppDelegate: NSObject, NSApplicationDelegate {
     private let store = StewardStore()
     private var mainWindow: StewardMainWindow!
+    private var overlayController: DesktopOverlayController?
     private var statusItem: NSStatusItem!
     private var statusDotView: NSView?
     private var menuStatusItem: NSMenuItem!
@@ -3670,6 +3709,12 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
         setupMainMenu()
         setupMainWindow()
         setupMenuBar()
+        let overlay = DesktopOverlayController(
+            baseUrlProvider: { [weak self] in self?.store.baseUrl ?? "http://127.0.0.1:8443" },
+            tokenProvider: { [weak self] in self?.store.internalToken ?? "" }
+        )
+        overlay.startPolling()
+        overlayController = overlay
 
         store.onBannerSync = { [weak self] in
             self?.syncStatusAndMenu()
@@ -3700,6 +3745,7 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        overlayController?.stop()
         store.stopChildProcesses()
     }
 
@@ -3922,10 +3968,15 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-MainActor.assumeIsolated {
-    let app = NSApplication.shared
-    app.setActivationPolicy(.regular)
-    let delegate = StewardAppDelegate()
-    app.delegate = delegate
-    app.run()
+@main
+struct StewardAppMain {
+    static func main() {
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.regular)
+            let delegate = StewardAppDelegate()
+            app.delegate = delegate
+            app.run()
+        }
+    }
 }

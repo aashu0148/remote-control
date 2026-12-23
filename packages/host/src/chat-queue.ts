@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
 import path from 'node:path';
-import type { MediaAttachment, QueuedChatItem } from '@steward/shared';
+import type { ClientViewportContext, MediaAttachment, QueuedChatItem } from '@steward/shared';
 
 export interface EnqueueChatInput {
   id?: string;
@@ -14,6 +14,7 @@ export interface EnqueueChatInput {
   attachmentIds?: string[];
   liveViewActive?: boolean;
   recoveryAction?: 'continue' | 'retry';
+  clientContext?: ClientViewportContext;
 }
 
 export interface ChatQueueCallbacks {
@@ -164,6 +165,7 @@ export class ChatQueueManager {
         input.attachmentIds && input.attachmentIds.length > 0 ? [...input.attachmentIds] : undefined,
       liveViewActive: input.liveViewActive,
       recoveryAction: input.recoveryAction,
+      clientContext: input.clientContext ? { ...input.clientContext } : undefined,
     };
   }
 

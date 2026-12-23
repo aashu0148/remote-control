@@ -21,6 +21,7 @@ import {
   loadRepoHistory,
   verifyWindowMatchesRepo,
 } from '../lib/repo-context.mjs';
+import { executeReadChatsAction } from '../lib/ide-chat-summaries.mjs';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -561,7 +562,7 @@ const ACTIVE_WORKING_TEXT_RE =
   /\b(?:esc\s+to\s+interrupt|claude\s+is\s+working|agent\s+is\s+working|queue\s+another\s+message|generating\s+response|running\s+command|(?:thinking|working|analyzing|planning|searching|reading|editing|executing|streaming|compiling|building|testing)\s*(?:\.{2,3}|…))\b/i;
 
 const TRAILING_WORKING_LINE_RE =
-  /^\s*(?:thinking|working|generating|running|analyzing|planning|searching|reading|editing|thought\s+for\s+\d+s?)\s*(?:\.{2,3}|…)?\s*$/i;
+  /^\s*(?:thinking|working|generating|running|analyzing|planning|searching|reading|editing)\s*(?:\.{2,3}|…)?\s*$/i;
 
 const BRAILLE_SPINNER_RE = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
 
@@ -2315,6 +2316,25 @@ export async function runIdeAction(params, injectedDeps) {
     };
   }
 
+  if (action === 'read-chats') {
+    return executeReadChatsAction({
+      adapter,
+      pid,
+      app,
+      windowId,
+      bundleId,
+      limit: params.limit,
+      maxCharsPerChat: params.maxCharsPerChat,
+      preferUi: Boolean(params.preferUi),
+      localOnly: Boolean(params.localOnly),
+      brainDir: params.brainDir,
+      readOnlyMode: Boolean(params.readOnlyMode) || process.env.STEWARD_READ_ONLY_MODE === '1',
+      deps,
+      runSingleAction: (subParams) => runIdeAction(subParams, deps),
+      extractChatFromRaw: (rawText) => extractChatContent(rawText, { elements: [] }, adapter, {}).text || rawText,
+    });
+  }
+
   // Read-only reply fetch does NOT need to steal focus unless needed
   if (action === 'read-reply') {
     const read = await deps.readText(pid, app, windowId).catch((err) => ({
@@ -2387,7 +2407,7 @@ export async function runIdeAction(params, injectedDeps) {
       };
     }
 
-    if (wsMismatch.mismatch && requestedReadChat && !allowProjectMismatch) {
+    if (wsMismatch.mismatch && requestedReadChat && intendedRepo && !allowProjectMismatch) {
       return {
         ok: false,
         verified: false,

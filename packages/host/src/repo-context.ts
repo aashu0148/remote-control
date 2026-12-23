@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentTask, WindowEntry } from '@steward/shared';
@@ -148,12 +149,41 @@ export function isSameAppFamily(expectedApp: string, actualApp: string): boolean
   return false;
 }
 
+function resolveGitCommonDirSync(projectPath: string): string | null {
+  try {
+    const dotGit = path.join(projectPath, '.git');
+    const st = fsSync.statSync(dotGit);
+    if (st.isDirectory()) return normalizeRepoPath(dotGit);
+    if (st.isFile()) {
+      const pointer = fsSync.readFileSync(dotGit, 'utf8').trim();
+      const m = pointer.match(/^gitdir:\s*(.+)$/i);
+      if (m) {
+        const gitDir = path.isAbsolute(m[1].trim()) ? m[1].trim() : path.resolve(projectPath, m[1].trim());
+        const commonFile = path.join(gitDir, 'commondir');
+        if (fsSync.existsSync(commonFile)) {
+          const rel = fsSync.readFileSync(commonFile, 'utf8').trim();
+          return normalizeRepoPath(path.isAbsolute(rel) ? rel : path.resolve(gitDir, rel));
+        }
+        return normalizeRepoPath(gitDir);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export function pathsMatchRepo(actualPath: string, expectedRepoPath: string): boolean {
   const act = normalizeRepoPath(actualPath);
   const exp = normalizeRepoPath(expectedRepoPath);
   if (!act || !exp) return false;
   if (act === exp) return true;
-  return act.startsWith(exp + path.sep);
+  if (act.startsWith(exp + path.sep)) return true;
+  // Recognize git worktrees sharing the same git common dir
+  const actCommon = resolveGitCommonDirSync(act);
+  const expCommon = resolveGitCommonDirSync(exp);
+  if (actCommon && expCommon && actCommon === expCommon) return true;
+  return false;
 }
 
 export function parseKnownProjectsMarkdown(markdown: string): KnownProjectEntry[] {
@@ -366,7 +396,7 @@ export function extractRepoReferenceFromText(
 
   candidates.sort((a, b) => b.token.length - a.token.length);
   for (const c of candidates) {
-    const escaped = c.token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escaped = c.token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[\s_-]+/g, '[\\s_-]+');
     const re = new RegExp(`(?:^|[^a-zA-Z0-9])${escaped}(?:$|[^a-zA-Z0-9])`, 'i');
     if (re.test(trimmed)) {
       return c.repoPath;
@@ -449,7 +479,7 @@ export function verifyWindowForRepo(
       detail:
         `Refused to send: target window "${win.title || win.id}" is in "${win.app}"` +
         `${actualProjectPath ? ` (workspace: ${actualProjectPath})` : ''}, ` +
-        `but this repo uses "${expectedApp}"${expectedRepo ? ` (${expectedRepo})` : ''}.`,
+        `but the requested app is "${expectedApp}"${expectedRepo ? ` (${expectedRepo})` : ''}.`,
     };
   }
 
@@ -527,15 +557,18 @@ export function resolveRepoHandoffTarget(input: {
     };
   });
 
-  const exactMatches = inspected.filter((item) => item.appMatches && item.folderMatches);
+  // History can suggest what to launch, but cannot veto a verified live editor.
+  const requested = input.explicitApp?.trim();
+  const exactMatches = inspected.filter(item => item.folderMatches &&
+    (requested ? item.appMatches : isDedicatedIdeApp(item.win.app)));
   if (exactMatches.length === 1) {
     const m = exactMatches[0];
     return {
       status: 'matched',
       window: m.win,
       expectedRepo,
-      expectedApp: expectedApp || m.win.app,
-      appSource,
+      expectedApp: m.win.app,
+      appSource: requested ? 'explicit' : 'live_window',
       actualApp: m.win.app,
       actualProjectPath: m.projectPath,
       actualBranch: m.branch || pref?.branch,
@@ -549,11 +582,11 @@ export function resolveRepoHandoffTarget(input: {
       status: 'ambiguous',
       matches: exactMatches.map((m) => m.win),
       expectedRepo,
-      expectedApp,
-      appSource,
+      expectedApp: requested || undefined,
+      appSource: requested ? 'explicit' : 'live_window',
       mismatchedWindows: [],
       recommendedAction: 'ask_user',
-      detail: `Multiple open ${expectedApp || 'agent'} windows match ${expectedRepo}.`,
+      detail: `Multiple open ${requested || 'agent'} windows match ${expectedRepo}.`,
     };
   }
 
@@ -607,7 +640,7 @@ export function resolveRepoHandoffTarget(input: {
         mismatchedWindows: wrongAppWindows.map(toSummary),
         openApp: { app: expectedApp, folder: expectedRepo },
         recommendedAction: 'open_app',
-        detail: `${path.basename(expectedRepo)} uses "${expectedApp}" (${appSource || 'history'}), which is not open; found ${actualSummary}.`,
+        detail: `No window of "${expectedApp}" (${appSource || 'history'}) is open for ${expectedRepo}. Found ${actualSummary}.`,
       };
     }
   } else {

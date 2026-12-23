@@ -302,7 +302,7 @@ describe('Issue 2: Pending relay/delegation intent continuity across messages', 
     expect(claudeSpy).toHaveBeenCalledTimes(1);
     const systemPrompt = claudeSpy.mock.calls[0][1];
     expect(systemPrompt).toContain('ACTIVE PENDING RELAY/DELEGATION INTENT');
-    expect(systemPrompt).toContain('[PENDING RELAY INTENT -> "VS Code"]');
+    expect(claudeSpy.mock.calls[0][0]).toContain('[PENDING RELAY INTENT -> "VS Code"]');
 
     // Now sending items triggers interactive confirmation with both VS Code windows instead of calling Claude
     claudeSpy.mockClear();
@@ -360,8 +360,9 @@ describe('Issue 3: Fast OS actions, fast paths (hand-task & switch-window), and 
     expect(sysPrompt).toContain('ide-action');
     expect(sysPrompt).toContain('click-element');
     expect(sysPrompt).toContain('inspect-ui');
-    expect(sysPrompt).toContain('Saved Fast Recipes (CHECK THESE FIRST');
-    expect(sysPrompt).toContain('antigravity-fresh-chat');
+    const turnContext = claudeSpy.mock.calls[0][0];
+    expect(turnContext).toContain('Saved Fast Recipes (CHECK THESE FIRST');
+    expect(turnContext).toContain('antigravity-fresh-chat');
 
     // Skill doc mentions ide-action, click-element, hand-task, switch-window, recipe
     const skillMd = await fs.readFile(path.join(REPO_ROOT, 'skills/drive-coding-agent/SKILL.md'), 'utf8');
@@ -496,5 +497,198 @@ describe('Issue 3: Fast OS actions, fast paths (hand-task & switch-window), and 
     // Delete recipe
     const delOut = await execFileAsync(osSh, ['recipe', 'delete', 'hello-fast'], { env });
     expect(JSON.parse(delOut.stdout.trim()).deleted).toBe('hello-fast');
+  });
+});
+describe('Desktop operator routing', () => {
+  it.runIf(process.platform === 'darwin')('keeps the app and its Chrome tab distinct across three chat turns', async () => {
+    const { runtime, token, runner } = await startTestHost();
+    const model = vi.spyOn(runtime.agent as any, 'executeClaudeTurn').mockResolvedValue({ markdown: 'model', steps: [] });
+    let running = false;
+    const os = vi.spyOn(runner, 'runOsScript').mockImplementation(async (action, args) => {
+      if (action === 'open-app') {
+        running = true;
+        return JSON.stringify({ ok: true, opened: true, pid: 777, windowId: 'mac-77' });
+      }
+      if (action === 'list-windows') return JSON.stringify([
+        { ...makeWin({ app: 'Google Chrome', title: 'ChatGPT', pid: 778 }), focused: !running },
+        ...(running ? [makeWin({ app: 'ChatGPT', id: 'mac-77', focused: true, pid: 777 })] : []),
+      ]);
+      if (action === 'close-app') {
+        expect(args).toEqual(['ChatGPT', '777']);
+        running = false;
+        return '{"ok":true,"closed":true,"terminated":true}';
+      }
+      if (action === 'chrome') return '{"ok":true,"tabId":"123"}';
+      return '{}';
+    });
+    const chat = (message: string) => request(runtime.app).post('/api/chat')
+      .set('Authorization', `Bearer ${token}`).send({ message, channel: 'general', async: false }).expect(200);
+    expect((await chat('open chat gpt')).body.markdown).toContain('Opened **ChatGPT**');
+    expect((await chat('close it')).body.markdown).toContain('Closed **ChatGPT**');
+    expect((await chat('open it in a new Chrome tab')).body.markdown).toContain('Chrome tab');
+    expect(model).not.toHaveBeenCalled();
+    expect(os.mock.calls.filter(([a]) => a === 'open-app').map(c => c[1])).toEqual([['ChatGPT']]);
+    expect(os.mock.calls.find(([a]) => a === 'chrome')?.[1]).toEqual(['open-url', 'https://chatgpt.com/', '--front']);
+    os.mockClear();
+    await chat('open a document in a new Chrome tab');
+    await chat('open ChatGPT, close it and open it in Chrome');
+    expect(model).toHaveBeenCalledTimes(2);
+    expect(os.mock.calls.some(([a]) => ['open-app', 'close-app', 'chrome'].includes(a))).toBe(false);
+  });
+
+  it('refuses to reuse stale targets or continue after an unverified quit or focus', async () => {
+    const { executePlaybookLifecycleStep } = await import('../scripts/lib/live-playbook-steps.mjs');
+    const ctx = { baseApp: 'Calculator', basePid: 42, baseWin: 'mac-17', focusState: { focused: true } };
+    const quit = vi.fn().mockResolvedValue('{"ok":true,"closed":true,"terminated":false}');
+    expect(await executePlaybookLifecycleStep({ closeApp: 'Calculator' }, ctx, quit)).toMatchObject({ ok: false });
+    expect(quit.mock.calls[0][0]).toEqual(['quit-app', 'Calculator', '42', '--async-wait']);
+    const focus = vi.fn().mockResolvedValueOnce('[{"app":"Code","id":"mac-99","pid":9}]').mockResolvedValueOnce('{}');
+    expect(await executePlaybookLifecycleStep({ switchWindow: 'mac-99' }, ctx, focus)).toMatchObject({ ok: false });
+    expect(focus.mock.calls[0][0]).toEqual(['list-windows', '--window', 'mac-99']);
+    expect(await executePlaybookLifecycleStep({ chrome: { op: 'close' } }, ctx, focus)).toMatchObject({ ok: false });
+  });
+});
+
+describe('Coding agent ownership', () => {
+  async function startWindowChat() {
+    const { runtime, token } = await startTestHost();
+    const windows = [
+      makeWin({ id: 'mac-11', projectPath: '/demo/other', focused: true }),
+      makeWin({ id: 'mac-12', projectPath: '/demo/star-map', title: 'star-map — Code' }),
+      makeWin({ id: 'mac-13', projectPath: '/demo/star-map', title: 'star-map — Antigravity',
+        app: 'Antigravity', agentKind: 'antigravity' }),
+    ];
+    vi.spyOn(runtime.inventory, 'refresh').mockImplementation(async () => windows);
+    const model = vi.spyOn(runtime.agent as any, 'executeClaudeTurn').mockResolvedValue({ markdown: 'model', steps: ['model'] });
+    const focus = vi.spyOn(runtime.relay, 'focusWindow').mockImplementation(async id => {
+      for (const w of windows) w.focused = w.id === id;
+      return { ok: true, focused: true, verified: true, window: windows.find(w => w.focused)! };
+    });
+    const send = vi.spyOn(runtime.relay, 'handTaskToWindow').mockResolvedValue({
+      delivered: true, windowId: 'mac-12', app: 'Code', newChatOpened: false, title: 'star-map', message: 'sent',
+    });
+    const chat = async (message: string, channel = 'general') => (await request(runtime.app).post('/api/chat')
+      .set('Authorization', `Bearer ${token}`).send({ message, channel, async: false }).expect(200)).body;
+    return { runtime, windows, focus, send, model, chat };
+  }
+
+  it('narrows a spoken editor choice to the original project and delegates "here" to that verified window', async () => {
+    const { chat, focus, send, model, runtime } = await startWindowChat();
+    const question = await chat('Can you go to the star map window?');
+    expect(question.interactivePrompt.options.map((o: { id: string }) => o.id)).toEqual(['win_mac-12', 'win_mac-13']);
+    await chat('I think VS Code.');
+    expect(focus).toHaveBeenCalledExactlyOnceWith('mac-12', expect.anything());
+    expect(runtime.agent.getChatHistory().find(m => m.id === question.id)?.interactivePrompt?.answered).toBe(true);
+    const work = 'Commit all the uncommitted files here.';
+    await chat(work);
+    expect(send).toHaveBeenCalledExactlyOnceWith('mac-12', work,
+      expect.objectContaining({ expectedProjectPath: '/demo/star-map', expectedApp: 'Code' }));
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it('uses a direct window selection for "here" only in the same chat', async () => {
+    const { chat, send } = await startWindowChat();
+    await chat('switch to mac-12');
+    await chat('commit changes here', 'window:mac-11');
+    expect(send).not.toHaveBeenCalled();
+    await chat('commit changes here');
+    expect(send).toHaveBeenCalledExactlyOnceWith('mac-12', 'commit changes here', expect.anything());
+  });
+
+  it('never substitutes a sibling after a picker choice disappears or its workspace changes', async () => {
+    const { chat, windows, focus, send } = await startWindowChat();
+    await chat('go to the star map window');
+    windows[1].pid++;
+    expect((await chat('VS Code')).steps).toContain('focus-window-failed');
+    expect(focus).not.toHaveBeenCalled();
+    await chat('switch to mac-12');
+    windows[1].projectPath = '/demo/replaced';
+    await chat('commit everything here');
+    await chat('switch to mac-12');
+    windows[1].focused = false;
+    windows[0].focused = true;
+    await chat('commit everything here');
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('honors explicit project names and discards a selection on reset', async () => {
+    const { chat, send } = await startWindowChat();
+    await chat('switch to mac-12');
+    await chat('commit changes in the other repo');
+    expect(send).toHaveBeenCalledExactlyOnceWith('mac-11', 'commit changes in the other repo', expect.anything());
+    await chat('switch to mac-12');
+    await chat('/clear');
+    expect((await chat('commit changes here')).interactivePrompt.options).toHaveLength(3);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it('includes locally handled turns when the operator resumes a session', async () => {
+    const { runtime, chat, model } = await startWindowChat();
+    model.mockRestore();
+    vi.spyOn(runtime.agent as any, 'resolveActiveAgentCli').mockReturnValue({ kind: 'codex', binary: 'codex' });
+    vi.spyOn(runtime.agent as any, 'shouldUseCodexAppServer').mockReturnValue(true);
+    const cli = vi.spyOn(runtime.agent, 'invokeClaudeCli').mockResolvedValue({
+      text: 'Checked.', steps: [], skillsUsed: [], trace: [], toolEvents: [], stderr: '', exitCode: 0,
+      cliKind: 'codex', sessionId: 'demo-session',
+    });
+    await chat('What is visible?');
+    await chat('go to the star map window');
+    await chat('I think VS Code.');
+    await chat('What is visible?');
+    expect(cli).toHaveBeenCalledTimes(2);
+    const prompt = cli.mock.calls[1][0];
+    expect(prompt).toContain('[Live Mac Delta Context]');
+    expect(prompt).toContain('User: go to the star map window');
+    expect(prompt).toContain('Steward: Switched to **Code** (star-map — Code)');
+  });
+
+  it('delegates a spoken commit to the verified VS Code workspace without starting an operator model', async () => {
+    const { runtime } = await startTestHost();
+    const windows = [
+      makeWin({ id: 'mac-11', projectPath: '/demo/other', focused: true }),
+      makeWin({ id: 'mac-12', projectPath: '/demo/star-map' }),
+      makeWin({ id: 'mac-13', projectPath: '/demo/star-map', app: 'Cursor', agentKind: 'cursor' }),
+    ];
+    vi.spyOn(runtime.inventory, 'refresh').mockResolvedValue(windows);
+    const model = vi.spyOn(runtime.agent as any, 'executeClaudeTurn').mockResolvedValue({ steps: ['model'] });
+    const send = vi.spyOn(runtime.relay, 'handTaskToWindow').mockResolvedValue({
+      delivered: true, windowId: 'mac-12', app: 'Code', newChatOpened: false, title: 'star-map', message: 'sent',
+    });
+    const result = await runtime.agent.handleRequest('Commit everything which is uncommitted in the star map repo on VS Code.');
+    expect(result.deliveryConfirmed).toBe(true);
+    expect(send).toHaveBeenCalledExactlyOnceWith('mac-12', 'Commit everything which is uncommitted in the star map repo',
+      expect.objectContaining({ expectedProjectPath: '/demo/star-map', expectedApp: 'Code', newChat: false }));
+    expect(model).not.toHaveBeenCalled();
+    expect(result.markdown).toContain('Delivered');
+    send.mockClear();
+    await runtime.agent.handleRequest('Can you also do one thing? Commit all the uncommitted changes in the star map VS Code window.');
+    expect(send).toHaveBeenCalledExactlyOnceWith('mac-12', 'Commit all the uncommitted changes',
+      expect.objectContaining({ expectedProjectPath: '/demo/star-map', expectedApp: 'Code' }));
+    send.mockClear();
+    expect((await runtime.agent.handleRequest('commit all the uncommitted changes')).interactivePrompt?.options).toHaveLength(3);
+    expect((await runtime.agent.handleRequest('Commit changes in the absent repo on VS Code')).deliveryConfirmed).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    expect(model).not.toHaveBeenCalled();
+    await runtime.agent.handleRequest('What changed in the latest commit?');
+    expect(model).toHaveBeenCalledOnce();
+  });
+
+  it('uses the live coding window but never a terminal, mismatched chat, or unverified workspace', async () => {
+    const { runtime } = await startTestHost();
+    const model = vi.spyOn(runtime.agent as any, 'executeClaudeTurn').mockResolvedValue({ steps: ['model'] });
+    const send = vi.spyOn(runtime.relay, 'handTaskToWindow').mockResolvedValue({
+      delivered: false, refused: true, windowId: 'mac-2', app: 'Code', newChatOpened: false, title: 'demo', message: '',
+    });
+    const invalid = [makeWin({ agentKind: 'terminal', app: 'Terminal', projectPath: '/demo' }),
+      makeWin({ id: 'mac-9', projectPath: '/demo', workspaceMismatch: true }), makeWin({ id: 'mac-8' })];
+    vi.spyOn(runtime.inventory, 'refresh').mockResolvedValueOnce(invalid).mockResolvedValue([
+      ...invalid, makeWin({ id: 'mac-2', projectPath: '/demo' }), makeWin({ id: 'mac-3', projectPath: '/other' }),
+    ]);
+    expect((await runtime.agent.handleRequest('Edit server.ts and run tests')).deliveryConfirmed).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    const result = await runtime.agent.handleRequest('Please commit all changes', { clientContext: { liveViewWindowId: 'mac-2' } });
+    expect(send).toHaveBeenCalledExactlyOnceWith('mac-2', 'Please commit all changes', expect.objectContaining({ expectedProjectPath: '/demo' }));
+    expect(result.deliveryConfirmed).toBe(false);
+    expect(model).not.toHaveBeenCalled();
   });
 });

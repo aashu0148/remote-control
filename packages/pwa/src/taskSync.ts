@@ -25,6 +25,8 @@ export function tasksAreEquivalent(a: AgentTask, b: AgentTask): boolean {
     a.waitingOnTaskId !== b.waitingOnTaskId ||
     a.waitingOnTaskShortId !== b.waitingOnTaskShortId ||
     a.staleNote !== b.staleNote ||
+    a.staleReason !== b.staleReason ||
+    a.staleAt !== b.staleAt ||
     a.completedAt !== b.completedAt ||
     a.schedule.enabled !== b.schedule.enabled ||
     a.schedule.nextCheckAt !== b.schedule.nextCheckAt ||
@@ -171,7 +173,7 @@ export function findManagedTaskForWindow(
 
   for (const t of tasks) {
     if (!taskMatchesWindow(t, win)) continue;
-    if (t.status !== 'completed' && t.status !== 'failed') {
+    if (t.status !== 'completed' && t.status !== 'failed' && t.status !== 'stale') {
       if (!activeCandidate || (t.isChecking && !activeCandidate.isChecking)) {
         activeCandidate = t;
       }

@@ -7,7 +7,7 @@ description: Inspect any running AI coding tool (Antigravity, VS Code Claude/Cod
 
 ## Check Before Acting (Mandatory — Never Guess)
 Before ANY outward action (`hand-task`, `ide-action`, `relay-message`, `open-app`, `paste-media`):
-1. **Confirm target app**: Resolve which exact app the repo uses from Known Projects (`memory/projects.md`) and past/active tasks first. Treat `Antigravity IDE` and `Antigravity` (or `Code` and `Code - Insiders`) as distinct apps — never silently substitute one for the other.
+1. **Confirm the target app** by honoring the selected window or named editor and verifying its live folder. Several editors may share a project. Ask which window to use when several match. Use project history only to suggest what to open if no matching editor is running.
 2. **Confirm real workspace folder**: Check the window's actual open folder (`project=` in Open Windows or `scripts/steward-os.sh window-context <pid>`). ALWAYS pass `--repo "<abs-path>"` to `hand-task` (or `expectedProjectPath` / `expectedApp` in `ide-action send-message`). Both refuse by default when the window's project or app does not match (`--allow-project-mismatch` / `allowProjectMismatch: true` is explicit override only).
 3. **If mismatched or closed**: Open the right app on the right folder (`scripts/steward-os.sh open-app "<App>" "<repo-path>"`) and verify the new window, OR ask the user. NEVER send into a mismatched window.
 4. **Confirm branch & current state, and say what was checked**: Verify git branch and live window/chat state before sending or replying, and state concisely in your reply what you checked (app, folder, branch, current state).
@@ -66,7 +66,8 @@ Routing words from the user are instructions for **Steward** (which app/window/r
    - Send a prompt directly to the verified chat composer (focus-checked before every click/paste/key, refuses by default if `expectedProjectPath` or `expectedApp` doesn't match the window unless `allowProjectMismatch: true`, with no-double-send guard AND built-in post-send chat readback returning `deliveryCheck`: `messageCount`, `messageAppearedOnce`, `agentStatus: "working" | "idle"`, `chatTail` — skip any separate `read-reply` call when `ok: true` & `verified: true`!):
      `scripts/steward-os.sh ide-action send-message <agent-kind> <pid> "<App>" <win-id> "<bundle-id>" '{"message":"<clean instruction>","expectedProjectPath":"/abs/path/to/repo","expectedApp":"<App>"}'`
      (With media: `'{"message":"<clean instruction>","expectedProjectPath":"/abs/path/to/repo","mediaPaths":["/abs/path/to/image.png"]}'`.)
-   - List past chats or switch to an existing chat:
+   - List past chats, summarize multiple recent chats in ONE call (~100 ms), or switch to an existing chat:
+     `scripts/steward-os.sh ide-action read-chats <agent-kind> <pid> "<App>" <win-id> "<bundle-id>" '{"limit":10}'`
      `scripts/steward-os.sh ide-action list-chats <agent-kind> <pid> "<App>" <win-id> "<bundle-id>"`
      `scripts/steward-os.sh ide-action switch-chat <agent-kind> <pid> "<App>" <win-id> "<bundle-id>" '{"chatTitle":"<title>"}'`
 4. **AX UI inspection & targeted element click (`inspect-ui` / `click-element`)**:

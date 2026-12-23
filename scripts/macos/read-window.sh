@@ -59,27 +59,43 @@ if [[ -x "$HELPER" && -n "$PID" ]]; then
   AX_STATUS=0
   AX_JSON="$("$HELPER" read-ax "$PID" "$WIN_ID" 2>/dev/null)" || AX_STATUS=$?
   if [[ -n "$AX_JSON" ]]; then
-    AX_PARSED="$(node -e '
+    AX_EVAL="$(node -e '
       try {
         const d = JSON.parse(process.argv[1]);
+        const winArg = process.argv[2] || undefined;
         const err = typeof d.error === "string" && d.error.trim() ? d.error.trim() : "";
-        const hasText = ((d.text || "").trim().length > 10 || (d.dialogs || []).length > 0) ? "1" : "0";
-        console.log(JSON.stringify({ err, hasText, matchedWindow: d.matchedWindow }));
+        const cleanText = String(d.text || "").replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "").trim();
+        const dialogs = Array.isArray(d.dialogs) ? d.dialogs : [];
+        if (err) {
+          console.log("ERR\t" + err);
+        } else if (cleanText.length > 0 || dialogs.length > 0) {
+          console.log("OK\t" + JSON.stringify({
+            source: "accessibility",
+            text: cleanText,
+            dialogs,
+            windowId: d.windowId || winArg,
+            windowTitle: d.focusedTitle || undefined,
+            truncated: Boolean(d.truncated) || undefined,
+          }));
+        } else {
+          console.log("EMPTY\t");
+        }
       } catch {
-        console.log(JSON.stringify({ err: "", hasText: "0" }));
+        console.log("EMPTY\t");
       }
-    ' "$AX_JSON")"
-    AX_ERROR="$(node -e 'const p = JSON.parse(process.argv[1]); console.log(p.err || "");' "$AX_PARSED")"
-    HAS_TEXT="$(node -e 'const p = JSON.parse(process.argv[1]); console.log(p.hasText || "0");' "$AX_PARSED")"
+    ' "$AX_JSON" "$WIN_ID")"
+    AX_TAG="${AX_EVAL%%$'\t'*}"
+    AX_REST="${AX_EVAL#*$'\t'}"
 
-    if [[ -n "$AX_ERROR" ]]; then
+    if [[ "$AX_TAG" == "ERR" ]]; then
+      AX_ERROR="$AX_REST"
       # Hard window mismatch (closed, wrong PID, invalid ID) or --no-ocr: fail explicitly instead of silently reading another window
       if [[ "$NO_OCR" == "--no-ocr" || "$AX_ERROR" == "window_not_found" || "$AX_ERROR" == "window_pid_mismatch" || "$AX_ERROR" == "invalid_window_id" ]]; then
         node -e 'console.log(JSON.stringify({source:"none", text:"", dialogs:[], windowId: process.argv[1] || undefined, matchedWindow: false, error: process.argv[2]}))' "$WIN_ID" "$AX_ERROR"
         exit 1
       fi
-    elif [[ "$HAS_TEXT" == "1" ]]; then
-      node -e 'const d=JSON.parse(process.argv[1]); console.log(JSON.stringify({source:"accessibility", text:d.text, dialogs:d.dialogs||[], windowId: d.windowId || process.argv[2] || undefined, windowTitle: d.focusedTitle || undefined}))' "$AX_JSON" "$WIN_ID"
+    elif [[ "$AX_TAG" == "OK" ]]; then
+      echo "$AX_REST"
       exit 0
     fi
   elif [[ "$AX_STATUS" -ne 0 && -n "$WIN_ID" ]]; then
@@ -87,6 +103,20 @@ if [[ -x "$HELPER" && -n "$PID" ]]; then
     if [[ "$NO_OCR" == "--no-ocr" ]]; then
       node -e 'console.log(JSON.stringify({source:"none", text:"", dialogs:[], windowId: process.argv[1], matchedWindow: false, error: process.argv[2]}))' "$WIN_ID" "$AX_ERROR"
       exit 1
+    fi
+  fi
+fi
+
+# 2b. Tmux fallback for GPU terminals (Ghostty, Warp, Alacritty, Kitty, WezTerm, etc.)
+# when AX yielded no text (even when WIN_ID is specified, unless there was a hard window mismatch)
+if [[ "$AX_ERROR" != "window_not_found" && "$AX_ERROR" != "window_pid_mismatch" && "$AX_ERROR" != "invalid_window_id" && "$AX_ERROR" != "window_on_other_space" ]]; then
+  if command -v tmux >/dev/null 2>&1 && tmux list-panes >/dev/null 2>&1; then
+    if echo "$APP" | grep -qiE 'terminal|iterm|warp|ghostty|alacritty|kitty|wezterm'; then
+      TMUX_TEXT="$(tmux capture-pane -p -S -200 2>/dev/null || true)"
+      if [[ -n "$TMUX_TEXT" ]]; then
+        node -e 'console.log(JSON.stringify({source:"terminal", text: process.argv[1], dialogs: [], windowId: process.argv[2] || undefined}))' "$TMUX_TEXT" "$WIN_ID"
+        exit 0
+      fi
     fi
   fi
 fi

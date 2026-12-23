@@ -1,4 +1,5 @@
 export * from './stt-cleaner.js';
+export * from './live-types.js';
 export * from './types.js';
 export * from './latency.js';
 export * from './security.js';

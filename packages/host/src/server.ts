@@ -10,9 +10,12 @@ import cookieParser from 'cookie-parser';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
+  ClientViewportContextSchema,
   isPrivateOrTailscaleIp,
+  OverlayAnnotationInputSchema,
   StewardConfigSchema,
   type ChatMessage,
+  type ClientViewportContext,
   type HostHealth,
   type MediaAttachment,
   type QueuedChatItem,
@@ -38,7 +41,11 @@ import {
 } from './control.js';
 import { DebugTraceLogger } from './debug-log.js';
 import { SelfEvolutionEngine } from './evolution.js';
+import { HelperDaemonClient } from './helper-daemon.js';
 import { WindowInventory } from './inventory.js';
+import { LivePerceptionEngine } from './live-perception.js';
+import { OverlayManager } from './overlay.js';
+import { ActiveProcessScanner } from './process-scanner.js';
 import {
   KeepAwakeManager,
   MacKeepAwakeBackend,
@@ -60,12 +67,18 @@ import { StewardScheduler } from './scheduler.js';
 import { ScriptRunner } from './scripts-runner.js';
 import { ScreenStreamManager, type CaptureBackendFactory } from './screen-stream.js';
 import { SttManager } from './stt.js';
-import { TaskOrchestrator, type CreateTaskInput, type UpdateTaskInput } from './tasks.js';
+import {
+  TaskOrchestrator,
+  type CreateTaskInput,
+  type StaleTaskPolicy,
+  type UpdateTaskInput,
+} from './tasks.js';
 import {
   isTunnelUpgradeRequest,
   TunnelLatencyMonitor,
   type TunnelLatencyMonitorOptions,
 } from './tunnel-latency.js';
+import { ToolApprovalBridge } from './tool-approval-bridge.js';
 import { VncProxyManager } from './vnc-proxy.js';
 import { WindowContextEnricher } from './window-context.js';
 
@@ -82,6 +95,7 @@ export interface StewardHostOptions {
   keepAwakeBackend?: KeepAwakeBackend;
   sttBinPath?: string | null;
   pendingRecheckCooldownMs?: number;
+  staleTaskPolicy?: Partial<StaleTaskPolicy>;
   tunnelLatencyOptions?: TunnelLatencyMonitorOptions;
 }
 
@@ -111,6 +125,10 @@ export interface StewardHostRuntime {
   vncProxy: VncProxyManager;
   screenStream: ScreenStreamManager;
   tunnelLatency: TunnelLatencyMonitor;
+  helperDaemon: HelperDaemonClient;
+  overlay: OverlayManager;
+  livePerception: LivePerceptionEngine;
+  toolApprovalBridge: ToolApprovalBridge;
   listen: () => Promise<{ port: number; url: string }>;
   close: (options?: { drainTimeoutMs?: number }) => Promise<void>;
 }
@@ -328,14 +346,30 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       });
     },
   });
+  let serverRef: http.Server | https.Server | null = null;
+  let serverUseHttps = false;
+  let configSaveChain: Promise<void> = Promise.resolve();
   const store = new AuditAndJournalStore(paths);
+  let closing = false;
   const debugLog = new DebugTraceLogger(paths);
-  const runner = new ScriptRunner(paths, control);
+  const helperDaemon = new HelperDaemonClient(paths, {
+    autoStart: !options.disableBackgroundLoops,
+    getDefaultSpeed: () => config.live.actionSpeed,
+    getVerifyDelta: () => config.live.verifyUiDelta,
+  });
+  const runner = new ScriptRunner(paths, control, {
+    helperDaemon,
+    getActionSpeed: () => config.live.actionSpeed,
+    getVerifyDelta: () => config.live.verifyUiDelta,
+  });
   const contextEnricher = new WindowContextEnricher(() => config.projectRoots);
+  const processScanner = new ActiveProcessScanner(5_000);
   const inventory = new WindowInventory(runner, {
     contextEnricher,
+    processScanner: options.disableBackgroundLoops ? undefined : processScanner,
+    getExcludedClaudeSessionIds: () => agent?.getOwnClaudeSessionIds() ?? new Set<string>(),
     onProjectObserved: (win) => {
-      if (!win.projectPath || !win.isAgentApp) return;
+      if (closing || !win.projectPath || !win.isAgentApp) return;
       void store.upsertProjectMemory({
         name: win.projectName ?? path.basename(win.projectPath),
         projectPath: win.projectPath,
@@ -350,6 +384,17 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   const vncProxy = new VncProxyManager();
   const screenStream = new ScreenStreamManager(paths, options.streamBackendFactory);
   const hasActiveLiveView = () => vncProxy.getActiveViewerCount() > 0 || screenStream.getActiveViewerCount() > 0;
+  const overlay = new OverlayManager({
+    getScreenBounds: () => {
+      const primary = inventory.getDisplayTopology()[0];
+      return primary ? { width: primary.width, height: primary.height } : { width: 1440, height: 900 };
+    },
+    isEnabled: () => config.live.annotationsEnabled,
+  });
+  const livePerception = new LivePerceptionEngine(paths, helperDaemon, overlay);
+  const toolApprovalBridge = new ToolApprovalBridge(store, control, {
+    onPushNotify: (title, body) => emitNotification('confirmation', title, body),
+  });
 
   let latestHealth: HostHealth = defaultHealth();
   const wsClients = new Set<WebSocket>();
@@ -461,34 +506,48 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   );
   await scheduler.load();
 
-  const tasks = new TaskOrchestrator(paths, control, inventory, relay, store, {
-    executeTaskCheck: (ctx) => agent.runAutonomousTaskCheck(ctx),
-    onTasksDelta: (delta) => {
-      if (delta.deletedIds.length === 0 && delta.updated.length === 1) {
-        broadcast({ type: 'task_updated', payload: delta.updated[0] });
-      } else if (delta.updated.length > 0 || delta.deletedIds.length > 0) {
-        broadcast({ type: 'tasks_delta', payload: delta });
-      }
-      // When any task completes autonomously or via chat, resolve stale unanswered prompts in its thread
-      for (const t of delta.updated) {
-        if (t.status !== 'completed') continue;
-        const taskCh = `task:${t.id}`;
-        for (const m of agent.getChatHistory(taskCh)) {
-          if (m.interactivePrompt && !m.interactivePrompt.answered) {
-            const patched = agent.markInteractivePromptAnswered(m.id, {
-              customAnswer: t.lastSummary || 'Task completed',
-            });
-            if (patched) broadcast({ type: 'chat_message', payload: patched });
+  const tasks = new TaskOrchestrator(
+    paths,
+    control,
+    inventory,
+    relay,
+    store,
+    {
+      executeTaskCheck: (ctx) => agent.runAutonomousTaskCheck(ctx),
+      getTaskChatHistory: (taskId) => agent.getChatHistory(`task:${taskId}`),
+      onTasksDelta: (delta) => {
+        if (delta.deletedIds.length === 0 && delta.updated.length === 1) {
+          broadcast({ type: 'task_updated', payload: delta.updated[0] });
+        } else if (delta.updated.length > 0 || delta.deletedIds.length > 0) {
+          broadcast({ type: 'tasks_delta', payload: delta });
+        }
+        // When any task completes or moves to stale, resolve stale unanswered prompts in its thread
+        for (const t of delta.updated) {
+          if (t.status !== 'completed' && t.status !== 'stale') continue;
+          const taskCh = `task:${t.id}`;
+          for (const m of agent.getChatHistory(taskCh)) {
+            if (m.interactivePrompt && !m.interactivePrompt.answered) {
+              const patched = agent.markInteractivePromptAnswered(m.id, {
+                customAnswer:
+                  t.status === 'stale'
+                    ? t.staleNote || 'Moved to stale'
+                    : t.lastSummary || 'Task completed',
+              });
+              if (patched) broadcast({ type: 'chat_message', payload: patched });
+            }
           }
         }
-      }
+      },
+      onChatMessage: (msg) => {
+        agent.appendMessage(msg);
+        broadcast({ type: 'chat_message', payload: msg });
+      },
+      onNotify: (kind, title, body, meta) => emitNotification(kind, title, body, meta?.windowId, meta?.taskId),
     },
-    onChatMessage: (msg) => {
-      agent.appendMessage(msg);
-      broadcast({ type: 'chat_message', payload: msg });
+    {
+      stalePolicy: options.staleTaskPolicy,
     },
-    onNotify: (kind, title, body, meta) => emitNotification(kind, title, body, meta?.windowId, meta?.taskId),
-  });
+  );
   await tasks.load();
 
   const recipeHealth = new RecipeHealthManager(paths.recipesDir, {
@@ -563,6 +622,26 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   agent = new StewardAgent(paths, control, runner, inventory, relay, store, {
     getConfig: () => config,
+    enableWarmDaemons: !options.disableBackgroundLoops,
+    getHostContext: () => {
+      const username = (() => {
+        try { return os.userInfo().username; } catch { return process.env.USER || 'unknown'; }
+      })();
+      const procSnap = processScanner.getCached();
+      return {
+        hostname: os.hostname(),
+        username,
+        platform: process.platform,
+        osRelease: os.release(),
+        arch: process.arch,
+        health: latestHealth,
+        keepAwake: keepAwake.getStatus(),
+        displayCount: inventory.getDisplayTopology().length || 1,
+        screenLocked: inventory.isScreenLocked(),
+        humanIdleSeconds: control.getStatus().humanIdleSeconds,
+        standaloneProcesses: procSnap?.standaloneAgents,
+      };
+    },
     scheduleReminder: async (label, prompt, runAtIso, cron) => {
       const item = await scheduler.add({
         label,
@@ -597,6 +676,20 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     onRecipeFailure: (slug, fallbackCommands) =>
       recipeHealth.scheduleRepairInBackground(slug, { recentFallbackCommands: fallbackCommands }),
     onSweepBrokenRecipes: (fallbackCommands) => recipeHealth.scheduleSweepInBackground(fallbackCommands),
+    getToolApprovalContext: () => {
+      const addr = serverRef?.address();
+      const boundPort = typeof addr === 'object' && addr ? addr.port : config.port;
+      const proto = serverUseHttps ? 'https' : 'http';
+      const loopbackHost =
+        config.host === '0.0.0.0' || config.host === '::' || config.host === 'localhost'
+          ? '127.0.0.1'
+          : config.host;
+      return {
+        url: `${proto}://${loopbackHost}:${boundPort}/internal/tool-approval`,
+        token: internalToken,
+        helperSocketPath: helperDaemon.getSocketPath(),
+      };
+    },
   }, debugLog);
 
   const pendingRecheck = new PendingRecheckEngine(
@@ -666,6 +759,10 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   stt.on('change', (sttStatus) => {
     broadcast({ type: 'stt', payload: sttStatus });
+  });
+
+  overlay.on('change', (items) => {
+    broadcast({ type: 'overlay_updated', payload: items });
   });
 
   keepAwake.on('safety_release', ({ reason, message }) => {
@@ -1074,32 +1171,101 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     res.json({ pairingCode: code });
   });
 
-  app.patch('/internal/config', requireInternal, async (req, res) => {
-    try {
+  const applyConfigPatch = async (rawPatch: Record<string, unknown> | undefined): Promise<StewardConfig> => {
+    const patch = rawPatch ?? {};
+    const run = configSaveChain.then(async () => {
       const merged = StewardConfigSchema.parse({
         ...config,
-        ...req.body,
-        claude: { ...config.claude, ...(req.body?.claude ?? {}) },
-        guardian: { ...config.guardian, ...(req.body?.guardian ?? {}) },
-        evolution: { ...config.evolution, ...(req.body?.evolution ?? {}) },
-        remoteAccess: { ...config.remoteAccess, ...(req.body?.remoteAccess ?? {}) },
-        screenshots: { ...config.screenshots, ...(req.body?.screenshots ?? {}) },
-        keepAwake: { ...config.keepAwake, ...(req.body?.keepAwake ?? {}) },
-        stt: { ...config.stt, ...(req.body?.stt ?? {}) },
+        ...patch,
+        claude: { ...config.claude, ...((patch.claude as Record<string, unknown> | undefined) ?? {}) },
+        guardian: { ...config.guardian, ...((patch.guardian as Record<string, unknown> | undefined) ?? {}) },
+        evolution: { ...config.evolution, ...((patch.evolution as Record<string, unknown> | undefined) ?? {}) },
+        remoteAccess: { ...config.remoteAccess, ...((patch.remoteAccess as Record<string, unknown> | undefined) ?? {}) },
+        screenshots: { ...config.screenshots, ...((patch.screenshots as Record<string, unknown> | undefined) ?? {}) },
+        keepAwake: { ...config.keepAwake, ...((patch.keepAwake as Record<string, unknown> | undefined) ?? {}) },
+        stt: { ...config.stt, ...((patch.stt as Record<string, unknown> | undefined) ?? {}) },
+        live: { ...config.live, ...((patch.live as Record<string, unknown> | undefined) ?? {}) },
       });
+      const binaryChanged = merged.claude.binary.trim() !== config.claude.binary.trim();
       config = await saveStewardConfig(paths, merged);
+      if (binaryChanged) {
+        agent.onClaudeConfigUpdated(config.claude);
+      }
       control.setStartupState(config.startupState);
       control.setAutoYieldOnHumanInput(config.autoYieldOnHumanInput);
       await keepAwake.updateConfig(config.keepAwake);
       await stt.updateConfig(config.stt);
-      res.json(config);
+      if (patch.live) {
+        if (!config.live.annotationsEnabled) {
+          overlay.clear();
+        }
+        broadcast({ type: 'live_config', payload: config.live });
+      }
+      return config;
+    });
+    configSaveChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
+
+  app.patch('/internal/config', requireInternal, async (req, res) => {
+    try {
+      const updated = await applyConfigPatch(req.body as Record<string, unknown> | undefined);
+      res.json(updated);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid config' });
     }
   });
 
+  app.get('/internal/overlay', requireInternal, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json({ overlays: overlay.listActive() });
+  });
+
+  app.post('/internal/overlay', requireInternal, (req, res) => {
+    try {
+      const parsed = OverlayAnnotationInputSchema.parse(req.body ?? {});
+      const annotation = overlay.add(parsed);
+      res.json({ ok: true, annotation, overlays: overlay.listActive() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid overlay annotation' });
+    }
+  });
+
+  app.delete('/internal/overlay', requireInternal, (_req, res) => {
+    overlay.clear();
+    res.json({ ok: true, overlays: [] });
+  });
+
+  app.post('/internal/tool-approval', requireInternal, async (req, res) => {
+    const body = (req.body ?? {}) as {
+      channel?: string;
+      toolName?: string;
+      targetSummary?: string;
+      reasons?: string[];
+      timeoutMs?: number;
+    };
+    const toolName = typeof body.toolName === 'string' && body.toolName.trim() ? body.toolName.trim() : 'Bash';
+    const targetSummary = typeof body.targetSummary === 'string' ? body.targetSummary : '';
+    const reasons = Array.isArray(body.reasons)
+      ? body.reasons.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : [];
+    const outcome = await toolApprovalBridge.requestApproval({
+      channel: typeof body.channel === 'string' ? body.channel : 'general',
+      toolName,
+      targetSummary,
+      reasons,
+      timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+    });
+    res.json(outcome);
+  });
+
   app.post('/internal/control/pause', requireInternal, async (_req, res) => {
     const status = control.pause('host');
+    toolApprovalBridge.cancelAllPending();
+    agent.cancelAllRuns();
     await store.logAudit({
       actor: 'host',
       action: 'control_pause',
@@ -1173,33 +1339,10 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
           controlState: control.getState(),
         });
 
-        // Warn tier: agent relays memory reduction prompt into offending session if Active!
+        // Warn tier: notify the user on mobile + record in audit log (never blindly type into an IDE window,
+        // which could paste warning text straight into an open source file if the editor has focus).
         if (ev.action === 'warn_agent_session') {
           emitNotification('memory_alert', 'Memory Warning', ev.reason);
-          if (control.getStatus().effectiveActing && (ev.processName || ev.pid)) {
-            const byPid = ev.pid
-              ? inventory.getWindows().filter((w) => w.pid === ev.pid)
-              : [];
-            const offendingWin =
-              (byPid.length === 1 ? byPid[0] : byPid.find((w) => w.focused)) ??
-              (ev.processName
-                ? (() => {
-                    const matches = inventory.findWindowsByApp(ev.processName);
-                    return matches.length === 1 ? matches[0] : matches.find((w) => w.focused);
-                  })()
-                : undefined) ??
-              inventory.getWindows().find((w) => w.isAgentApp && w.focused) ??
-              inventory.getWindows().find((w) => w.isAgentApp);
-            if (offendingWin) {
-              void relay
-                .relayToWindow(
-                  offendingWin.id,
-                  'you are using a lot of memory, keep working but reduce usage',
-                  { liveViewActive: hasActiveLiveView(), actor: 'watchdog' },
-                )
-                .catch(() => undefined);
-            }
-          }
         } else if (ev.action === 'act_stopped_nonessential' || ev.action === 'protect_killed_process') {
           const freedNote = ev.memoryFreedMb ? ` (~${ev.memoryFreedMb} MB freed)` : '';
           emitNotification(
@@ -1401,6 +1544,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       tasks: tasks.list(),
       schedules: scheduler.list(),
       chatQueues: chatQueue.getAllQueues(),
+      overlays: overlay.listActive(),
+      live: config.live,
       vncConfigured: Boolean(config.vncPort),
     });
   });
@@ -1536,6 +1681,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   app.post('/api/control/pause', requireAuth, async (_req, res) => {
     const status = control.pause('phone');
+    toolApprovalBridge.cancelAllPending();
+    agent.cancelAllRuns();
     await store.logAudit({
       actor: 'phone',
       action: 'control_pause',
@@ -1544,6 +1691,31 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       controlState: status.state,
     });
     res.json(status);
+  });
+
+  app.get('/api/overlay', requireAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json({ overlays: overlay.listActive() });
+  });
+
+  app.post('/api/overlay', requireAuth, (req, res) => {
+    try {
+      const parsed = OverlayAnnotationInputSchema.parse(req.body ?? {});
+      const annotation = overlay.add(parsed);
+      res.json({ ok: true, annotation, overlays: overlay.listActive() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid overlay annotation' });
+    }
+  });
+
+  app.delete('/api/overlay', requireAuth, (_req, res) => {
+    overlay.clear();
+    res.json({ ok: true, overlays: [] });
+  });
+
+  app.delete('/api/overlay/:id', requireAuth, (req, res) => {
+    const removed = overlay.remove(String(req.params.id));
+    res.json({ ok: true, removed, overlays: overlay.listActive() });
   });
 
   app.post('/api/control/resume', requireAuth, async (_req, res) => {
@@ -2263,6 +2435,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         attachments: meta.attachments.length > 0 ? meta.attachments : undefined,
         recoveryAction: item.recoveryAction,
         userMessageId: meta.userMsg.id,
+        clientContext: item.clientContext,
       });
 
       if (turn.suppressedForShutdown) {
@@ -2380,6 +2553,22 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     res.json({ cancelled, channel: ch });
   });
 
+  app.post('/api/chat/reset', requireAuth, (req, res) => {
+    const { channel, clearHistory } = (req.body ?? {}) as { channel?: string; clearHistory?: boolean };
+    const ch = channel || 'general';
+    chatQueue.markCancelled(ch);
+    agent.cancelRun(ch);
+    const result = agent.resetChatSession(ch, Boolean(clearHistory));
+    res.json({ ok: true, channel: ch, ...result });
+  });
+
+  app.post('/api/chat/compact', requireAuth, (req, res) => {
+    const { channel } = (req.body ?? {}) as { channel?: string };
+    const ch = channel || 'general';
+    const result = agent.compactChatSession(ch);
+    res.json({ ok: true, channel: ch, ...result });
+  });
+
   app.delete('/api/chat/queue/:id', requireAuth, (req, res) => {
     const id = String(req.params.id);
     const ch = typeof req.query.channel === 'string' && req.query.channel ? req.query.channel : 'general';
@@ -2415,6 +2604,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       customAnswer,
       attachmentIds,
       recoveryAction,
+      clientContext: rawClientContext,
     } = (req.body ?? {}) as {
       message?: string;
       liveViewActive?: boolean;
@@ -2426,7 +2616,10 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       customAnswer?: string;
       attachmentIds?: string[];
       recoveryAction?: 'continue' | 'retry';
+      clientContext?: ClientViewportContext;
     };
+    const parsedClientCtx = rawClientContext ? ClientViewportContextSchema.safeParse(rawClientContext) : null;
+    const validClientContext = parsedClientCtx?.success ? parsedClientCtx.data : undefined;
     const validRecoveryAction =
       recoveryAction === 'continue' || recoveryAction === 'retry' ? recoveryAction : undefined;
     const trimmedMessage = (message ?? '').trim();
@@ -2449,6 +2642,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
           attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : undefined,
           liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
           recoveryAction: validRecoveryAction,
+          clientContext: validClientContext,
         });
         res.status(202).json({
           accepted: true,
@@ -2482,6 +2676,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : undefined,
         liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
         recoveryAction: validRecoveryAction,
+        clientContext: validClientContext,
       });
 
       res.status(202).json({
@@ -2517,6 +2712,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         attachments: attachments.length > 0 ? attachments : undefined,
         attachmentIds: attachmentIds && attachmentIds.length > 0 ? attachmentIds : undefined,
         liveViewActive: Boolean(liveViewActive || hasActiveLiveView()),
+        clientContext: validClientContext,
       };
       preAppendedTurnMeta.set(syncItem.id, meta);
       const replyMsg = await executeChatItem(ch, syncItem, true);
@@ -2589,6 +2785,19 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   // === Autonomous Tasks & Multi-Window Orchestration ===
   app.get('/api/tasks', requireAuth, (_req, res) => {
     res.json({ tasks: tasks.list() });
+  });
+
+  app.post('/api/tasks/cleanup', requireAuth, async (req, res) => {
+    const body = (req.body ?? {}) as { taskIds?: string[]; force?: boolean; refreshWindows?: boolean };
+    const result = await tasks.sweepStaleTasks({
+      force: body.force ?? true,
+      taskIds: Array.isArray(body.taskIds) ? body.taskIds : undefined,
+      refreshWindows: body.refreshWindows ?? true,
+    });
+    res.json({
+      ...result,
+      tasks: tasks.list(),
+    });
   });
 
   app.post('/api/tasks', requireAuth, async (req, res) => {
@@ -2946,23 +3155,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   app.patch('/api/config', requireAuth, async (req, res) => {
     try {
-      const merged = StewardConfigSchema.parse({
-        ...config,
-        ...req.body,
-        claude: { ...config.claude, ...(req.body?.claude ?? {}) },
-        guardian: { ...config.guardian, ...(req.body?.guardian ?? {}) },
-        evolution: { ...config.evolution, ...(req.body?.evolution ?? {}) },
-        remoteAccess: { ...config.remoteAccess, ...(req.body?.remoteAccess ?? {}) },
-        screenshots: { ...config.screenshots, ...(req.body?.screenshots ?? {}) },
-        keepAwake: { ...config.keepAwake, ...(req.body?.keepAwake ?? {}) },
-        stt: { ...config.stt, ...(req.body?.stt ?? {}) },
-      });
-      config = await saveStewardConfig(paths, merged);
-      control.setStartupState(config.startupState);
-      control.setAutoYieldOnHumanInput(config.autoYieldOnHumanInput);
-      await keepAwake.updateConfig(config.keepAwake);
-      await stt.updateConfig(config.stt);
-      res.json(config);
+      const updated = await applyConfigPatch(req.body as Record<string, unknown> | undefined);
+      res.json(updated);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid config' });
     }
@@ -2997,6 +3191,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   } else {
     server = http.createServer(app);
   }
+  serverRef = server;
+  serverUseHttps = useHttps;
 
   const eventsWss = new WebSocketServer({ noServer: true });
   const vncWss = new WebSocketServer({ noServer: true });
@@ -3059,6 +3255,8 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
             chatQueues: chatQueue.getAllQueues(),
             tasks: tasks.list(),
             schedules: scheduler.list(),
+            overlays: overlay.listActive(),
+            live: config.live,
           },
         };
         ws.send(JSON.stringify(snap));
@@ -3132,6 +3330,9 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
               const res = await stt.pushStreamChunk(sessionId, batch, shouldTranscribe);
               if (typeof res.text === 'string' && res.text !== lastPartialText) {
                 lastPartialText = res.text;
+                if (res.text.trim().length >= 6) {
+                  agent.prewarmForLiveVoice(res.text);
+                }
                 safeSend({ type: 'partial', text: res.text, durationMs: res.durationMs });
               }
             }
@@ -3242,6 +3443,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     });
 
     if (!options.disableBackgroundLoops) {
+      void helperDaemon.ensureStarted().catch(() => undefined);
       void keepAwake.start();
       void stt.initialize().catch((err) => {
         console.error('[steward-stt] initialization failed:', err instanceof Error ? err.message : err);
@@ -3279,12 +3481,25 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
           }
         }
       }, 25_000);
+      let wasHumanActiveAtMac = false;
+      let lastHumanReturnReconcileAt = 0;
       control.startIdleMonitor(
         {
           getIdleSeconds: async () => {
             const out = await runner.runOsScript('idle-time', [], 3000);
             const parsed = Number.parseFloat(out);
-            return Number.isFinite(parsed) && parsed >= 0 ? parsed : 999;
+            const idleSec = Number.isFinite(parsed) && parsed >= 0 ? parsed : 999;
+            if (idleSec < 15) {
+              wasHumanActiveAtMac = true;
+            } else if (wasHumanActiveAtMac && idleSec >= 60) {
+              wasHumanActiveAtMac = false;
+              const nowMs = Date.now();
+              if (nowMs - lastHumanReturnReconcileAt > 120_000) {
+                lastHumanReturnReconcileAt = nowMs;
+                void tasks.reconcileStaleTasks('reconcile_human_return', { maxTasks: 2 }).catch(() => undefined);
+              }
+            }
+            return idleSec;
           },
         },
         1500,
@@ -3296,10 +3511,14 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     const addr = server.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : config.port;
     const proto = useHttps ? 'https' : 'http';
+    if (!options.disableBackgroundLoops) {
+      agent.warmActiveAgentDaemon();
+    }
     return { port: actualPort, url: `${proto}://${config.host}:${actualPort}` };
   };
 
   const close = async (closeOptions?: { drainTimeoutMs?: number }): Promise<void> => {
+    closing = true;
     if (fallbackHealthTimer) {
       clearInterval(fallbackHealthTimer);
       fallbackHealthTimer = null;
@@ -3327,6 +3546,9 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     }
     await keepAwake.dispose();
     stt.dispose();
+    toolApprovalBridge.cancelAllPending();
+    overlay.dispose();
+    await helperDaemon.stop();
     vncProxy.closeAll();
     screenStream.closeAll();
     tunnelLatency.dispose();
@@ -3344,13 +3566,16 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
       server.closeIdleConnections?.();
       server.closeAllConnections?.();
     });
+    await store.flushProjectMemory();
   };
 
   return {
     app,
     server,
     paths,
-    config,
+    get config() {
+      return config;
+    },
     internalToken,
     auth,
     control,
@@ -3372,6 +3597,10 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     vncProxy,
     screenStream,
     tunnelLatency,
+    helperDaemon,
+    overlay,
+    livePerception,
+    toolApprovalBridge,
     listen,
     close,
   };

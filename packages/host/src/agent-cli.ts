@@ -29,6 +29,20 @@ function isExecutable(file: string): boolean {
   }
 }
 
+export function isDefaultClaudeBinaryName(claudeBinary: string): boolean {
+  const base = path.basename(claudeBinary.trim()).toLowerCase();
+  return base === 'claude' || base === 'claude.exe' || base === 'claude.cmd';
+}
+
+function withStandardMacPaths(envPath: string): string {
+  if (process.platform !== 'darwin') return envPath;
+  const parts = envPath.split(path.delimiter).filter(Boolean);
+  for (const extra of ['/opt/homebrew/bin', '/usr/local/bin']) {
+    if (!parts.includes(extra)) parts.push(extra);
+  }
+  return parts.join(path.delimiter);
+}
+
 /**
  * STEWARD_AGENT (`claude` | `codex`) forces a CLI. Otherwise the configured Claude binary
  * when it exists, else `codex` when it exists, else the Claude binary (so the usual
@@ -39,16 +53,138 @@ export function pickAgentCli(
   env: NodeJS.ProcessEnv = process.env,
   find: (name: string, envPath: string) => string | null = findOnPath,
 ): { kind: AgentCliKind; binary: string } {
-  const claude = { kind: 'claude' as const, binary: claudeBinary };
+  const trimmedBin = claudeBinary.trim() || 'claude';
+  if (path.basename(trimmedBin).toLowerCase().startsWith('codex')) {
+    return { kind: 'codex', binary: trimmedBin };
+  }
+  const claude = { kind: 'claude' as const, binary: trimmedBin };
   const codex = { kind: 'codex' as const, binary: 'codex' };
   const forced = env.STEWARD_AGENT?.trim().toLowerCase();
   if (forced === 'claude') return claude;
   if (forced === 'codex') return codex;
   const envPath = env.PATH ?? '';
-  const claudeFound = claudeBinary.includes('/') ? isExecutable(claudeBinary) : Boolean(find(claudeBinary, envPath));
+  const claudeFound = trimmedBin.includes('/') ? isExecutable(trimmedBin) : Boolean(find(trimmedBin, envPath));
   if (claudeFound) return claude;
   if (find('codex', envPath)) return codex;
   return claude;
+}
+
+/**
+ * Resolves the `codex` binary to fail over to at runtime when `claude` is installed
+ * on disk but fails due to org policy, auth expiry, billing, or quota limits.
+ * Returns `null` when `STEWARD_AGENT=claude` is explicitly forced or when `claudeBinary`
+ * is a custom non-Claude test script (unless `STEWARD_ALLOW_CODEX_FALLBACK=1`).
+ */
+export function resolveCodexFallbackBinary(
+  claudeBinary: string,
+  env: NodeJS.ProcessEnv = process.env,
+  find: (name: string, envPath: string) => string | null = findOnPath,
+): string | null {
+  const forced = env.STEWARD_AGENT?.trim().toLowerCase();
+  if (forced === 'claude') return null;
+  if (!isDefaultClaudeBinaryName(claudeBinary) && env.STEWARD_ALLOW_CODEX_FALLBACK !== '1') {
+    return null;
+  }
+  const explicitCodex = env.STEWARD_CODEX_BIN?.trim();
+  if (explicitCodex) {
+    if (explicitCodex.includes('/')) {
+      return isExecutable(explicitCodex) ? explicitCodex : null;
+    }
+    return find(explicitCodex, withStandardMacPaths(env.PATH ?? ''));
+  }
+  const rawPath = env.PATH ?? '';
+  if (find('codex', rawPath)) return 'codex';
+  return find('codex', withStandardMacPaths(rawPath));
+}
+
+/**
+ * Resolves the `claude` binary for an explicit switch back to Claude.
+ * Returns `null` when `STEWARD_AGENT=codex` is explicitly forced or when `claudeBinary`
+ * is a custom non-Claude/non-Codex test script (unless `STEWARD_ALLOW_CODEX_FALLBACK=1`).
+ */
+export function resolveClaudeFallbackBinary(
+  claudeBinary: string,
+  env: NodeJS.ProcessEnv = process.env,
+  find: (name: string, envPath: string) => string | null = findOnPath,
+): string | null {
+  const forced = env.STEWARD_AGENT?.trim().toLowerCase();
+  if (forced === 'codex') return null;
+  const trimmed = claudeBinary.trim() || 'claude';
+  const base = path.basename(trimmed).toLowerCase();
+  const isNamedCodex = base.startsWith('codex');
+  if (!isDefaultClaudeBinaryName(trimmed) && !isNamedCodex && env.STEWARD_ALLOW_CODEX_FALLBACK !== '1') {
+    return null;
+  }
+  const candidate = isNamedCodex ? (env.STEWARD_CLAUDE_BIN?.trim() || 'claude') : trimmed;
+  if (candidate.includes('/')) {
+    return isExecutable(candidate) ? candidate : null;
+  }
+  const rawPath = env.PATH ?? '';
+  if (find(candidate, rawPath)) return candidate;
+  return find(candidate, withStandardMacPaths(rawPath));
+}
+
+const AGENT_CLI_UNAVAILABLE_RE =
+  /(?:organization has disabled|disabled claude|subscription access for claude|not logged in|please run \/login|claude auth login|codex login|unauthenticated|unauthorized|authentication[ _-]error|invalid api key|invalid x-api-key|oauth token|credit balance is too low|insufficient[ _-](?:credits|quota)|billing|hit your limit|usage limit|rate[ _-]limit|quota exceeded|model is not supported|spawn .* enoent|command not found)/i;
+
+/**
+ * Detects CLI failures (Claude or Codex) where the active agent CLI cannot serve turns
+ * (org-disabled subscription, logged-out auth, depleted credits/quota, missing binary)
+ * and Steward should fail over to the alternate CLI.
+ */
+export function isAgentCliRuntimeUnavailableError(params: {
+  stderr?: string;
+  partialText?: string;
+  message?: string;
+  toolUseCount?: number;
+}): boolean {
+  const combined = `${params.message ?? ''}\n${params.partialText ?? ''}\n${params.stderr ?? ''}`;
+  if (!combined.trim()) return false;
+  if ((params.toolUseCount ?? 0) > 0) return false;
+  return AGENT_CLI_UNAVAILABLE_RE.test(combined);
+}
+
+export const isClaudeRuntimeUnavailableError = isAgentCliRuntimeUnavailableError;
+
+/**
+ * Parses deliberate user chat instructions asking Steward itself to switch between
+ * Claude and Codex (e.g. "/claude", "switch to claude", "try claude", "switch to codex",
+ * or "switch to claude and summarize my tabs"), while ignoring desktop window commands
+ * like "switch to Claude window" or "use Codex app on ~/code/foo".
+ */
+export function parseExplicitAgentSwitchRequest(
+  rawText: string,
+): { target: AgentCliKind; remainder: string } | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+
+  const slashMatch = trimmed.match(/^\/(claude|codex)(?:\s+([\s\S]*))?$/i);
+  if (slashMatch) {
+    return {
+      target: slashMatch[1].toLowerCase() as AgentCliKind,
+      remainder: (slashMatch[2] ?? '').trim(),
+    };
+  }
+
+  const naturalMatch =
+    trimmed.match(
+      /^(?:please\s+|hey\s+steward[\s,]+)?(?:switch|change|move|flip|go)\s+(?:back\s+)?(?:over\s+)?to\s+(claude(?:\s+code)?|codex(?:\s+cli)?)(?:\s+(?:cli|agent|model|brain|now|please))?(?:[.!?\s]*$|[\s,.:;-]+(?:and\s+|then\s+)?([\s\S]+))$/i,
+    ) ??
+    trimmed.match(
+      /^(?:please\s+|hey\s+steward[\s,]+)?(?:use|try)\s+(claude(?:\s+code)?|codex(?:\s+cli)?)(?:\s+(?:cli|agent|model|brain|instead|again|now))?(?:[.!?\s]*$|[\s,.:;-]+(?:and\s+|to\s+)?([\s\S]+))$/i,
+    );
+
+  if (!naturalMatch) return null;
+
+  const remainder = (naturalMatch[2] ?? '').trim();
+  // Do NOT hijack desktop window/app targeting like "switch to Claude window" or "use Codex on ~/repo"
+  if (/^(?:(?:window|app|tab|desktop|ide)\b|(?:on|in)\s+[~/])/i.test(remainder)) {
+    return null;
+  }
+
+  const targetWord = naturalMatch[1].toLowerCase();
+  const target: AgentCliKind = targetWord.startsWith('codex') ? 'codex' : 'claude';
+  return { target, remainder };
 }
 
 export interface CodexArgsInput {
@@ -62,12 +198,16 @@ export interface CodexArgsInput {
   addDirs: string[];
   /** Shell command run as a PreToolUse hook on every Bash call (the Steward tool guard). */
   guardCommand?: string;
+  /** Optional local image file paths for Turn-0 vision (`-i`). */
+  imagePaths?: string[];
+  /** Optional Codex model override (e.g. gpt-6.2-sol / gpt-6.1-terra / gpt-6.3-astra). */
+  model?: string;
+  /** Optional Codex reasoning effort override (`none` | `low` | `medium` | `high`). */
+  reasoningEffort?: string;
 }
 
 /**
  * `codex exec` arguments mirroring Steward's Claude flags. The prompt is read from stdin.
- * Claude-only settings (model name, provider, base URL, extraArgs) are not passed: Codex
- * uses its own default model.
  */
 export function buildCodexArgs(o: CodexArgsInput): string[] {
   const resume = Boolean(o.resumeSessionId);
@@ -75,14 +215,30 @@ export function buildCodexArgs(o: CodexArgsInput): string[] {
   // out of Steward turns, like --strict-mcp-config does for Claude.
   const args = ['exec', ...(resume ? ['resume'] : []), '--json', '--skip-git-repo-check', '--ignore-user-config'];
   args.push('-c', `developer_instructions=${JSON.stringify(o.systemPrompt)}`);
+  if (o.model) {
+    args.push('-m', o.model);
+  }
+  if (o.reasoningEffort) {
+    args.push('-c', `model_reasoning_effort=${JSON.stringify(o.reasoningEffort)}`);
+  }
+  if (!o.isActing) {
+    // Non-interactive `codex exec` rejects commands if approval_policy asks a human;
+    // read-only safety is enforced by `--sandbox read-only` + `steward-tool-guard.mjs`.
+    args.push('-c', 'approval_policy="never"');
+  }
   if (o.guardCommand) {
     args.push(
       '--enable',
       'hooks',
       '--dangerously-bypass-hook-trust',
       '-c',
-      `hooks.PreToolUse=[{matcher="Bash",hooks=[{type="command",command=${JSON.stringify(o.guardCommand)}}]}]`,
+      `hooks.PreToolUse=[{matcher="Bash|Write|Edit|MultiEdit|NotebookEdit",hooks=[{type="command",command=${JSON.stringify(o.guardCommand)}}]}]`,
     );
+  }
+  if (o.imagePaths && o.imagePaths.length > 0) {
+    for (const img of o.imagePaths) {
+      if (img) args.push('-i', img);
+    }
   }
   const sandbox = o.isActing ? 'workspace-write' : 'read-only';
   if (o.isActing && o.skipPermissions) {

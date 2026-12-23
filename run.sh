@@ -99,6 +99,7 @@ wait_for_idle_host() {
 kill_dev() {
   pkill -TERM -f "^${INSTALLED}/Contents/MacOS/Steward\$" 2>/dev/null || true
   pkill -TERM -f "${INSTALLED}/Contents/Resources/runtime/(host|watchdog)\.mjs" 2>/dev/null || true
+  pkill -TERM -f "${INSTALLED}/Contents/MacOS/steward-helper serve" 2>/dev/null || true
   for _ in $(seq 1 150); do
     if ! pgrep -f "^${INSTALLED}/Contents/MacOS/Steward\$" >/dev/null 2>&1 \
       && ! pgrep -f "${INSTALLED}/Contents/Resources/runtime/host\.mjs" >/dev/null 2>&1; then

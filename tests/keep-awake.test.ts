@@ -833,7 +833,9 @@ describe('Keep-Awake Manager (Control Coupling, Crash Safety, Battery & Thermal 
       }
       expect(assertions).toMatch(/PreventUserIdleDisplaySleep\s+1/);
       expect(assertions).toMatch(/PreventUserIdleSystemSleep\s+1/);
-      expect(assertions).toMatch(/PreventSystemSleep\s+1/);
+      // caffeinate(8) defines -s as AC-only.
+      const { stdout: power } = await execFileAsync('/usr/bin/pmset', ['-g', 'batt']);
+      if (!power.includes('Battery Power')) expect(assertions).toMatch(/PreventSystemSleep\s+1/);
       expect(assertions).toMatch(/UserIsActive\s+1/);
       await lock.release();
       expect(lock.isAlive()).toBe(false);

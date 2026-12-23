@@ -352,7 +352,8 @@ export const MessageTraceDrawer: React.FC<MessageTraceDrawerProps> = ({
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="min-h-[38px] px-3 py-1.5 rounded-full bg-white border border-slate-200/70 active:bg-slate-100 dark:bg-[#12151c] dark:border-white/[0.07] dark:active:bg-[#181c26] inline-flex items-center gap-1.5 text-left transition max-w-full"
+        aria-expanded={expanded}
+        className="inline-flex min-h-11 max-w-full items-center gap-1.5 rounded-xl pr-2 text-left active:bg-slate-900/5 dark:active:bg-white/5"
       >
         {errCount > 0 ? (
           <AlertTriangle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
@@ -363,7 +364,7 @@ export const MessageTraceDrawer: React.FC<MessageTraceDrawerProps> = ({
           {summaryParts.join(' · ')}
         </span>
         {model && (
-          <span className="text-[11.5px] text-slate-400 dark:text-[#687182] shrink-0">
+          <span className="max-w-1/2 truncate text-xs text-slate-500 dark:text-slate-400">
             · {shortModelName(model)}
           </span>
         )}

@@ -1,39 +1,47 @@
 ---
 name: mac-control
-description: Full macOS and Linux X11 desktop control (windows, screenshots, target-guarded cursor move, click, right-click, drag, scroll, typing, hotkeys, AX buttons, and OCR) via scripts/steward-os.sh.
+description: High-speed closed-loop macOS and Linux X11 desktop control (5-rung workaround ladder, Set-of-Mark perception, batch actions, menu-bar invocation, screen annotations, AX elements, and target-guarded mouse/keyboard) via scripts/steward-os.sh.
 ---
 
 # mac-control
 
 Use Steward's cross-platform OS dispatcher (`scripts/steward-os.sh`) for all desktop interactions instead of raw ad-hoc commands.
 
-> **Important**: For AI coding agents (VS Code, Antigravity, Cursor, Conductor, Claude, Codex, Terminal), NEVER use raw `mouse-click` / `type-text` / `hotkey` — always use `ide-action` or `relay-message` (see `drive-coding-agent`).
-> Every mouse/keyboard action requires `--pid <pid> --window <window-id>` and re-verifies right before each event that the target window is frontmost and visible on screen (`CGWindowList`), refusing instead of sending input to another app.
+## 5-Rung Autonomous Workaround Escalation Protocol (Fastest & Most Reliable First)
 
-## Commands
-- **Fast Paths & Saved Recipes (CHECK THESE FIRST)**:
-  - `scripts/steward-os.sh recipe list` / `recipe run <slug> [args...]` / `recipe save <slug> "<desc>" "<usage>" --cmd '<bash>'` — reuse or save multi-step shortcuts
-  - `scripts/steward-os.sh switch-window "<app/title query or window-id>"` — resolve and focus a window across Spaces in 1 call
-  - `scripts/steward-os.sh hand-task "<app/title/repo query or window-id>" "<message>" [--repo "<abs-path>"] [--app "<App>"] [--allow-project-mismatch] [--new-chat] [--panel claude|codex] [--media '[...]']` — resolves remembered app from Known Projects/past tasks, verifies the window's real workspace folder matches `--repo` (refuses by default on mismatch), focuses + optional new chat + verified relay + chat readback (`messageCount`, `messageAppearedOnce`, `agentStatus`, `chatTail`) in 1 call (no follow-up `read-reply` needed when `ok: true`; `<message>` must contain ONLY the real task, never routing words like `"New task in X repo"` or `"Ask Antigravity to"` — see `drive-coding-agent`)
-- **Inventory & bounds**:
-  - `scripts/steward-os.sh list-windows` — JSON list of open windows (`id`, `app`, `pid`, `title`, `x`, `y`, `width`, `height`, `focused`, `onCurrentSpace`)
-  - `scripts/steward-os.sh screen-bounds` — display width & height
-- **Apps & AX UI**:
-  - `scripts/steward-os.sh open-app "<App>" ["~/code/project"]`
-  - `scripts/steward-os.sh focus-window <pid> "<App>" <window-id> ["<bundle-id>"]`
-  - `scripts/steward-os.sh close-app "<App>" [pid]`
-  - `scripts/steward-os.sh inspect-ui <pid> <window-id> [--all]` — inspect live AX tree for that exact window
-  - `scripts/steward-os.sh click-element <pid> <window-id> '{"role":"AXButton","titleContains":"..."}'` — click a verified AX element inside that exact window
-  - `scripts/steward-os.sh ide-action <new-chat|send-message|list-chats|switch-chat|read-reply> <agent-kind> <pid> "<App>" <window-id> [bundle-id] [extra-json]`
-- **Target-Guarded Mouse & Keyboard** (all require `--pid <pid> --window <window-id>`):
-  - `scripts/steward-os.sh mouse-move <x> <y> --pid <pid> --window <window-id>`
-  - `scripts/steward-os.sh mouse-click <x> <y> [double] --pid <pid> --window <window-id>`
-  - `scripts/steward-os.sh right-click <x> <y> --pid <pid> --window <window-id>`
-  - `scripts/steward-os.sh mouse-drag <x1> <y1> <x2> <y2> [steps] --pid <pid> --window <window-id>`
-  - `scripts/steward-os.sh mouse-scroll <dy> [x] [y] --pid <pid> --window <window-id>` (negative = scroll down, positive = scroll up)
-  - `scripts/steward-os.sh click-button <pid> "OK,Allow,Continue" <window-id>`
-  - `scripts/steward-os.sh type-text "<text>" [--enter] --pid <pid> --window <window-id>`
-  - `scripts/steward-os.sh hotkey "<combo>" --pid <pid> --window <window-id>` (e.g. `cmd+c`, `cmd+k`, `ctrl+c`, `escape`)
-- **Visual & OCR**:
-  - `scripts/steward-os.sh screenshot /tmp/shot.png [window-id]`
-  - `scripts/steward-os.sh ocr /tmp/shot.png`
+Whenever given a goal on the computer, **never give up after one failed method** — escalate immediately down this 5-rung ladder until the goal is verified complete:
+
+1. **Rung 1 — Zero-Cursor Headless (0 ms mouse, 100% deterministic)**:
+   - Direct CLI / file / git / HTTP / AppleScript query, or background `scripts/steward-os.sh chrome` (`windows`, `list-tabs`, `open`, `js`, `get`).
+2. **Rung 2 — Semantic App Adapter or Saved Fast Recipe**:
+   - `scripts/steward-os.sh recipe list` / `recipe run <slug>`
+   - For AI coding agents (VS Code, Antigravity, Cursor, Conductor, Claude, Codex, Terminal): `scripts/steward-os.sh hand-task "<target>" "<prompt>" --repo "~/code/project"` (use `--allow-project-mismatch` only when explicitly confirmed), `ide-action`, or `relay-message` (see `drive-coding-agent` — never drive coding agents with raw mouse clicks).
+3. **Rung 3 — Closed-Loop Verified AX Element Action & Multi-Click + Read Batching (`click-element` / `batch-act`)**:
+   - Single element: `scripts/steward-os.sh click-element <pid> <window-id> '{"role":"AXButton","titleContains":"Export"}'`
+   - **Multi-click + navigate + read in ONE call (`batch-act`)**: Whenever clicking multiple buttons, tabs, or list rows and reading values, do NOT use separate LLM turns — run the whole sequence + inline AX reads in one warm-socket `batch-act` call:
+     - `scripts/steward-os.sh batch-act <pid> <window-id> '[{"sequence":[{"containsLabels":["Clear"]},"7","Multiply","8","Equals"],"read":{"label":"calc1"}},{"ax":"Tab 2","read":{"label":"tab2"}}]'`
+     - Steward's warm daemon verifies UI/pixel change (`delta.uiChanged`), runs `AXPress` without stealing desktop focus when supported, and reports missing visual feedback. Verify the outcome by reading the target before continuing. Do not repeat a dispatched click on missing feedback alone.
+4. **Rung 4 — App Menu Bar & Keyboard Shortcut Discovery (`menu-click` / `hotkey`)**:
+   - If a toolbar icon is unlabeled or hidden in a menu, search or invoke the app's native menu bar directly without guessing pixels:
+     - `scripts/steward-os.sh menu-click <pid> "Dark Mode" --search` (lists matching menu paths & shortcuts)
+     - `scripts/steward-os.sh menu-click <pid> "Toggle Word Wrap"` (presses the matching enabled menu item directly)
+     - `scripts/steward-os.sh hotkey "cmd+shift+p" --pid <pid> --window <window-id>`
+5. **Rung 5 — Set-of-Mark Live Visual Perception & Multi-Step Batch Execution (`perceive` → `act-mark` / `batch-act`)**:
+   - For custom canvases, Electron widgets without AX labels, games, or unfamiliar visual layouts:
+     - `scripts/steward-os.sh perceive [window-id] [pid]` — fuses Accessibility + Apple Vision OCR into numbered `[1..N]` badges on a live JPEG (`imagePath`) with pre-calibrated logical click coordinates! Inspect `imagePath` (or the returned `marks` list) and act by mark number:
+     - `scripts/steward-os.sh act-mark <id> [double|right] [--type "<text>"] [--enter]`
+     - `scripts/steward-os.sh batch-act '[{"mark":3},{"type":"quarterly report","enter":true},{"mark":7}]'` — executes multi-step GUI sequences in ~250 ms with per-step focus guards!
+
+## Show vs. Do — On-Screen Visual Annotations (`annotate`)
+When the user asks *"Where is X?"*, *"Show me how to..."*, or when highlighting what you're targeting on Live View / the Mac screen:
+- `scripts/steward-os.sh annotate box <x> <y> <width> <height> "Click here to export" --color amber`
+- `scripts/steward-os.sh annotate circle <x> <y> <radius> "Dark mode toggle" --color cyan`
+- `scripts/steward-os.sh annotate callout <x> <y> "Failed payout row" --color rose`
+- `scripts/steward-os.sh annotate clear`
+
+## Core Reference Commands
+- **Inventory & bounds**: `list-windows`, `window-context <pid>`, `screen-bounds`
+- **Window lifecycle**: `open-app "<App>" ["~/code/repo"]`, `switch-window "<query>"`, `focus-window <pid> "<App>" <win-id> ["<bundle-id>"]`, `close-app "<App>" [pid]`
+- **AX inspection**: `inspect-ui <pid> <win-id> [--all]`, `click-element <pid> <win-id> '<spec-json>'`, `click-button <pid> "OK,Allow,Continue" <win-id>`
+- **Target-Guarded Mouse & Keyboard** (require `--pid <pid> --window <win-id>`): `mouse-move`, `mouse-click`, `right-click`, `mouse-drag`, `mouse-scroll`, `type-text`, `hotkey`
+- **Visual & OCR**: `perceive [win-id] [pid]`, `screenshot /tmp/shot.jpg [win-id]`, `ocr /tmp/shot.png`

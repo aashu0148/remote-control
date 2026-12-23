@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 import IOKit
 import IOKit.ps
@@ -22,12 +23,27 @@ struct WindowInfoOut: Codable {
     let focused: Bool
     let onCurrentSpace: Bool
     let minimized: Bool
+    var hidden: Bool? = nil
+    var fullscreen: Bool? = nil
+    var spaceIndex: Int? = nil
+    var activeSpaceIndex: Int? = nil
     let documentPath: String?
+}
+
+struct DisplayBoundsOut: Codable {
+    let x: Double
+    let y: Double
+    let width: Double
+    let height: Double
+    let scale: Double
+    let isMain: Bool
 }
 
 struct ScreenBoundsOut: Codable {
     let width: Double
     let height: Double
+    var screens: [DisplayBoundsOut]? = nil
+    var screenLocked: Bool? = nil
 }
 
 struct AXReadOut: Codable {
@@ -40,6 +56,7 @@ struct AXReadOut: Codable {
     let dialogs: [String]
     let trusted: Bool
     let error: String?
+    var truncated: Bool? = nil
 }
 
 struct FocusStatusOut: Codable {
@@ -91,6 +108,7 @@ struct InspectUIOut: Codable {
     let trusted: Bool
     let elements: [UIElementOut]
     let error: String?
+    var truncated: Bool? = nil
 }
 
 struct ElementFrame: Codable, Equatable {
@@ -216,6 +234,7 @@ struct ClickElementOut: Codable {
     let reason: String?
     let error: String?
     let candidates: [ElementCandidateOut]?
+    var delta: UiDeltaOut? = nil
 }
 
 struct FocusChatInputOut: Codable {
@@ -239,6 +258,85 @@ struct PowerStateOut: Codable {
     let powerSource: String
     let batteryPercent: Int?
     let sleepDisabled: Bool
+    var screenLocked: Bool? = nil
+}
+
+func isScreenLockedNow() -> Bool {
+    guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+    if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+    if let lockedNum = dict["CGSSessionScreenIsLocked"] as? NSNumber { return lockedNum.boolValue }
+    return false
+}
+
+struct SpaceTopology {
+    let activeSpaceIndex: Int?
+    let spaceIndexBySpaceId: [UInt64: Int]
+    let connId: UInt32
+    let copySpacesForWindows: (@convention(c) (UInt32, Int32, CFArray) -> Unmanaged<CFArray>?)?
+
+    func spaceIndex(forWindow wid: CGWindowID) -> Int? {
+        guard let fn = copySpacesForWindows, connId != 0, !spaceIndexBySpaceId.isEmpty else { return nil }
+        let arr = [NSNumber(value: wid)] as CFArray
+        guard let res = fn(connId, 0x7, arr)?.takeRetainedValue() as? [NSNumber] else { return nil }
+        for n in res {
+            if let idx = spaceIndexBySpaceId[n.uint64Value] {
+                return idx
+            }
+        }
+        return nil
+    }
+}
+
+func querySpaceTopology() -> SpaceTopology? {
+    let handle = dlopen(nil, RTLD_NOW)
+    defer { if handle != nil { dlclose(handle) } }
+    guard let mainSym = dlsym(handle, "CGSMainConnectionID"),
+          let spacesSym = dlsym(handle, "CGSCopyManagedDisplaySpaces"),
+          let winSpacesSym = dlsym(handle, "CGSCopySpacesForWindows") else {
+        return nil
+    }
+    typealias MainConnFn = @convention(c) () -> UInt32
+    typealias CopyDisplaySpacesFn = @convention(c) (UInt32) -> Unmanaged<CFArray>?
+    typealias CopySpacesForWinFn = @convention(c) (UInt32, Int32, CFArray) -> Unmanaged<CFArray>?
+
+    let mainConn = unsafeBitCast(mainSym, to: MainConnFn.self)
+    let copyDisplaySpaces = unsafeBitCast(spacesSym, to: CopyDisplaySpacesFn.self)
+    let copySpacesForWin = unsafeBitCast(winSpacesSym, to: CopySpacesForWinFn.self)
+    let connId = mainConn()
+    if connId == 0 { return nil }
+    guard let displays = copyDisplaySpaces(connId)?.takeRetainedValue() as? [[String: Any]] else {
+        return nil
+    }
+    var indexById: [UInt64: Int] = [:]
+    var activeIdx: Int? = nil
+    var nextIdx = 1
+    for disp in displays {
+        let currentSpaceId: UInt64? = {
+            if let cur = disp["Current Space"] as? [String: Any] {
+                if let n = cur["id64"] as? NSNumber { return n.uint64Value }
+                if let n = cur["ManagedSpaceID"] as? NSNumber { return n.uint64Value }
+            }
+            return nil
+        }()
+        if let spaces = disp["Spaces"] as? [[String: Any]] {
+            for sp in spaces {
+                let sid: UInt64? = (sp["id64"] as? NSNumber)?.uint64Value ?? (sp["ManagedSpaceID"] as? NSNumber)?.uint64Value
+                if let sid = sid {
+                    indexById[sid] = nextIdx
+                    if activeIdx == nil && currentSpaceId == sid {
+                        activeIdx = nextIdx
+                    }
+                    nextIdx += 1
+                }
+            }
+        }
+    }
+    return SpaceTopology(
+        activeSpaceIndex: activeIdx,
+        spaceIndexBySpaceId: indexById,
+        connId: connId,
+        copySpacesForWindows: copySpacesForWin
+    )
 }
 
 func readPowerState() -> PowerStateOut {
@@ -313,7 +411,8 @@ func readPowerState() -> PowerStateOut {
         thermalState: thermalState,
         powerSource: powerSource,
         batteryPercent: batteryPercent,
-        sleepDisabled: sleepDisabled
+        sleepDisabled: sleepDisabled,
+        screenLocked: isScreenLockedNow()
     )
 }
 
@@ -321,13 +420,29 @@ func jsonOut<T: Encodable>(_ value: T) {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.withoutEscapingSlashes]
     if let data = try? encoder.encode(value), let str = String(data: data, encoding: .utf8) {
-        print(str)
+        helperEmitStdout(str)
     }
 }
 
 func screenBounds() {
-    let frame = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-    jsonOut(ScreenBoundsOut(width: Double(frame.width), height: Double(frame.height)))
+    let mainScreen = NSScreen.main
+    let frame = mainScreen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let allScreens: [DisplayBoundsOut] = NSScreen.screens.map { s in
+        DisplayBoundsOut(
+            x: Double(s.frame.origin.x),
+            y: Double(s.frame.origin.y),
+            width: Double(s.frame.width),
+            height: Double(s.frame.height),
+            scale: Double(s.backingScaleFactor),
+            isMain: s == mainScreen
+        )
+    }
+    jsonOut(ScreenBoundsOut(
+        width: Double(frame.width),
+        height: Double(frame.height),
+        screens: allScreens.isEmpty ? nil : allScreens,
+        screenLocked: isScreenLockedNow()
+    ))
 }
 
 func normalizeDocumentPath(_ raw: String?) -> String? {
@@ -350,7 +465,7 @@ func axBool(_ elem: AXUIElement, _ attr: String) -> Bool {
     return false
 }
 
-func listWindows() {
+func listWindows(appFilter: String? = nil, windowFilter: UInt32? = nil) {
     let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
     var regularAppsByPid: [Int32: NSRunningApplication] = [:]
     var bundleByPid: [Int32: String] = [:]
@@ -358,6 +473,9 @@ func listWindows() {
         if let bid = app.bundleIdentifier {
             bundleByPid[app.processIdentifier] = bid
         }
+        if let filter = appFilter, !(app.localizedName ?? "").localizedCaseInsensitiveContains(filter)
+            && !(app.bundleIdentifier ?? "").localizedCaseInsensitiveContains(filter)
+            && !filter.localizedCaseInsensitiveContains(app.localizedName ?? "") { continue }
         if app.activationPolicy == .regular {
             regularAppsByPid[app.processIdentifier] = app
         }
@@ -369,15 +487,29 @@ func listWindows() {
     ]
 
     // 1. Identify which windows are visible on the CURRENT active macOS Space/Desktop
+    //    and track the single topmost layer-0 window of frontPid in front-to-back z-order
+    //    so multi-window apps never report multiple windows as focused:true simultaneously.
     var onScreenIds = Set<UInt32>()
+    var topFrontmostWid: UInt32 = 0
     if let onScreenList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
         for item in onScreenList {
             if let layer = item[kCGWindowLayer as String] as? Int, layer == 0,
                let wn = item[kCGWindowNumber as String] as? Int {
-                onScreenIds.insert(UInt32(wn))
+                let wid = UInt32(wn)
+                onScreenIds.insert(wid)
+                if topFrontmostWid == 0,
+                   let ownerPid = item[kCGWindowOwnerPID as String] as? Int32,
+                   ownerPid == frontPid,
+                   let bd = item[kCGWindowBounds as String] as? [String: Any],
+                   ((bd["Width"] as? NSNumber)?.doubleValue ?? 0) >= 100,
+                   ((bd["Height"] as? NSNumber)?.doubleValue ?? 0) >= 70 {
+                    topFrontmostWid = wid
+                }
             }
         }
     }
+
+    let spaceTopology = querySpaceTopology()
 
     // 2. Fetch ALL layer-0 windows across ALL macOS Spaces/Desktops
     let allOptions: CGWindowListOption = [.optionAll, .excludeDesktopElements]
@@ -393,6 +525,15 @@ func listWindows() {
     var seenWindowIds = Set<UInt32>()
     var seenSyntheticKeys = Set<String>()
 
+    // A known CG window only needs its owner's AX tree. Avoid waking every other app.
+    if let wid = windowFilter {
+        guard let owner = cgById[wid]?[kCGWindowOwnerPID as String] as? Int32,
+              let app = regularAppsByPid[owner] else {
+            jsonOut([WindowInfoOut]())
+            return
+        }
+        regularAppsByPid = [owner: app]
+    }
     // 3. Accessibility pass across ALL running regular apps — enumerates every window across ALL Spaces/Desktops
     //    AND extracts kAXDocumentAttribute (exact open folder/file URL for VS Code, Antigravity, Cursor, Terminal, etc.)
     if AXIsProcessTrusted() {
@@ -456,8 +597,12 @@ func listWindows() {
 
                 let cgTitle = hasWid ? ((cgById[wid]?[kCGWindowName as String] as? String) ?? "") : ""
                 let finalTitle = !title.isEmpty ? title : (!cgTitle.isEmpty ? cgTitle : appName)
-                let isOnCurrent = hasWid ? (!minimized && onScreenIds.contains(wid)) : (!minimized && pid == frontPid)
-                let isFocused = (pid == frontPid) && (focusedWid == 0 ? isOnCurrent : (hasWid && wid == focusedWid))
+                let isHidden = app.isHidden
+                let isFullscreen = axBool(axWin, "AXFullScreen")
+                let isOnCurrent = hasWid ? (!minimized && !isHidden && onScreenIds.contains(wid)) : (!minimized && !isHidden && pid == frontPid)
+                let effectiveFocusedWid = focusedWid != 0 ? focusedWid : topFrontmostWid
+                let isFocused = (pid == frontPid) && !minimized && !isHidden && (effectiveFocusedWid != 0 ? (hasWid && wid == effectiveFocusedWid) : (idx == 0 && isOnCurrent))
+                let winSpaceIndex = hasWid ? spaceTopology?.spaceIndex(forWindow: wid) : nil
 
                 results.append(WindowInfoOut(
                     id: idStr,
@@ -472,6 +617,10 @@ func listWindows() {
                     focused: isFocused,
                     onCurrentSpace: isOnCurrent,
                     minimized: minimized,
+                    hidden: isHidden,
+                    fullscreen: isFullscreen,
+                    spaceIndex: winSpaceIndex,
+                    activeSpaceIndex: spaceTopology?.activeSpaceIndex,
                     documentPath: docPath
                 ))
             }
@@ -479,6 +628,7 @@ func listWindows() {
     }
 
     // 4. CGWindowList(.optionAll) sweep — catches any real windows across all Spaces whose app didn't expose them via AX
+    var hasFocusedWindow = results.contains(where: { $0.focused })
     for item in allList {
         guard let layer = item[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
         guard let ownerName = item[kCGWindowOwnerName as String] as? String else { continue }
@@ -505,6 +655,10 @@ func listWindows() {
 
         seenWindowIds.insert(wid)
         let bundleId = bundleByPid[pid] ?? ""
+        let isHidden = regularAppsByPid[pid]?.isHidden ?? false
+        let isFocused = !hasFocusedWindow && (pid == frontPid) && !isHidden && isOnCurrent && (topFrontmostWid != 0 ? wid == topFrontmostWid : true)
+        if isFocused { hasFocusedWindow = true }
+        let winSpaceIndex = spaceTopology?.spaceIndex(forWindow: wid)
         results.append(WindowInfoOut(
             id: "mac-\(wid)",
             app: ownerName,
@@ -515,14 +669,22 @@ func listWindows() {
             y: y,
             width: w,
             height: h,
-            focused: pid == frontPid && isOnCurrent,
-            onCurrentSpace: isOnCurrent,
+            focused: isFocused,
+            onCurrentSpace: isOnCurrent && !isHidden,
             minimized: false,
+            hidden: isHidden,
+            fullscreen: false,
+            spaceIndex: winSpaceIndex,
+            activeSpaceIndex: spaceTopology?.activeSpaceIndex,
             documentPath: nil
         ))
     }
 
-    jsonOut(results)
+    if let wid = windowFilter {
+        jsonOut(results.filter { $0.id == "mac-\(wid)" })
+    } else {
+        jsonOut(results)
+    }
 }
 
 func axString(_ elem: AXUIElement, _ attr: String) -> String? {
@@ -566,19 +728,36 @@ func enableManualAccessibility(_ appElem: AXUIElement) {
     AXUIElementSetAttributeValue(appElem, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 }
 
-func waitForElectronAXTree(_ rootElem: AXUIElement) {
-    // On first enable, Electron/Chromium takes ~200-400ms to populate its AXWebArea tree
-    for _ in 0..<6 {
+func waitForElectronAXTree(_ rootElem: AXUIElement, pid: Int32? = nil) {
+    if isElectronPidWarm(pid) {
+        return
+    }
+    if let p = pid,
+       let bid = NSRunningApplication(processIdentifier: p)?.bundleIdentifier,
+       bid.hasPrefix("com.apple.") && bid != "com.apple.Safari" {
+        markElectronPidWarm(pid)
+        return
+    }
+    let profile = currentActionSpeedProfile()
+    // On first enable, Electron/Chromium takes ~120-350ms to populate its AXWebArea tree
+    for _ in 0..<profile.axWarmMaxPolls {
         let kids = axChildren(rootElem)
         var total = kids.count
         for k in kids.prefix(6) {
-            total += axChildren(k).count
+            let grand = axChildren(k)
+            total += grand.count
+            for g in grand.prefix(4) {
+                total += axChildren(g).count
+            }
         }
         if total >= 8 {
+            markElectronPidWarm(pid)
             return
         }
-        usleep(90_000)
+        usleep(profile.axWarmPollUs)
     }
+    // Mark warm after initial poll budget so small dialogs/windows never re-sleep on every click
+    markElectronPidWarm(pid)
 }
 
 func normalizeWindowId(_ windowId: String?) -> String? {
@@ -857,16 +1036,20 @@ func readAX(pid: Int32, windowId: String? = nil) -> Int32 {
         matchedWindow = false
     }
 
-    waitForElectronAXTree(rootElem)
+    waitForElectronAXTree(rootElem, pid: pid)
     let focusedTitle = axString(rootElem, kAXTitleAttribute) ?? ""
 
     var chunks: [String] = []
     var dialogs: [String] = []
     var visited = 0
+    var hitLimit = false
     let maxNodes = 8000
 
     func walk(_ elem: AXUIElement, depth: Int) {
-        if depth > 42 || visited > maxNodes { return }
+        if depth > 42 || visited > maxNodes {
+            if visited > maxNodes { hitLimit = true }
+            return
+        }
         visited += 1
 
         let role = axString(elem, kAXRoleAttribute) ?? ""
@@ -909,7 +1092,8 @@ func readAX(pid: Int32, windowId: String? = nil) -> Int32 {
         text: joined,
         dialogs: Array(Set(dialogs)),
         trusted: true,
-        error: nil
+        error: nil,
+        truncated: hitLimit || deduped.count > 160
     ))
     return 0
 }
@@ -950,7 +1134,7 @@ func inspectUI(pid: Int32, windowId: String? = nil, includeText: Bool = false) -
         matchedWindow = false
     }
 
-    waitForElectronAXTree(rootElem)
+    waitForElectronAXTree(rootElem, pid: pid)
     let winTitle = axString(rootElem, kAXTitleAttribute) ?? appName
     let (winPt, winSz) = axPointAndSize(rootElem) ?? (CGPoint.zero, CGSize.zero)
 
@@ -964,11 +1148,15 @@ func inspectUI(pid: Int32, windowId: String? = nil, includeText: Bool = false) -
 
     var elements: [UIElementOut] = []
     var visited = 0
+    var hitLimit = false
     let maxNodes = 12000
     let maxElements = 900
 
     func walk(_ elem: AXUIElement, depth: Int) {
-        if depth > 48 || visited > maxNodes || elements.count >= maxElements { return }
+        if depth > 48 || visited > maxNodes || elements.count >= maxElements {
+            if visited > maxNodes || elements.count >= maxElements { hitLimit = true }
+            return
+        }
         visited += 1
 
         let role = axString(elem, kAXRoleAttribute) ?? ""
@@ -1046,7 +1234,8 @@ func inspectUI(pid: Int32, windowId: String? = nil, includeText: Bool = false) -
         windowHeight: Double(winSz.height),
         trusted: true,
         elements: elements,
-        error: nil
+        error: nil,
+        truncated: hitLimit
     ))
     return 0
 }
@@ -1810,7 +1999,7 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
         }
         rootElem = appElem
     }
-    waitForElectronAXTree(rootElem)
+    waitForElectronAXTree(rootElem, pid: pid)
 
     let windowFrame: ElementFrame?
     if let (winPt, winSz) = axPointAndSize(rootElem), winSz.width > 1 && winSz.height > 1 {
@@ -1999,6 +2188,8 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
     let dbl = spec.doubleClick
     let target = TargetWindowSpec(pid: pid, windowId: cleanWinId)
 
+    let beforeProbe = captureWindowDeltaProbe(pid: pid, windowId: cleanWinId, rootElem: rootElem)
+
     if spec.forceMouseClick || dbl {
         let focusCheck = checkFocusState(pid: pid, windowId: cleanWinId)
         guard focusCheck.verified else {
@@ -2012,7 +2203,8 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
             ))
             return 4
         }
-        clickAt(x: cx, y: cy, doubleClick: dbl, target: target)
+        guard clickAt(x: cx, y: cy, doubleClick: dbl, target: target) else { return 4 }
+        let delta = waitForWindowDelta(before: beforeProbe, pid: pid, windowId: cleanWinId, rootElem: rootElem)
         jsonOut(ClickElementOut(
             ok: true,
             clicked: true,
@@ -2027,7 +2219,8 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
             clickedElement: chosenCand,
             reason: nil,
             error: nil,
-            candidates: nil
+            candidates: nil,
+            delta: delta
         ))
         return 0
     }
@@ -2041,6 +2234,9 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
     }
 
     if supportsPress && AXUIElementPerformAction(chosenElem, kAXPressAction as CFString) == .success {
+        // A delayed or invisible effect (e.g. a send) still counts as a dispatch.
+        // Return the observation without pressing the same control twice.
+        let delta = waitForWindowDelta(before: beforeProbe, pid: pid, windowId: cleanWinId, rootElem: rootElem)
         jsonOut(ClickElementOut(
             ok: true,
             clicked: true,
@@ -2055,7 +2251,8 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
             clickedElement: chosenCand,
             reason: nil,
             error: nil,
-            candidates: nil
+            candidates: nil,
+            delta: delta
         ))
     } else {
         let focusCheck = checkFocusState(pid: pid, windowId: cleanWinId)
@@ -2070,7 +2267,8 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
             ))
             return 4
         }
-        clickAt(x: cx, y: cy, doubleClick: false, target: target)
+        guard clickAt(x: cx, y: cy, doubleClick: false, target: target) else { return 4 }
+        let delta = waitForWindowDelta(before: beforeProbe, pid: pid, windowId: cleanWinId, rootElem: rootElem)
         jsonOut(ClickElementOut(
             ok: true,
             clicked: true,
@@ -2085,7 +2283,8 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
             clickedElement: chosenCand,
             reason: nil,
             error: nil,
-            candidates: nil
+            candidates: nil,
+            delta: delta
         ))
     }
     return 0
@@ -2128,7 +2327,7 @@ func focusChatInput(pid: Int32, windowId: String? = nil) -> Int32 {
         }
         rootElem = appElem
     }
-    waitForElectronAXTree(rootElem)
+    waitForElectronAXTree(rootElem, pid: pid)
 
     var bestElem: AXUIElement?
     var bestScore: Double = -1
@@ -2274,12 +2473,13 @@ func clickButton(pid: Int32, labelsCsv: String, windowId: String? = nil) -> Int3
     return 0
 }
 
-func runOCR(imagePath: String) {
+@discardableResult
+func runOCR(imagePath: String) -> Int32 {
     let url = URL(fileURLWithPath: imagePath)
     guard let nsImage = NSImage(contentsOf: url),
           let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-        fputs("Failed to load image: \(imagePath)\n", stderr)
-        exit(1)
+        helperEmitStderr("Failed to load image: \(imagePath)")
+        return 1
     }
 
     let request = VNRecognizeTextRequest()
@@ -2291,10 +2491,11 @@ func runOCR(imagePath: String) {
         try handler.perform([request])
         let observations = request.results ?? []
         let lines = observations.compactMap { $0.topCandidates(1).first?.string }
-        print(lines.joined(separator: "\n"))
+        helperEmitStdout(lines.joined(separator: "\n"))
+        return 0
     } catch {
-        fputs("OCR error: \(error)\n", stderr)
-        exit(1)
+        helperEmitStderr("OCR error: \(error)")
+        return 1
     }
 }
 
@@ -2330,7 +2531,7 @@ func idleTime() {
         }
     }
     if minIdle == Double.greatestFiniteMagnitude { minIdle = 9999 }
-    print(String(format: "%.2f", minIdle))
+    helperEmitStdout(String(format: "%.2f", minIdle))
 }
 
 struct TargetWindowSpec {
@@ -2360,7 +2561,7 @@ func emitInputRefused(
     frontmostPid: Int32,
     frontmostApp: String,
     onCurrentSpace: Bool
-) -> Never {
+) {
     jsonOut(InputRefusedOut(
         ok: false,
         refused: true,
@@ -2373,8 +2574,8 @@ func emitInputRefused(
         frontmostApp: frontmostApp,
         onCurrentSpace: onCurrentSpace
     ))
-    fputs("\(error)\n", stderr)
-    exit(4)
+    helperEmitStderr(error)
+    helperCapture.lastExitCode = 4
 }
 
 @discardableResult
@@ -2382,7 +2583,7 @@ func assertTargetFocusedOrFail(
     action: String,
     target: TargetWindowSpec,
     beforeExit: (() -> Void)? = nil
-) -> FocusStatusOut {
+) -> FocusStatusOut? {
     let status = checkFocusState(pid: target.pid, windowId: target.windowId)
     if !status.verified {
         beforeExit?()
@@ -2400,6 +2601,7 @@ func assertTargetFocusedOrFail(
             frontmostApp: status.frontmostApp,
             onCurrentSpace: status.onCurrentSpace
         )
+        return nil
     }
     return status
 }
@@ -2469,7 +2671,7 @@ func parseInputArgs(_ allArgs: [String], startIndex: Int) -> ParsedInputArgs {
     return ParsedInputArgs(positional: positional, pid: pid, windowId: windowId, hasEnter: hasEnter)
 }
 
-func requireTargetWindow(_ parsed: ParsedInputArgs, action: String) -> TargetWindowSpec {
+func requireTargetWindow(_ parsed: ParsedInputArgs, action: String) -> TargetWindowSpec? {
     guard let pid = parsed.pid, pid > 0, let winId = normalizeWindowId(parsed.windowId) else {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let frontPid = frontApp?.processIdentifier ?? -1
@@ -2484,24 +2686,29 @@ func requireTargetWindow(_ parsed: ParsedInputArgs, action: String) -> TargetWin
             frontmostApp: frontName,
             onCurrentSpace: false
         )
+        return nil
     }
     return TargetWindowSpec(pid: pid, windowId: winId)
 }
 
-func moveCursor(x: Double, y: Double, target: TargetWindowSpec? = nil) {
+@discardableResult
+func moveCursor(x: Double, y: Double, target: TargetWindowSpec? = nil) -> Bool {
     if let target = target {
-        _ = assertTargetFocusedOrFail(action: "move", target: target)
+        guard assertTargetFocusedOrFail(action: "move", target: target) != nil else { return false }
     }
+    let profile = currentActionSpeedProfile()
     let src = makeSyntheticEventSource()
     let pt = CGPoint(x: x, y: y)
     let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)
     move?.post(tap: .cghidEventTap)
-    usleep(20_000)
+    usleep(profile.moveSettleUs)
+    return true
 }
 
-func clickAt(x: Double, y: Double, doubleClick: Bool, rightClick: Bool = false, target: TargetWindowSpec) {
+@discardableResult
+func clickAt(x: Double, y: Double, doubleClick: Bool, rightClick: Bool = false, target: TargetWindowSpec) -> Bool {
     let actionName = rightClick ? "right-click" : (doubleClick ? "double-click" : "click")
-    let focusStatus = assertTargetFocusedOrFail(action: actionName, target: target)
+    guard let focusStatus = assertTargetFocusedOrFail(action: actionName, target: target) else { return false }
     if focusStatus.width > 1 && focusStatus.height > 1 {
         let margin = 16.0
         let inside = x >= focusStatus.x - margin &&
@@ -2519,20 +2726,22 @@ func clickAt(x: Double, y: Double, doubleClick: Bool, rightClick: Bool = false, 
                 frontmostApp: focusStatus.frontmostApp,
                 onCurrentSpace: focusStatus.onCurrentSpace
             )
+            return false
         }
     }
+    let profile = currentActionSpeedProfile()
     let src = makeSyntheticEventSource()
     let pt = CGPoint(x: x, y: y)
     let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)
     move?.post(tap: .cghidEventTap)
-    usleep(50_000)
+    usleep(profile.preClickSettleUs)
 
     let downType: CGEventType = rightClick ? .rightMouseDown : .leftMouseDown
     let upType: CGEventType = rightClick ? .rightMouseUp : .leftMouseUp
     let btn: CGMouseButton = rightClick ? .right : .left
     let clicks = (doubleClick && !rightClick) ? 2 : 1
     for i in 1...clicks {
-        _ = assertTargetFocusedOrFail(action: actionName, target: target)
+        guard assertTargetFocusedOrFail(action: actionName, target: target) != nil else { return false }
         let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: btn)
         down?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
         down?.setDoubleValueField(.mouseEventPressure, value: 1.0)
@@ -2541,71 +2750,79 @@ func clickAt(x: Double, y: Double, doubleClick: Bool, rightClick: Bool = false, 
         up?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
         up?.flags = []
         down?.post(tap: .cghidEventTap)
-        usleep(40_000)
+        usleep(profile.clickDownUs)
         up?.post(tap: .cghidEventTap)
-        usleep(25_000)
+        usleep(profile.clickReleaseUs)
     }
+    return true
 }
 
-func dragFromTo(x1: Double, y1: Double, x2: Double, y2: Double, steps: Int = 25, target: TargetWindowSpec) {
-    _ = assertTargetFocusedOrFail(action: "drag", target: target)
+@discardableResult
+func dragFromTo(x1: Double, y1: Double, x2: Double, y2: Double, steps: Int = 25, target: TargetWindowSpec) -> Bool {
+    guard assertTargetFocusedOrFail(action: "drag", target: target) != nil else { return false }
+    let profile = currentActionSpeedProfile()
     let src = makeSyntheticEventSource()
     let p1 = CGPoint(x: x1, y: y1)
     let p2 = CGPoint(x: x2, y: y2)
     CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)
-    usleep(80_000)
-    _ = assertTargetFocusedOrFail(action: "drag", target: target)
+    usleep(profile.preClickSettleUs)
+    guard assertTargetFocusedOrFail(action: "drag", target: target) != nil else { return false }
     CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)
-    usleep(120_000)
+    usleep(profile.clickDownUs * 2)
     let count = max(2, steps)
     for i in 1...count {
         let t = Double(i) / Double(count)
         let p = CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t)
         CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(16_000)
+        usleep(profile.dragStepUs)
     }
-    usleep(120_000)
+    usleep(profile.clickDownUs * 2)
     CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left)?.post(tap: .cghidEventTap)
+    return true
 }
 
-func scrollWheel(dy: Int32, x: Double? = nil, y: Double? = nil, target: TargetWindowSpec) {
-    _ = assertTargetFocusedOrFail(action: "scroll", target: target)
+@discardableResult
+func scrollWheel(dy: Int32, x: Double? = nil, y: Double? = nil, target: TargetWindowSpec) -> Bool {
+    guard assertTargetFocusedOrFail(action: "scroll", target: target) != nil else { return false }
     let src = makeSyntheticEventSource()
     if let x = x, let y = y {
-        moveCursor(x: x, y: y, target: target)
-        usleep(40_000)
+        guard moveCursor(x: x, y: y, target: target) else { return false }
+        usleep(20_000)
     }
-    _ = assertTargetFocusedOrFail(action: "scroll", target: target)
+    guard assertTargetFocusedOrFail(action: "scroll", target: target) != nil else { return false }
     let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0)
     ev?.post(tap: .cghidEventTap)
-    usleep(15_000)
+    usleep(12_000)
+    return true
 }
 
-func typeUnicode(_ text: String, pressEnter: Bool, target: TargetWindowSpec) {
-    _ = assertTargetFocusedOrFail(action: "type-unicode", target: target)
+@discardableResult
+func typeUnicode(_ text: String, pressEnter: Bool, target: TargetWindowSpec) -> Bool {
+    guard assertTargetFocusedOrFail(action: "type-unicode", target: target) != nil else { return false }
     let src = makeSyntheticEventSource()
     var idx = 0
     for ch in text.utf16 {
         if idx == 0 || idx % 4 == 0 {
-            _ = assertTargetFocusedOrFail(action: "type-unicode", target: target)
+            guard assertTargetFocusedOrFail(action: "type-unicode", target: target) != nil else { return false }
         }
         var c = ch
         let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true)
         down?.flags = []
         down?.keyboardSetUnicodeString(stringLength: 1, unicodeString: &c)
         down?.post(tap: .cghidEventTap)
-        usleep(10_000)
+        usleep(8_000)
         let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false)
         up?.flags = []
         up?.keyboardSetUnicodeString(stringLength: 1, unicodeString: &c)
         up?.post(tap: .cghidEventTap)
-        usleep(10_000)
+        usleep(8_000)
         idx += 1
     }
     if pressEnter {
-        _ = assertTargetFocusedOrFail(action: "type-unicode-enter", target: target)
+        guard assertTargetFocusedOrFail(action: "type-unicode-enter", target: target) != nil else { return false }
         sendKey(keyCode: 36, flags: [])
     }
+    return true
 }
 
 func sendKey(keyCode: CGKeyCode, flags: CGEventFlags) {
@@ -2646,12 +2863,13 @@ func sendHotkey(_ spec: String, target: TargetWindowSpec) {
         "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
     ]
     guard let code = keyMap[keyName] else {
-        fputs("Unsupported hotkey key: \(keyName)\n", stderr)
-        exit(1)
+        helperEmitStderr("Unsupported hotkey key: \(keyName)")
+        helperCapture.lastExitCode = 1
+        return
     }
-    _ = assertTargetFocusedOrFail(action: "hotkey", target: target)
+    guard assertTargetFocusedOrFail(action: "hotkey", target: target) != nil else { return }
     sendKey(keyCode: code, flags: flags)
-    print("{\"sent\":true}")
+    helperEmitStdout("{\"sent\":true}")
 }
 
 struct PasteMediaOut: Codable {
@@ -2662,8 +2880,10 @@ struct PasteMediaOut: Codable {
     let error: String?
 }
 
-func typeText(_ text: String, pressEnter: Bool, target: TargetWindowSpec) {
-    _ = assertTargetFocusedOrFail(action: "type", target: target)
+@discardableResult
+func typeText(_ text: String, pressEnter: Bool, target: TargetWindowSpec) -> Bool {
+    guard assertTargetFocusedOrFail(action: "type", target: target) != nil else { return false }
+    let profile = currentActionSpeedProfile()
     let pb = NSPasteboard.general
     let previous = pb.string(forType: .string)
     let restoreClipboard = {
@@ -2674,22 +2894,22 @@ func typeText(_ text: String, pressEnter: Bool, target: TargetWindowSpec) {
     }
     pb.clearContents()
     pb.setString(text, forType: .string)
-    usleep(50_000)
-    _ = assertTargetFocusedOrFail(action: "type", target: target, beforeExit: restoreClipboard)
+    usleep(profile.pastePreKeyUs)
+    guard assertTargetFocusedOrFail(action: "type", target: target, beforeExit: restoreClipboard) != nil else { return false }
     sendKey(keyCode: 9, flags: .maskCommand)
-    // Give Electron/Chromium webviews enough time to complete asynchronous clipboard paste before Enter
-    usleep(180_000)
+    usleep(profile.pasteBeforeEnterUs)
     if pressEnter {
-        _ = assertTargetFocusedOrFail(action: "type-enter", target: target, beforeExit: restoreClipboard)
+        guard assertTargetFocusedOrFail(action: "type-enter", target: target, beforeExit: restoreClipboard) != nil else { return false }
         sendKey(keyCode: 36, flags: [])
     }
-    // Give Electron/Chromium webviews enough time to finish reading NSPasteboard before restoring previous clipboard
-    usleep(300_000)
+    usleep(profile.pasteBeforeRestoreUs)
     restoreClipboard()
-    print("{\"typed\":true}")
+    helperEmitStdout("{\"typed\":true}")
+    return true
 }
 
-func pasteMedia(filePath: String, pressPaste: Bool, target: TargetWindowSpec? = nil) {
+@discardableResult
+func pasteMedia(filePath: String, pressPaste: Bool, target: TargetWindowSpec? = nil) -> Int32 {
     if pressPaste {
         guard let target = target else {
             let frontApp = NSWorkspace.shared.frontmostApplication
@@ -2703,14 +2923,15 @@ func pasteMedia(filePath: String, pressPaste: Bool, target: TargetWindowSpec? = 
                 frontmostApp: frontApp?.localizedName ?? "",
                 onCurrentSpace: false
             )
+            return 4
         }
-        _ = assertTargetFocusedOrFail(action: "paste-media", target: target)
+        guard assertTargetFocusedOrFail(action: "paste-media", target: target) != nil else { return 4 }
     }
 
     let url = URL(fileURLWithPath: filePath)
     guard FileManager.default.fileExists(atPath: url.path) else {
         jsonOut(PasteMediaOut(pasted: false, copied: false, kind: "missing", path: url.path, error: "File does not exist"))
-        exit(1)
+        return 1
     }
 
     let pb = NSPasteboard.general
@@ -2753,22 +2974,24 @@ func pasteMedia(filePath: String, pressPaste: Bool, target: TargetWindowSpec? = 
 
     guard wroteOk else {
         jsonOut(PasteMediaOut(pasted: false, copied: false, kind: kind, path: url.path, error: "Failed to write media to NSPasteboard"))
-        exit(1)
+        return 1
     }
 
     if pressPaste, let target = target {
-        usleep(60_000)
-        _ = assertTargetFocusedOrFail(action: "paste-media", target: target, beforeExit: restoreClipboard)
+        let profile = currentActionSpeedProfile()
+        usleep(profile.pastePreKeyUs)
+        guard assertTargetFocusedOrFail(action: "paste-media", target: target, beforeExit: restoreClipboard) != nil else { return 4 }
         sendKey(keyCode: 9, flags: .maskCommand)
-        // Give Electron/Chromium/native apps time to read pasteboard asynchronously before restoring
-        usleep(480_000)
+        usleep(profile.mediaBeforeRestoreUs)
         restoreClipboard()
     }
 
     jsonOut(PasteMediaOut(pasted: pressPaste, copied: true, kind: kind, path: url.path, error: nil))
+    return 0
 }
 
 func checkFocusState(pid: Int32, windowId: String?) -> FocusStatusOut {
+    if helperCapture.active { CFRunLoopRunInMode(.defaultMode, 0.001, false) }
     let frontApp = NSWorkspace.shared.frontmostApplication
     let frontPid = frontApp?.processIdentifier ?? -1
     let frontName = frontApp?.localizedName ?? ""
@@ -3250,9 +3473,9 @@ func switchToWindowViaWindowMenu(
                 continue
             }
 
-            // Wait for macOS Space-switch animation and AX window visibility
-            for _ in 0..<16 {
-                usleep(80_000)
+            // Wait for macOS Space-switch animation and AX window visibility (fast 30ms polls)
+            for _ in 0..<32 {
+                usleep(30_000)
                 let onScreen = currentOnScreenWindowIds().contains(targetWid)
                 let axReachable = (findAXWindow(pid: pid, windowId: windowId) != nil)
                 if onScreen || axReachable {
@@ -3305,6 +3528,7 @@ func focusPid(_ pid: Int32, windowId: String? = nil, bundleId: String? = nil, pr
 
     // 0. Fast-path if already verified frontmost on current Space, or fail fast on invalid target
     var state = checkFocusState(pid: pid, windowId: cleanWinId)
+    let startedOnCurrentSpace = state.onCurrentSpace
     if state.verified {
         if printResult { jsonOut(state) }
         return state
@@ -3318,9 +3542,6 @@ func focusPid(_ pid: Int32, windowId: String? = nil, bundleId: String? = nil, pr
     _ = raiseTargetAXWindow(pid: pid, windowId: cleanWinId)
 
     // 2. Activate application via NSRunningApplication (activating across Spaces).
-    //    When targeting a specific windowId, avoid .activateAllWindows on the first pass so multi-window
-    //    apps (e.g., VS Code with a window on Desktop 1 and a window on Desktop 2) don't yank
-    //    all sibling windows forward.
     if let app = NSRunningApplication(processIdentifier: pid) {
         if app.isHidden {
             app.unhide()
@@ -3332,9 +3553,19 @@ func focusPid(_ pid: Int32, windowId: String? = nil, bundleId: String? = nil, pr
         AXUIElementSetAttributeValue(appElem, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
     }
 
-    usleep(150_000)
-    _ = raiseTargetAXWindow(pid: pid, windowId: cleanWinId)
-    state = checkFocusState(pid: pid, windowId: cleanWinId)
+    // With another window of this app on the current Space, activation alone
+    // can leave us on that sibling. Try the Window menu as soon as it's active.
+    let hasSiblingHere = !startedOnCurrentSpace && targetWid != nil && countOnScreenWindows(forPid: pid) > 0
+    for tick in 0..<10 {
+        usleep(14_000)
+        if tick == 0 || tick == 3 {
+            _ = raiseTargetAXWindow(pid: pid, windowId: cleanWinId)
+        }
+        state = checkFocusState(pid: pid, windowId: cleanWinId)
+        if state.verified || (hasSiblingHere && state.frontmostPid == pid && !state.onCurrentSpace) {
+            break
+        }
+    }
 
     // 3. If app still is not frontmost (common when activating a background app on another/full-screen
     //    Space), trigger activation via LaunchServices / `open -b`.
@@ -3347,9 +3578,16 @@ func focusPid(_ pid: Int32, windowId: String? = nil, bundleId: String? = nil, pr
             try? proc.run()
             proc.waitUntilExit()
         }
-        usleep(200_000)
-        _ = raiseTargetAXWindow(pid: pid, windowId: cleanWinId)
-        state = checkFocusState(pid: pid, windowId: cleanWinId)
+        for tick in 0..<12 {
+            usleep(16_000)
+            if tick == 0 || tick == 4 {
+                _ = raiseTargetAXWindow(pid: pid, windowId: cleanWinId)
+            }
+            state = checkFocusState(pid: pid, windowId: cleanWinId)
+            if state.verified {
+                break
+            }
+        }
     }
 
     // 4. Cross-Space fallback via AXMenuBar -> Window -> <target window title>:
@@ -3427,13 +3665,13 @@ func focusPid(_ pid: Int32, windowId: String? = nil, bundleId: String? = nil, pr
         }
     }
 
-    // 6. Wait for macOS Space-slide animation to settle (bounds stop sliding and window center is on an active display)
-    if state.verified {
+    // 6. Wait for macOS Space-slide animation to settle ONLY when we actually switched Spaces!
+    if state.verified && !startedOnCurrentSpace {
         var prevX = state.x
         var prevY = state.y
         var stableTicks = 0
-        for _ in 0..<14 {
-            usleep(80_000)
+        for _ in 0..<24 {
+            usleep(28_000)
             let next = checkFocusState(pid: pid, windowId: cleanWinId)
             let rect = CGRect(x: next.x, y: next.y, width: next.width, height: next.height)
             let onDisplay = isRectCenterOnAnyDisplay(rect)
@@ -3458,190 +3696,264 @@ func focusPid(_ pid: Int32, windowId: String? = nil, bundleId: String? = nil, pr
     return state
 }
 
-func requireAccessibility(_ action: String) {
+func checkAccessibilityAllowed(_ action: String) -> Bool {
     if !AXIsProcessTrusted() {
-        fputs("Accessibility permission is required for '\(action)'. Grant Accessibility access to Steward in System Settings → Privacy & Security → Accessibility.\n", stderr)
-        exit(2)
+        helperEmitStderr("Accessibility permission is required for '\(action)'. Grant Accessibility access to Steward in System Settings → Privacy & Security → Accessibility.")
+        helperCapture.lastExitCode = 2
+        return false
+    }
+    return true
+}
+
+func dispatchHelperCommand(_ args: [String]) -> Int32 {
+    if args.count < 2 {
+        helperEmitStderr("Usage: steward-helper <serve|ping|list-windows|screen-bounds|read-ax <pid>|inspect-ui <pid>|click-element <pid> <win-id> <spec>|perceive [pid] [win-id] [out.jpg]|capture-frame <out.jpg> [win-id] [max-dim]|menu-search <pid> <query>|menu-click <pid> <query>|focus-chat-input <pid>|ocr <path>|idle-time|click <x> <y> [double] --pid <pid> --window <win-id>|type <text> [--enter] --pid <pid> --window <win-id>|hotkey <combo> --pid <pid> --window <win-id>|focus <pid>>")
+        return 1
+    }
+
+    switch args[1] {
+    case "ping":
+        helperEmitStdout("{\"ok\":true,\"pid\":\(getpid()),\"speed\":\"\(currentActionSpeedProfile().mode)\"}")
+        return 0
+    case "serve":
+        var sockPath = defaultHelperSocketPath()
+        var idx = 2
+        while idx < args.count {
+            if args[idx] == "--socket", idx + 1 < args.count {
+                sockPath = args[idx + 1]
+                idx += 2
+            } else {
+                idx += 1
+            }
+        }
+        return runHelperDaemonServer(socketPath: sockPath)
+    case "capture-frame":
+        guard args.count >= 3 else { return 1 }
+        let outPath = args[2]
+        let winIdArg = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
+        let maxDim = args.count >= 5 ? (Int(args[4]) ?? 1280) : 1280
+        return runCaptureFrame(outputPath: outPath, windowId: winIdArg, maxDim: maxDim)
+    case "perceive":
+        let pidArg: Int32? = args.count >= 3 && !args[2].isEmpty ? Int32(args[2]) : nil
+        let winIdArg: String? = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
+        let home = ProcessInfo.processInfo.environment["STEWARD_HOME"] ?? (NSHomeDirectory() + "/.steward")
+        let defaultOut = home + "/screenshots/perceive_latest.jpg"
+        let outPath = args.count >= 5 && !args[4].isEmpty ? args[4] : defaultOut
+        return runPerceive(pidArg: pidArg, windowIdArg: winIdArg, outputPath: outPath)
+    case "menu-search":
+        guard args.count >= 3, let pid = Int32(args[2]) else { return 1 }
+        let query = args.count >= 4 ? args[3] : ""
+        return runMenuCommand(pid: pid, query: query, performClick: false)
+    case "menu-click":
+        guard args.count >= 4, let pid = Int32(args[2]) else { return 1 }
+        touchSyntheticActivityMarker()
+        let code = runMenuCommand(pid: pid, query: args[3], performClick: true)
+        touchSyntheticActivityMarker()
+        return code
+    case "list-windows":
+        let filter = args.count >= 4 ? args[3] : nil
+        listWindows(appFilter: args.count >= 4 && args[2] == "--app" ? filter : nil,
+                    windowFilter: args.count >= 4 && args[2] == "--window" ? parseCGWindowId(filter) : nil)
+        return 0
+    case "screen-bounds":
+        screenBounds()
+        return 0
+    case "read-ax":
+        guard args.count >= 3, let pid = Int32(args[2]) else { return 1 }
+        let winIdArg = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
+        return readAX(pid: pid, windowId: winIdArg)
+    case "inspect-ui":
+        guard args.count >= 3, let pid = Int32(args[2]) else { return 1 }
+        let winIdArg = args.count >= 4 && !args[3].isEmpty && args[3] != "--all" ? args[3] : nil
+        let includeText = args.contains("--all")
+        return inspectUI(pid: pid, windowId: winIdArg, includeText: includeText)
+    case "click-element":
+        guard args.count >= 5, let pid = Int32(args[2]) else {
+            jsonOut(makeClickFailureOut(
+                reason: "invalid_arguments",
+                error: "Usage: click-element <pid> <window-id> <spec-json>",
+                candidates: []
+            ))
+            return 1
+        }
+        let winIdArg = args[3].isEmpty ? nil : args[3]
+        touchSyntheticActivityMarker()
+        let code = clickElement(pid: pid, windowId: winIdArg, specJson: args[4])
+        touchSyntheticActivityMarker()
+        return code
+    case "match-click-element":
+        guard args.count >= 4 else {
+            jsonOut(makeClickFailureOut(
+                reason: "invalid_arguments",
+                error: "Usage: match-click-element <spec-json> <fixture-json>",
+                candidates: []
+            ))
+            return 1
+        }
+        return matchClickElementFixture(specJson: args[2], fixtureJson: args[3])
+    case "verify-focus":
+        guard args.count >= 3, let pid = Int32(args[2]) else { return 1 }
+        let winIdArg = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
+        jsonOut(checkFocusState(pid: pid, windowId: winIdArg))
+        return 0
+    case "focus-chat-input":
+        guard args.count >= 3, let pid = Int32(args[2]) else { return 1 }
+        let winIdArg = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
+        touchSyntheticActivityMarker()
+        let code = focusChatInput(pid: pid, windowId: winIdArg)
+        touchSyntheticActivityMarker()
+        return code
+    case "click-button":
+        guard args.count >= 4, let pid = Int32(args[2]) else { return 1 }
+        let winIdArg = args.count >= 5 && !args[4].isEmpty ? args[4] : nil
+        touchSyntheticActivityMarker()
+        let code = clickButton(pid: pid, labelsCsv: args[3], windowId: winIdArg)
+        touchSyntheticActivityMarker()
+        return code
+    case "ocr":
+        guard args.count >= 3 else { return 1 }
+        return runOCR(imagePath: args[2])
+    case "idle-time":
+        idleTime()
+        return 0
+    case "move":
+        let parsed = parseInputArgs(args, startIndex: 2)
+        guard parsed.positional.count >= 2, let x = Double(parsed.positional[0]), let y = Double(parsed.positional[1]) else { return 1 }
+        guard let target = requireTargetWindow(parsed, action: "move") else { return 4 }
+        guard checkAccessibilityAllowed("move") else { return 2 }
+        touchSyntheticActivityMarker()
+        let ok = moveCursor(x: x, y: y, target: target)
+        touchSyntheticActivityMarker()
+        return ok ? 0 : 4
+    case "click":
+        let parsed = parseInputArgs(args, startIndex: 2)
+        guard parsed.positional.count >= 2, let x = Double(parsed.positional[0]), let y = Double(parsed.positional[1]) else { return 1 }
+        let dbl = parsed.positional.count >= 3 && parsed.positional[2] == "double"
+        guard let target = requireTargetWindow(parsed, action: dbl ? "double-click" : "click") else { return 4 }
+        guard checkAccessibilityAllowed("click") else { return 2 }
+        touchSyntheticActivityMarker()
+        let ok = clickAt(x: x, y: y, doubleClick: dbl, target: target)
+        touchSyntheticActivityMarker()
+        return ok ? 0 : 4
+    case "right-click":
+        let parsed = parseInputArgs(args, startIndex: 2)
+        guard parsed.positional.count >= 2, let x = Double(parsed.positional[0]), let y = Double(parsed.positional[1]) else { return 1 }
+        guard let target = requireTargetWindow(parsed, action: "right-click") else { return 4 }
+        guard checkAccessibilityAllowed("right-click") else { return 2 }
+        touchSyntheticActivityMarker()
+        let ok = clickAt(x: x, y: y, doubleClick: false, rightClick: true, target: target)
+        touchSyntheticActivityMarker()
+        return ok ? 0 : 4
+    case "drag":
+        let parsed = parseInputArgs(args, startIndex: 2)
+        guard parsed.positional.count >= 4,
+              let x1 = Double(parsed.positional[0]), let y1 = Double(parsed.positional[1]),
+              let x2 = Double(parsed.positional[2]), let y2 = Double(parsed.positional[3]) else { return 1 }
+        let steps = parsed.positional.count >= 5 ? (Int(parsed.positional[4]) ?? 25) : 25
+        guard let target = requireTargetWindow(parsed, action: "drag") else { return 4 }
+        guard checkAccessibilityAllowed("drag") else { return 2 }
+        touchSyntheticActivityMarker()
+        let ok = dragFromTo(x1: x1, y1: y1, x2: x2, y2: y2, steps: steps, target: target)
+        touchSyntheticActivityMarker()
+        return ok ? 0 : 4
+    case "scroll":
+        let parsed = parseInputArgs(args, startIndex: 2)
+        guard parsed.positional.count >= 1, let dy = Int32(parsed.positional[0]) else { return 1 }
+        guard let target = requireTargetWindow(parsed, action: "scroll") else { return 4 }
+        guard checkAccessibilityAllowed("scroll") else { return 2 }
+        touchSyntheticActivityMarker()
+        let ok: Bool
+        if parsed.positional.count >= 3, let x = Double(parsed.positional[1]), let y = Double(parsed.positional[2]) {
+            ok = scrollWheel(dy: dy, x: x, y: y, target: target)
+        } else {
+            ok = scrollWheel(dy: dy, target: target)
+        }
+        touchSyntheticActivityMarker()
+        return ok ? 0 : 4
+    case "type":
+        let parsed = parseInputArgs(args, startIndex: 2)
+        guard parsed.positional.count >= 1 else { return 1 }
+        guard let target = requireTargetWindow(parsed, action: "type") else { return 4 }
+        guard checkAccessibilityAllowed("type") else { return 2 }
+        touchSyntheticActivityMarker()
+        let ok = typeText(parsed.positional[0], pressEnter: parsed.hasEnter, target: target)
+        touchSyntheticActivityMarker()
+        return ok ? 0 : 4
+    case "type-unicode":
+        let parsed = parseInputArgs(args, startIndex: 2)
+        guard parsed.positional.count >= 1 else { return 1 }
+        guard let target = requireTargetWindow(parsed, action: "type-unicode") else { return 4 }
+        guard checkAccessibilityAllowed("type-unicode") else { return 2 }
+        touchSyntheticActivityMarker()
+        let ok = typeUnicode(parsed.positional[0], pressEnter: parsed.hasEnter, target: target)
+        touchSyntheticActivityMarker()
+        return ok ? 0 : 4
+    case "paste-media":
+        let parsed = parseInputArgs(args, startIndex: 2)
+        guard parsed.positional.count >= 1 else { return 1 }
+        guard let target = requireTargetWindow(parsed, action: "paste-media") else { return 4 }
+        guard checkAccessibilityAllowed("paste-media") else { return 2 }
+        touchSyntheticActivityMarker()
+        let code = pasteMedia(filePath: parsed.positional[0], pressPaste: true, target: target)
+        touchSyntheticActivityMarker()
+        return code
+    case "copy-media":
+        guard args.count >= 3 else { return 1 }
+        return pasteMedia(filePath: args[2], pressPaste: false)
+    case "hotkey":
+        let parsed = parseInputArgs(args, startIndex: 2)
+        guard parsed.positional.count >= 1 else { return 1 }
+        guard let target = requireTargetWindow(parsed, action: "hotkey") else { return 4 }
+        guard checkAccessibilityAllowed("hotkey") else { return 2 }
+        touchSyntheticActivityMarker()
+        sendHotkey(parsed.positional[0], target: target)
+        touchSyntheticActivityMarker()
+        return helperCapture.lastExitCode
+    case "power-state":
+        jsonOut(readPowerState())
+        return 0
+    case "match-window-menu":
+        guard args.count >= 4 else { return 1 }
+        let targetTitle = args[2]
+        let appName = args.count >= 5 ? args[3] : ""
+        let jsonStr = args.count >= 5 ? args[4] : args[3]
+        guard let data = jsonStr.data(using: .utf8),
+              let items = try? JSONDecoder().decode([WindowMenuItemDescriptor].self, from: data) else {
+            helperEmitStderr("Invalid JSON for match-window-menu")
+            return 1
+        }
+        jsonOut(rankWindowMenuCandidates(items: items, targetTitle: targetTitle, appName: appName))
+        return 0
+    case "quit-app":
+        let nameArg: String? = args.count >= 3 && !args[2].isEmpty ? args[2] : nil
+        let pidArg: Int32? = args.count >= 4 && !args[3].isEmpty ? Int32(args[3]) : (nameArg != nil ? Int32(nameArg!) : nil)
+        touchSyntheticActivityMarker()
+        let code = runQuitApp(targetName: pidArg != nil && args.count < 4 ? nil : nameArg, pidArg: pidArg,
+                              asyncWait: args.count >= 5 && args[4] == "--async-wait")
+        touchSyntheticActivityMarker()
+        return code
+    case "focus":
+        guard args.count >= 3, let pid = Int32(args[2]) else { return 1 }
+        let winIdArg = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
+        let bundleIdArg = args.count >= 5 && !args[4].isEmpty ? args[4] : nil
+        touchSyntheticActivityMarker()
+        let focusRes = focusPid(pid, windowId: winIdArg, bundleId: bundleIdArg, printResult: true)
+        touchSyntheticActivityMarker()
+        return focusRes.verified ? 0 : 3
+    default:
+        helperEmitStderr("Unknown command: \(args[1])")
+        return 1
     }
 }
 
-let args = CommandLine.arguments
-if args.count < 2 {
-    fputs("Usage: steward-helper <list-windows|screen-bounds|read-ax <pid>|focus-chat-input <pid>|ocr <path>|idle-time|click <x> <y> [double] --pid <pid> --window <win-id>|type <text> [--enter] --pid <pid> --window <win-id>|hotkey <combo> --pid <pid> --window <win-id>|focus <pid>>\n", stderr)
-    exit(1)
-}
-
-switch args[1] {
-case "list-windows":
-    listWindows()
-case "screen-bounds":
-    screenBounds()
-case "read-ax":
-    guard args.count >= 3, let pid = Int32(args[2]) else { exit(1) }
-    let winIdArg = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
-    let code = readAX(pid: pid, windowId: winIdArg)
-    if code != 0 { exit(code) }
-case "inspect-ui":
-    guard args.count >= 3, let pid = Int32(args[2]) else { exit(1) }
-    let winIdArg = args.count >= 4 && !args[3].isEmpty && args[3] != "--all" ? args[3] : nil
-    let includeText = args.contains("--all")
-    let code = inspectUI(pid: pid, windowId: winIdArg, includeText: includeText)
-    if code != 0 { exit(code) }
-case "click-element":
-    guard args.count >= 5, let pid = Int32(args[2]) else {
-        jsonOut(makeClickFailureOut(
-            reason: "invalid_arguments",
-            error: "Usage: click-element <pid> <window-id> <spec-json>",
-            candidates: []
-        ))
-        exit(1)
+@main
+struct StewardHelperMain {
+    static func main() {
+        let rawArgs = CommandLine.arguments
+        if let forwardedCode = tryForwardViaUnixSocket(rawArgs) {
+            Darwin.exit(forwardedCode)
+        }
+        let code = dispatchHelperCommand(rawArgs)
+        Darwin.exit(code)
     }
-    let winIdArg = args[3].isEmpty ? nil : args[3]
-    touchSyntheticActivityMarker()
-    let code = clickElement(pid: pid, windowId: winIdArg, specJson: args[4])
-    touchSyntheticActivityMarker()
-    if code != 0 { exit(code) }
-case "match-click-element":
-    guard args.count >= 4 else {
-        jsonOut(makeClickFailureOut(
-            reason: "invalid_arguments",
-            error: "Usage: match-click-element <spec-json> <fixture-json>",
-            candidates: []
-        ))
-        exit(1)
-    }
-    let code = matchClickElementFixture(specJson: args[2], fixtureJson: args[3])
-    if code != 0 { exit(code) }
-case "verify-focus":
-    guard args.count >= 3, let pid = Int32(args[2]) else { exit(1) }
-    let winIdArg = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
-    jsonOut(checkFocusState(pid: pid, windowId: winIdArg))
-case "focus-chat-input":
-    guard args.count >= 3, let pid = Int32(args[2]) else { exit(1) }
-    let winIdArg = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
-    touchSyntheticActivityMarker()
-    let code = focusChatInput(pid: pid, windowId: winIdArg)
-    touchSyntheticActivityMarker()
-    if code != 0 { exit(code) }
-case "click-button":
-    guard args.count >= 4, let pid = Int32(args[2]) else { exit(1) }
-    let winIdArg = args.count >= 5 && !args[4].isEmpty ? args[4] : nil
-    touchSyntheticActivityMarker()
-    let code = clickButton(pid: pid, labelsCsv: args[3], windowId: winIdArg)
-    touchSyntheticActivityMarker()
-    if code != 0 { exit(code) }
-case "ocr":
-    guard args.count >= 3 else { exit(1) }
-    runOCR(imagePath: args[2])
-case "idle-time":
-    idleTime()
-case "move":
-    let parsed = parseInputArgs(args, startIndex: 2)
-    guard parsed.positional.count >= 2, let x = Double(parsed.positional[0]), let y = Double(parsed.positional[1]) else { exit(1) }
-    let target = requireTargetWindow(parsed, action: "move")
-    requireAccessibility("move")
-    touchSyntheticActivityMarker()
-    moveCursor(x: x, y: y, target: target)
-    touchSyntheticActivityMarker()
-case "click":
-    let parsed = parseInputArgs(args, startIndex: 2)
-    guard parsed.positional.count >= 2, let x = Double(parsed.positional[0]), let y = Double(parsed.positional[1]) else { exit(1) }
-    let dbl = parsed.positional.count >= 3 && parsed.positional[2] == "double"
-    let target = requireTargetWindow(parsed, action: dbl ? "double-click" : "click")
-    requireAccessibility("click")
-    touchSyntheticActivityMarker()
-    clickAt(x: x, y: y, doubleClick: dbl, target: target)
-    touchSyntheticActivityMarker()
-case "right-click":
-    let parsed = parseInputArgs(args, startIndex: 2)
-    guard parsed.positional.count >= 2, let x = Double(parsed.positional[0]), let y = Double(parsed.positional[1]) else { exit(1) }
-    let target = requireTargetWindow(parsed, action: "right-click")
-    requireAccessibility("right-click")
-    touchSyntheticActivityMarker()
-    clickAt(x: x, y: y, doubleClick: false, rightClick: true, target: target)
-    touchSyntheticActivityMarker()
-case "drag":
-    let parsed = parseInputArgs(args, startIndex: 2)
-    guard parsed.positional.count >= 4,
-          let x1 = Double(parsed.positional[0]), let y1 = Double(parsed.positional[1]),
-          let x2 = Double(parsed.positional[2]), let y2 = Double(parsed.positional[3]) else { exit(1) }
-    let steps = parsed.positional.count >= 5 ? (Int(parsed.positional[4]) ?? 25) : 25
-    let target = requireTargetWindow(parsed, action: "drag")
-    requireAccessibility("drag")
-    touchSyntheticActivityMarker()
-    dragFromTo(x1: x1, y1: y1, x2: x2, y2: y2, steps: steps, target: target)
-    touchSyntheticActivityMarker()
-case "scroll":
-    let parsed = parseInputArgs(args, startIndex: 2)
-    guard parsed.positional.count >= 1, let dy = Int32(parsed.positional[0]) else { exit(1) }
-    let target = requireTargetWindow(parsed, action: "scroll")
-    requireAccessibility("scroll")
-    touchSyntheticActivityMarker()
-    if parsed.positional.count >= 3, let x = Double(parsed.positional[1]), let y = Double(parsed.positional[2]) {
-        scrollWheel(dy: dy, x: x, y: y, target: target)
-    } else {
-        scrollWheel(dy: dy, target: target)
-    }
-    touchSyntheticActivityMarker()
-case "type":
-    let parsed = parseInputArgs(args, startIndex: 2)
-    guard parsed.positional.count >= 1 else { exit(1) }
-    let target = requireTargetWindow(parsed, action: "type")
-    requireAccessibility("type")
-    touchSyntheticActivityMarker()
-    typeText(parsed.positional[0], pressEnter: parsed.hasEnter, target: target)
-    touchSyntheticActivityMarker()
-case "type-unicode":
-    let parsed = parseInputArgs(args, startIndex: 2)
-    guard parsed.positional.count >= 1 else { exit(1) }
-    let target = requireTargetWindow(parsed, action: "type-unicode")
-    requireAccessibility("type-unicode")
-    touchSyntheticActivityMarker()
-    typeUnicode(parsed.positional[0], pressEnter: parsed.hasEnter, target: target)
-    touchSyntheticActivityMarker()
-case "paste-media":
-    let parsed = parseInputArgs(args, startIndex: 2)
-    guard parsed.positional.count >= 1 else { exit(1) }
-    let target = requireTargetWindow(parsed, action: "paste-media")
-    requireAccessibility("paste-media")
-    touchSyntheticActivityMarker()
-    pasteMedia(filePath: parsed.positional[0], pressPaste: true, target: target)
-    touchSyntheticActivityMarker()
-case "copy-media":
-    guard args.count >= 3 else { exit(1) }
-    pasteMedia(filePath: args[2], pressPaste: false)
-case "hotkey":
-    let parsed = parseInputArgs(args, startIndex: 2)
-    guard parsed.positional.count >= 1 else { exit(1) }
-    let target = requireTargetWindow(parsed, action: "hotkey")
-    requireAccessibility("hotkey")
-    touchSyntheticActivityMarker()
-    sendHotkey(parsed.positional[0], target: target)
-    touchSyntheticActivityMarker()
-case "power-state":
-    jsonOut(readPowerState())
-case "match-window-menu":
-    guard args.count >= 4 else { exit(1) }
-    let targetTitle = args[2]
-    let appName = args.count >= 5 ? args[3] : ""
-    let jsonStr = args.count >= 5 ? args[4] : args[3]
-    guard let data = jsonStr.data(using: .utf8),
-          let items = try? JSONDecoder().decode([WindowMenuItemDescriptor].self, from: data) else {
-        fputs("Invalid JSON for match-window-menu\n", stderr)
-        exit(1)
-    }
-    jsonOut(rankWindowMenuCandidates(items: items, targetTitle: targetTitle, appName: appName))
-case "focus":
-    guard args.count >= 3, let pid = Int32(args[2]) else { exit(1) }
-    let winIdArg = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
-    let bundleIdArg = args.count >= 5 && !args[4].isEmpty ? args[4] : nil
-    touchSyntheticActivityMarker()
-    let focusRes = focusPid(pid, windowId: winIdArg, bundleId: bundleIdArg, printResult: true)
-    touchSyntheticActivityMarker()
-    if !focusRes.verified {
-        exit(3)
-    }
-default:
-    fputs("Unknown command: \(args[1])\n", stderr)
-    exit(1)
 }

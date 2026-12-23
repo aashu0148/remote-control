@@ -22,6 +22,8 @@ export interface DeriveTaskProgressInput {
 export interface TaskChatSignal {
   summary: string;
   verifiedDone: boolean;
+  hasPositiveDone: boolean;
+  hasIncompleteSignal: boolean;
   hasBlocker: boolean;
   blockerText?: string;
   suggestedProgress?: number;
@@ -315,6 +317,8 @@ export function analyzeTaskChatOutcome(params: {
   return {
     summary,
     verifiedDone,
+    hasPositiveDone,
+    hasIncompleteSignal,
     hasBlocker,
     blockerText,
     suggestedProgress,

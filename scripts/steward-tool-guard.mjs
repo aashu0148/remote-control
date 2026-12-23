@@ -263,6 +263,7 @@ function stripHeredocs(script) {
  * command substitutions (including those inside double quotes).
  */
 function parseSimpleCommands(cmd) {
+  let redirectsOutput = false;
   const commands = [];
   const embeddedCommands = [];
   let currentTokens = [];
@@ -319,6 +320,7 @@ function parseSimpleCommands(cmd) {
 
     // Redirections (>, >>, <, <<, <<<, 2>&1, etc.) — skip operator so it doesn't pollute argv
     if (ch === '>' || ch === '<') {
+      if (ch === '>' && !/^>\s*(?:&[12]|\/dev\/null)(?:\s|[;&|]|$)/.test(cmd.slice(i))) redirectsOutput = true;
       flushToken();
       if (cmd[i + 1] === ch) {
         i += cmd[i + 2] === ch ? 3 : 2;
@@ -408,7 +410,7 @@ function parseSimpleCommands(cmd) {
   }
 
   flushCommand();
-  return { commands, embeddedCommands };
+  return { commands, embeddedCommands, redirectsOutput };
 }
 
 const SHELL_KEYWORDS = new Set([
@@ -692,7 +694,7 @@ export function inspectBashCommand(cmd, projectRoots) {
 }
 
 const SYNTHETIC_OS_INPUT_RE =
-  /(?:\bsteward-os(?:\.sh)?\s+(?:focus-window|switch-window|hand-task|ide-action|click-element|relay-message|paste-media|recipe\s+run|open-app|close-app|mouse-click|mouse-move|right-click|mouse-drag|mouse-scroll|click-button|type-text|hotkey|chrome)\b|\bsteward-helper\s+(?:click|click-element|right-click|move|drag|scroll|type|paste-media|hotkey|focus|focus-chat-input|click-button)\b|scripts\/(?:macos|linux)\/(?:focus-window|switch-window|hand-task|ide-action|click-element|relay-message|paste-media|open-app|close-app|mouse-click|mouse-move|right-click|mouse-drag|mouse-scroll|click-button|type-text|hotkey|chrome)\.sh\b|\b(?:osascript|cliclick|xdotool|ydotool|wmctrl)\b|\bopen\s+-[a-zA-Z]*a\b)/;
+  /(?:\bsteward-os(?:\.sh)?\s+(?:focus-window|switch-window|hand-task|ide-action|click-element|act-mark|batch-act|menu-click|relay-message|paste-media|recipe\s+run|open-app|close-app|mouse-click|mouse-move|right-click|mouse-drag|mouse-scroll|click-button|type-text|hotkey|chrome)\b|\bsteward-helper\s+(?:click|click-element|menu-click|right-click|move|drag|scroll|type|paste-media|hotkey|focus|focus-chat-input|click-button)\b|scripts\/(?:macos|linux)\/(?:focus-window|switch-window|hand-task|ide-action|click-element|act-mark|batch-act|menu-click|relay-message|paste-media|open-app|close-app|mouse-click|mouse-move|right-click|mouse-drag|mouse-scroll|click-button|type-text|hotkey|chrome)\.sh\b|\b(?:osascript|cliclick|xdotool|ydotool|wmctrl)\b|\bopen\s+-[a-zA-Z]*a\b)/;
 
 function markSyntheticActivity() {
   try {
@@ -706,7 +708,255 @@ function markSyntheticActivity() {
   }
 }
 
-function main() {
+const READ_ONLY_STEWARD_OS_ACTIONS = new Set([
+  'list-windows',
+  'window-context',
+  'host-health',
+  'idle-time',
+  'screen-bounds',
+  'inspect-ui',
+]);
+
+const READ_ONLY_SIMPLE_BINARIES = new Set([
+  'ps', 'pgrep', 'lsof', 'ls', 'cat', 'head', 'tail', 'wc', 'date', 'sw_vers',
+  'uname', 'df', 'du', 'which', 'stat', 'pwd', 'hostname', 'uptime', 'grep', 'rg',
+  'cut', 'sort', 'uniq', 'tr', 'basename', 'dirname', 'realpath', 'echo', 'printf', 'true',
+]);
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  'status', 'log', 'diff', 'branch', 'rev-parse', 'show', 'ls-files', 'worktree', 'remote', 'describe', 'tag',
+]);
+
+// Apply the same delegation boundary to direct input and to embedded batch
+// actions. A hand-task payload is agent instructions and is intentionally data.
+function operatorDispatchAllowed([action, ...args]) {
+  const repositoryInput = text => typeof text !== 'string' ||
+    /(?:^|[;&|\n])\s*(?:git\s+(?:-C\s+\S+\s+)?(?:add|commit|push|pull|apply|reset|checkout|switch|restore|merge|rebase|cherry-pick|stash|revert|clean|rm|mv)|apply_patch|(?:npm|pnpm|yarn|bun)\s+(?:run|build|test|install|add|remove)|make(?:\s+(?:test|build|install|clean)|$)|cargo\s+(?:test|build))\b/i.test(text);
+  if (action === 'hand-task') return !args.some(a => /^--(?:allow|force)-project-mismatch(?:=|$)/.test(a));
+  if (action === 'type-text') return !args.some(repositoryInput);
+  if (action === 'act-mark') return !args.some((v, i) => /^(--)?type$/.test(v) && repositoryInput(args[i + 1]));
+  if (action === 'chrome') return args[0] !== 'js';
+  if (action === 'ide-action') return !args.some(v => /"allowProjectMismatch"\s*:\s*true/.test(v));
+  if (action !== 'batch-act') return true;
+  try {
+    const steps = JSON.parse(args.findLast(a => a.trim().startsWith('[')));
+    return Array.isArray(steps) && steps.every(s => s && typeof s === 'object' &&
+      s.chrome?.op !== 'js' && (s.type === undefined || !repositoryInput(s.type)));
+  } catch {
+    return false;
+  }
+}
+
+// The operator may inspect a repository and drive Steward's OS tools. A coding
+// agent owns mutations and builds. Parse executable tokens so quoted relay text
+// such as "git add ... && git commit ..." stays data.
+export function operatorCommandAllowed(command, depth = 0) {
+  if (!command?.trim() || depth > 6) return false;
+  const { cleaned, embeddedCommands: substitutions, heredocs } = stripHeredocs(command);
+  const { commands, embeddedCommands, redirectsOutput } = parseSimpleCommands(cleaned);
+  if (redirectsOutput || !commands.length) return false;
+  if (![...substitutions, ...embeddedCommands].every(s => operatorCommandAllowed(s, depth + 1))) return false;
+  let dispatcherAssigned = false;
+  return commands.every(tokens => {
+    for (const token of tokens) {
+      if (!ENV_ASSIGN_RE.test(token)) break;
+      if (token.startsWith('S=')) dispatcherAssigned = path.basename(token.slice(2)) === 'steward-os.sh';
+    }
+    const [exe, ...args] = stripLeadingAssignmentsAndKeywords(tokens);
+    if (!exe) return true;
+    const bin = path.basename(exe);
+    if (SHELL_INTERPRETERS.has(bin)) {
+      const i = args.findIndex(a => /^-[a-z]*c[a-z]*$/i.test(a));
+      if (i >= 0) return operatorCommandAllowed(args[i + 1], depth + 1);
+      return !heredocs.length && path.basename(args[0] || '') === 'steward-os.sh' && operatorDispatchAllowed(args.slice(1));
+    }
+    if (bin === 'steward-os.sh') return operatorDispatchAllowed(args);
+    if (bin === '$S' || bin === '${S}') return dispatcherAssigned && operatorDispatchAllowed(args);
+    if (bin === 'git') {
+      let i = 0;
+      while (args[i] === '-C' && args[i + 1]) i += 2;
+      if (args[i] === '--no-pager') i++;
+      const sub = args[i];
+      const rest = args.slice(i + 1);
+      if (rest.some(a => /^--(?:output|ext-diff|textconv|exec-path)(?:=|$)/.test(a))) return false;
+      if (sub === 'branch' || sub === 'tag') return rest.every(a => ['--list', '--show-current', '-a', '-v', '-vv'].includes(a));
+      if (sub === 'remote') return !rest.length || ['-v', 'get-url'].includes(rest[0]);
+      if (sub === 'worktree') return rest[0] === 'list';
+      return READ_ONLY_GIT_SUBCOMMANDS.has(sub);
+    }
+    if (bin === 'find') return !args.some(a => /^-(?:delete|exec|execdir|ok|okdir|fprint|fprintf)/.test(a));
+    if (bin === 'rg' && args.some(a => a.startsWith('--pre'))) return false;
+    if (bin === 'sort' && args.some(a => /^(-[^-]*o|--output)/.test(a))) return false;
+    return READ_ONLY_SIMPLE_BINARIES.has(bin) ||
+      ['cd', 'sleep', 'jq', 'readlink', 'file', 'mdls', 'mdfind', 'whoami', 'id', 'sw_vers'].includes(bin);
+  });
+}
+
+export function inspectReadOnlyBashCommand(command) {
+  const cmd = String(command || '').trim();
+  if (!cmd) return [];
+  // Block any shell output redirections or command substitutions that could write files
+  if (/(?:^|[^2])>>?\s*[^\s&]|\btee\b|\bchmod\b|\bchown\b|\brm\b|\bmv\b|\bcp\b|\bmkdir\b|\btouch\b|\bkill\b|\bpkill\b|\bopen\b|\bosascript\b/i.test(cmd)) {
+    return ['Paused read-only mode blocks file writes, process control, and GUI mutations'];
+  }
+  // Split top-level segments by ; && || | (respecting simple quotes)
+  const segments = cmd
+    .replace(/\b2>&1\b|\b2>\/dev\/null\b/g, ' ')
+    .split(/\s*(?:&&|\|\||;|\|)\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (let seg of segments) {
+    // Allow leading env assignments like S=/path/to/steward-os.sh
+    while (/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*/.test(seg)) {
+      const rest = seg.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s*/, '').trim();
+      if (!rest) { seg = ''; break; }
+      seg = rest;
+    }
+    if (!seg) continue;
+
+    // Allow `cd <dir>` as part of a read-only chain
+    if (/^cd\s+/.test(seg)) continue;
+
+    // Steward OS scripts: only strictly read-only observation commands (never focus/relay/click/type/open/close/screenshot)
+    const stewardOsMatch = seg.match(/(?:steward-os(?:\.sh)?|\$S)\s+([a-z-]+)(.*)$/);
+    if (stewardOsMatch) {
+      const action = stewardOsMatch[1];
+      const rest = stewardOsMatch[2] || '';
+      if (READ_ONLY_STEWARD_OS_ACTIONS.has(action)) continue;
+      if (action === 'read-window' && /--no-ocr\b/.test(rest)) continue;
+      if (action === 'chrome' && /^\s*(?:windows|list-tabs|url|get|wait)\b/.test(rest)) continue;
+      if (action === 'ide-action' && /^\s*(?:inspect|read-reply|read-chats)\b/.test(rest)) continue;
+      if (action === 'menu-click' && /--search\b/.test(rest)) continue;
+      if (action === 'recipe' && /^\s*(?:list|show)\b/.test(rest)) continue;
+      return [`Paused read-only mode blocks mutating steward-os action "${action}"`];
+    }
+
+    // Git read-only subcommands (handle `git -C <dir> <subcmd>`)
+    const gitMatch = seg.match(/^git\s+(?:(?:-C|--git-dir|--work-tree)\s+(?:"[^"]*"|'[^']*'|\S+)\s+)*([a-z-]+)/);
+    if (gitMatch) {
+      const sub = gitMatch[1];
+      if (READ_ONLY_GIT_SUBCOMMANDS.has(sub)) {
+        if (sub === 'branch' && /\s-[dDmMcC]\b/.test(seg)) {
+          return ['Paused read-only mode blocks mutating git branch flags'];
+        }
+        if (sub === 'worktree' && !/\bworktree\s+list\b/.test(seg)) {
+          return ['Paused read-only mode blocks mutating git worktree commands'];
+        }
+        if (sub === 'tag' && /\s-[dafs]\b/.test(seg)) {
+          return ['Paused read-only mode blocks mutating git tag flags'];
+        }
+        continue;
+      }
+      return [`Paused read-only mode blocks git subcommand "${sub}"`];
+    }
+
+    if (/^pmset\s+-g\b/.test(seg)) continue;
+    if (/^tmux\s+list-(?:sessions|windows|panes)\b/.test(seg)) continue;
+
+    const firstToken = seg.split(/\s+/)[0]?.replace(/^["']|["']$/g, '') || '';
+    const bin = path.basename(firstToken);
+    if (READ_ONLY_SIMPLE_BINARIES.has(bin)) continue;
+
+    return [`Paused read-only mode allows only read-only observation commands (blocked "${bin || seg.slice(0, 40)}")`];
+  }
+  return [];
+}
+
+function isLivePausedFromRuntimeFile() {
+  if (process.env.STEWARD_ENFORCE_LIVE_PAUSE !== '1') return false;
+  try {
+    const home = process.env.STEWARD_HOME || path.join(os.homedir(), '.steward');
+    const runtimePath = path.join(home, '.control-runtime.json');
+    const raw = fs.readFileSync(runtimePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed?.state === 'paused' || parsed?.state === 'quit';
+  } catch {
+    return false;
+  }
+}
+
+export function inspectFileMutationPath(rawFilePath, projectRoots) {
+  const filePath = String(rawFilePath || '').trim();
+  if (!filePath) return [];
+  const resolved = path.resolve(expandHome(filePath));
+  const home = os.homedir();
+  const stewardHome = path.resolve(expandHome(process.env.STEWARD_HOME || path.join(home, '.steward')));
+
+  // Hard-protect sensitive auth, shell startup, SSH/cloud credentials, and Steward control files
+  const protectedExact = new Set([
+    path.join(home, '.zshrc'),
+    path.join(home, '.zprofile'),
+    path.join(home, '.bashrc'),
+    path.join(home, '.bash_profile'),
+    path.join(home, '.profile'),
+    path.join(stewardHome, 'config.json'),
+    path.join(stewardHome, 'auth.json'),
+    path.join(stewardHome, '.internal-token'),
+    path.join(stewardHome, '.control-runtime.json'),
+  ]);
+  if (protectedExact.has(resolved)) {
+    return [`Modifies protected configuration or credential file: ${filePath}`];
+  }
+
+  const protectedDirs = [
+    path.join(home, '.ssh'),
+    path.join(home, '.gnupg'),
+    path.join(home, '.aws'),
+  ];
+  for (const dir of protectedDirs) {
+    if (resolved === dir || resolved.startsWith(dir + path.sep)) {
+      return [`Modifies sensitive credential directory: ${filePath}`];
+    }
+  }
+
+  const safeExtraRoots = [
+    '/tmp',
+    '/private/tmp',
+    os.tmpdir(),
+    path.join(stewardHome, 'skills'),
+    path.join(stewardHome, 'recipes'),
+    path.join(stewardHome, 'memory'),
+    path.join(stewardHome, 'media'),
+    path.join(stewardHome, 'screenshots'),
+  ];
+
+  if (isInsideRoots(resolved, [...projectRoots, ...safeExtraRoots])) {
+    return [];
+  }
+
+  return [`Writes or edits file outside allowed project folders: ${filePath}`];
+}
+
+async function requestMidTurnPhoneApproval({ toolName, targetSummary, reasons }) {
+  const approvalUrl = (process.env.STEWARD_APPROVAL_URL || '').trim();
+  if (!approvalUrl) return false;
+  const token = (process.env.STEWARD_INTERNAL_TOKEN || '').trim();
+  const channel = (process.env.STEWARD_CHANNEL || 'general').trim();
+  try {
+    const res = await fetch(approvalUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'x-steward-internal-token': token } : {}),
+      },
+      body: JSON.stringify({
+        channel,
+        toolName,
+        targetSummary,
+        reasons,
+      }),
+      signal: AbortSignal.timeout(85_000),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    return Boolean(data?.approved === true);
+  } catch {
+    return false;
+  }
+}
+
+async function main() {
   let raw = '';
   try {
     raw = fs.readFileSync(0, 'utf8');
@@ -716,10 +966,7 @@ function main() {
 
   if (!raw.trim()) process.exit(0);
 
-  // Skip guard only when Steward explicitly marks a user-approved confirmation execution
-  if (process.env.STEWARD_SKIP_TOOL_GUARD === '1') {
-    process.exit(0);
-  }
+  const isReadOnlyMode = process.env.STEWARD_READ_ONLY_MODE === '1' || isLivePausedFromRuntimeFile();
 
   let payload;
   try {
@@ -735,12 +982,61 @@ function main() {
     .map((s) => s.trim())
     .filter(Boolean);
 
+  if (!isReadOnlyMode && process.env.STEWARD_OPERATOR_ONLY === '1') {
+    const edit = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'apply_patch'].includes(toolName);
+    if (edit || (toolName === 'Bash' && !operatorCommandAllowed(toolInput.command))) {
+      process.stderr.write('BLOCKED_OPERATOR_ONLY: Delegate code and Git changes to the verified coding agent via steward-os.sh hand-task.\n');
+      process.exit(2);
+    }
+  }
+
+  // Skip guard only when Steward explicitly marks a user-approved confirmation execution (never bypasses read-only pause mode)
+  if (!isReadOnlyMode && process.env.STEWARD_SKIP_TOOL_GUARD === '1') {
+    process.exit(0);
+  }
+
+  if (toolName === 'Write' || toolName === 'Edit' || toolName === 'MultiEdit' || toolName === 'NotebookEdit') {
+    const filePath = String(toolInput.file_path || toolInput.path || toolInput.notebook_path || '');
+    if (isReadOnlyMode) {
+      process.stderr.write(`BLOCKED_PAUSED_READ_ONLY: Paused read-only mode blocks ${toolName} on ${filePath.slice(0, 120)}\n`);
+      process.exit(2);
+    }
+    const reasons = inspectFileMutationPath(filePath, projectRoots);
+    if (reasons.length > 0) {
+      const approved = await requestMidTurnPhoneApproval({
+        toolName,
+        targetSummary: `${toolName} ${filePath}`,
+        reasons,
+      });
+      if (!approved) {
+        process.stderr.write(`BLOCKED_REQUIRES_PHONE_CONFIRMATION: ${reasons.join('; ')} [file=${filePath.slice(0, 120)}]\n`);
+        process.exit(2);
+      }
+    }
+    process.exit(0);
+  }
+
   if (toolName === 'Bash' && typeof toolInput.command === 'string') {
     const cmd = toolInput.command;
+    if (isReadOnlyMode) {
+      const roReasons = inspectReadOnlyBashCommand(cmd);
+      if (roReasons.length > 0) {
+        process.stderr.write(`BLOCKED_PAUSED_READ_ONLY: ${roReasons.join('; ')} [cmd=${cmd.slice(0, 120)}]\n`);
+        process.exit(2);
+      }
+      process.exit(0);
+    }
     const reasons = inspectBashCommand(cmd, projectRoots);
     if (reasons.length > 0) {
-      process.stderr.write(`BLOCKED_REQUIRES_PHONE_CONFIRMATION: ${reasons.join('; ')} [cmd=${cmd.slice(0, 120)}]\n`);
-      process.exit(2);
+      const approved = await requestMidTurnPhoneApproval({
+        toolName: 'Bash',
+        targetSummary: cmd,
+        reasons,
+      });
+      if (!approved) {
+        process.stderr.write(`BLOCKED_REQUIRES_PHONE_CONFIRMATION: ${reasons.join('; ')} [cmd=${cmd.slice(0, 120)}]\n`);
+        process.exit(2);
+      }
     }
     if (SYNTHETIC_OS_INPUT_RE.test(cmd)) {
       markSyntheticActivity();
@@ -751,5 +1047,5 @@ function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  main();
+  void main();
 }

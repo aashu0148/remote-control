@@ -14,11 +14,17 @@ CACHE_DIR="${TMPDIR:-/tmp}/steward-swift-cache"
 mkdir -p "$CACHE_DIR"
 
 echo "Compiling steward-helper..."
-swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardHelper.swift" \
+swiftc -O -module-cache-path "$CACHE_DIR" \
+  "$SCRIPT_DIR/StewardHelper.swift" \
+  "$SCRIPT_DIR/StewardHelperSocket.swift" \
+  "$SCRIPT_DIR/StewardHelperLive.swift" \
   -framework AppKit \
   -framework ApplicationServices \
   -framework CoreGraphics \
+  -framework ImageIO \
   -framework IOKit \
+  -framework ScreenCaptureKit \
+  -framework UniformTypeIdentifiers \
   -framework Vision \
   -o "$OUT_DIR/steward-helper"
 
@@ -29,7 +35,9 @@ swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardSleepGuard.swift" 
   -o "$OUT_DIR/steward-sleep-guard"
 
 echo "Compiling steward-banner..."
-swiftc -O -module-cache-path "$CACHE_DIR" "$SCRIPT_DIR/StewardBanner.swift" \
+swiftc -O -module-cache-path "$CACHE_DIR" \
+  "$SCRIPT_DIR/StewardOverlayWindow.swift" \
+  "$SCRIPT_DIR/StewardBanner.swift" \
   -framework AppKit \
   -o "$OUT_DIR/steward-banner"
 

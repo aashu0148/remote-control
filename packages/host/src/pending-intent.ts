@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
-import { stripRoutingPreamble, type WindowEntry } from '@steward/shared';
+import path from 'node:path';
+import { appsMatch, normalizeRepoPath } from './repo-context.js';
+import { isIdeQuickActionKind, stripRoutingPreamble, type WindowEntry } from '@steward/shared';
 
 export interface PendingChannelIntent {
   id: string;
@@ -97,10 +99,16 @@ const STOP_WORDS = new Set([
   'fresh',
 ]);
 
+export type WindowChoice = Pick<WindowEntry, 'id' | 'pid' | 'app' | 'bundleId' | 'title' | 'agentKind' | 'projectPath' | 'spaceIndex'>;
+
+export function windowChoice({ id, pid, app, bundleId, title, agentKind, projectPath, spaceIndex }: WindowEntry): WindowChoice {
+  return { id, pid, app, bundleId, title, agentKind, projectPath, spaceIndex };
+}
+
 interface AppAliasDef {
   id: string;
   patterns: RegExp[];
-  matchesWindow: (w: WindowEntry) => boolean;
+  matchesWindow: (w: WindowChoice) => boolean;
 }
 
 const APP_ALIASES: AppAliasDef[] = [
@@ -190,6 +198,42 @@ function compactAlnum(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
+/** A short answer narrows the offered windows. Never treat arbitrary work as a picker reply. */
+export function matchWindowChoice(text: string, choices: WindowChoice[], coding = false): WindowChoice[] {
+  const answer = text.trim().replace(/[.!?,]+$/, '')
+    .replace(/^(?:(?:yes|yeah|actually|sorry|i (?:think|mean)|probably|maybe|use|choose|inside|in|the),?\s+)+/i, '')
+    .replace(/(?:,?\s+(?:one|window|please))+$/i, '').trim();
+  if (!answer || answer.length > 80) return [];
+  const id = choices.find(w => w.id.toLowerCase() === answer.toLowerCase());
+  if (id) return [id];
+  const desktop = answer.match(/^(?:(?:one|window) )?(?:on )?(?:desktop|space) (\d+)$/i);
+  if (desktop) return choices.filter(w => w.spaceIndex === Number(desktop[1]));
+  // Keep every qualifier. A spoken app may narrow a project picker or vice versa.
+  const key = (s: string) => s.toLowerCase().replace(/[\s_-]+/g, ' ').trim();
+  const app = APP_ALIASES.flatMap(alias => alias.patterns.flatMap(pattern => {
+    const name = answer.match(pattern)?.[0];
+    return name ? [{ alias, name }] : [];
+  })).sort((a, b) => b.name.length - a.name.length)[0];
+  return choices.filter(w => {
+    // A filename or chat title alone cannot authorize a coding handoff.
+    const labels = [path.basename(w.projectPath ?? '')];
+    if (!coding) labels.push(w.title, ...w.title.split(/\s+[—–-]\s+/));
+    const matchesLabel = (s: string) => labels.some(label => label && key(label) === key(s));
+    if (key(w.app) === key(answer)) return true;
+    if (!app) return matchesLabel(answer);
+    if (!app.alias.matchesWindow(w)) return false;
+    if (coding && ['claude', 'codex'].includes(app.alias.id) && w.agentKind !== app.alias.id) return false;
+    const qualifier = answer.replace(app.name, ' ').trim()
+      .replace(/^(?:(?:one|window|for|the)\s+)+/i, '').replace(/\s+(?:in|on|using)$/i, '');
+    return !qualifier || matchesLabel(qualifier);
+  });
+}
+
+export function sameWindow(a: WindowEntry, b: WindowChoice): boolean {
+  return a.id === b.id && a.pid === b.pid && a.app === b.app && a.projectPath === b.projectPath
+    && (b.spaceIndex === undefined || b.spaceIndex === a.spaceIndex);
+}
+
 function cleanTargetQuery(raw: string): { query: string; newChat: boolean; panelHint?: 'claude' | 'codex' } {
   let q = raw.trim();
   let newChat = false;
@@ -224,7 +268,7 @@ function cleanTargetQuery(raw: string): { query: string; newChat: boolean; panel
  * Matches a natural-language window target (e.g. "VS Code full-stack window", "Antigravity",
  * "mac-132985", "Cursor remote-control") against the live WindowInventory list.
  */
-export function matchWindowsByQuery(windows: WindowEntry[], rawQuery: string): WindowQueryMatchResult {
+export function matchWindowsByQuery(windows: WindowEntry[], rawQuery: string, strict = false): WindowQueryMatchResult {
   const { query, panelHint } = cleanTargetQuery(rawQuery);
   if (!query || windows.length === 0) {
     return { matches: [], ambiguous: false, panelHint };
@@ -234,6 +278,14 @@ export function matchWindowsByQuery(windows: WindowEntry[], rawQuery: string): W
   const exactId = windows.find((w) => w.id.toLowerCase() === query.toLowerCase());
   if (exactId) {
     return { best: exactId, matches: [exactId], ambiguous: false, panelHint };
+  }
+
+  if (strict) {
+    if (/^(?:mac-(?:ax-)?\d|x11-)/i.test(query)) return { matches: [], ambiguous: false };
+    const desktop = query.match(/^(.+?)\s+(?:on|in)\s+(?:desktop|space)\s+(\d+)$/i);
+    if (desktop) {
+      return matchWindowsByQuery(windows.filter(w => w.spaceIndex === Number(desktop[2])), desktop[1], true);
+    }
   }
 
   // 2. Detect app aliases present in query & strip alias words to isolate qualifier tokens (like "full-stack")
@@ -256,6 +308,20 @@ export function matchWindowsByQuery(windows: WindowEntry[], rawQuery: string): W
     }
   }
 
+  if (strict) {
+    const title = windows.filter(w => w.title.trim().toLowerCase() === query.toLowerCase()
+      && (!matchedAliases.length || matchedAliases.some(a => a.matchesWindow(w))));
+    // Two editors can show the same project, one as a bare window title
+    // and the other after an active file name. Don't silently prefer either.
+    if (title.length && !matchedAliases.length) {
+      const matching = matchWindowChoice(query, windows.map(windowChoice));
+      const exact = windows.filter(w => matching.some(c => c.id === w.id) || title.includes(w));
+      return { best: exact.length === 1 ? exact[0] : undefined, matches: exact, ambiguous: exact.length > 1 };
+    }
+    // Ignore descriptive nouns after a named workspace, while retaining
+    // literal names like "project" or "editor" when used alone.
+    remainder = remainder.replace(/(\S)\s+(?:project|workspace|editor|repo)(?=\s+(?:in|on|for)\b|\s*$)/gi, '$1');
+  }
   const qualifierTokens = remainder
     .toLowerCase()
     .split(/[^a-z0-9-]+/)
@@ -345,6 +411,7 @@ export function matchWindowsByQuery(windows: WindowEntry[], rawQuery: string): W
   // If query specified qualifier tokens (e.g. "full-stack"), prefer windows matching ALL qualifiers
   const fullMatches =
     qualifierTokens.length > 0 ? scored.filter((s) => s.matchedAllQualifiers) : scored;
+  if (strict && !fullMatches.length) return { matches: [], ambiguous: false, panelHint };
   const pool = fullMatches.length > 0 ? fullMatches : scored;
 
   // If qualifier tokens were specified but ZERO windows matched any qualifier (only matched app alias),
@@ -575,6 +642,10 @@ export function classifyFollowUpForPendingIntent(
     return 'cancel';
   }
 
+  if (!hasAttachments && isStewardMetaCommand(trimmed)) {
+    return 'meta_steward';
+  }
+
   if (intent.awaitingConfirmation) {
     if (
       /^(?:yes|yep|yeah|yup|sure|ok|okay|do\s+it|send\s+(?:it|them|this|that|to\b)|pass\s+(?:it|them)|go\s+ahead|confirm|please\s+send)\b/i.test(
@@ -593,10 +664,6 @@ export function classifyFollowUpForPendingIntent(
     if (/^(?:no|nope|nah)\.?$/i.test(trimmed)) {
       return 'cancel';
     }
-  }
-
-  if (!hasAttachments && isStewardMetaCommand(trimmed)) {
-    return 'meta_steward';
   }
 
   // If the user explicitly names a DIFFERENT hand-off ("tell Chrome to..."), let normal hand-task handle it
@@ -633,19 +700,20 @@ export function classifyFollowUpForPendingIntent(
  * - "go to the remote-control window"
  */
 export function parseSwitchWindowIntent(text: string): ParsedSwitchWindowIntent | null {
-  const trimmed = text.trim();
-  if (!trimmed || trimmed.includes('\n')) return null;
-  // Don't hijack compound multi-step commands ("switch to Antigravity and tell it...")
-  if (/\b(?:and|then)\b|[;?]/.test(trimmed)) return null;
-  // Don't hijack URLs ("go to https://...")
+  const trimmed = text.trim()
+    .replace(/^(?:hey[, ]+)?(?:(?:can|could|would|will) you\s+)?(?:please\s+)?/i, '')
+    .replace(/[.?!]+$/, '')
+    // A request to verify the switch is already part of the operation.
+    // Preserve any additional task for the full operator.
+    .replace(/(?:[,.]\s*|\s+and\s+)(?:check|verify|confirm|tell me|make sure)\s+(?:(?:that|if|whether)\s+)?(?:it|the window)\s+(?:actually\s+)?(?:came forward|is (?:in front|frontmost|blocked)|worked)$/i, '')
+    .replace(/[,.]\s*(?:avoid repeating|do not repeat|don't repeat) (?:a|the) switch(?: that worked| if it worked)?$/i, '')
+    .replace(/(?:,?\s+(?:please|right now|for me|now))+$/i, '');
+  if (!trimmed || /[\n;?]|\b(?:and|then)\b/i.test(trimmed)) return null;
   if (/https?:\/\/|\.[a-z]{2,4}\//i.test(trimmed)) return null;
-
-  const m = trimmed.match(
-    /^(?:please\s+)?(?:switch(?:\s+focus)?\s+to|focus(?:\s+on)?|bring\s+up|jump\s+to|activate|go\s+to)\s+(?:the\s+)?(.+?)(?:\s+window)?\.?$/i,
-  );
-  if (!m || !m[1]) return null;
-
-  const rawTarget = m[1].trim();
+  const m = trimmed.match(/^(?:switch(?:\s+focus)?\s+to|focus(?:\s+on)?|bring\s+up|jump\s+to|activate|go\s+to)\s+(.+)$/i)
+    ?? trimmed.match(/^(?:bring|put|make|move|get|pull|show)\s+(.+?)\s+(?:up|forward|to (?:the )?(?:front|foreground)|in(?:to)? (?:the )?(?:front|foreground))$/i);
+  if (!m) return null;
+  const rawTarget = m[1].replace(/\s+window\b/gi, ' ').replace(/\s+for\s+/gi, ' ').trim();
   // Avoid hijacking "go to sleep", "go to the file X", "focus on fixing the tests"
   if (/^(?:sleep|bed|work|home|fixing|building|testing|debugging|writing|implementing)\b/i.test(rawTarget)) {
     return null;
@@ -722,6 +790,12 @@ export function formatPendingIntentPromptSection(intent: PendingChannelIntent | 
     ? `${intent.resolvedWindowLabel} [windowId=${intent.resolvedWindowId}]`
     : `"${intent.targetQuery}"`;
 
+  // Once at least one payload has already been relayed and no confirmation is pending,
+  // demote to a soft 1-line note so it doesn't fight subsequent direct coding requests.
+  if (intent.consumedCount >= 1 && !intent.awaitingConfirmation) {
+    return `Note: You recently relayed ${intent.consumedCount} payload(s) to ${targetDesc} (${ageLabel}); only relay new messages there if they clearly look like follow-up items for that agent.`;
+  }
+
   const lines = [
     `## ACTIVE PENDING RELAY/DELEGATION INTENT (CRITICAL — READ BEFORE ACTING)`,
     `The user recently announced upcoming content to pass to another agent/window (${ageLabel}):`,
@@ -736,4 +810,83 @@ export function formatPendingIntentPromptSection(intent: PendingChannelIntent | 
     `- **MANDATORY RULE**: If the user's new message contains items, tasks, fixes, notes, or instructions that look like work for an agent, DO NOT execute those fixes yourself! Treat them as the PAYLOAD for this pending intent and relay ONLY the actual task content (never repeat routing words like "pass these to X", "new chat", or "new task in X repo") to the target window using \`steward-os.sh hand-task\` / \`ide-action\` / \`relay-message\` — OR if the target window is ambiguous or you're unsure, ask \`"Send this to ${intent.targetQuery}?"\` via \`[STEWARD_QUESTION]\` instead of executing them.`,
   );
   return lines.join('\n');
+}
+
+// Explicit instructions to change a repository are work for a coding agent.
+// Keep reporting, history questions, quoted examples and desktop controls out.
+function codingInstruction(text: string) {
+  return text.trim()
+    .replace(/^(?:can|could|would) you (?:also )?do (?:me )?(?:one|another) (?:more )?thing[?:,.!]\s*/i, '')
+    .replace(/^(?:(?:please|pls|can you|could you|would you|go ahead and|now)\s+)+/i, '');
+}
+
+export function isCodingWorkRequest(text: string): boolean {
+  const request = codingInstruction(text);
+  if (/^(?:git\s+)?(?:commit|stage|unstage)\b/i.test(request)) {
+    return !/^(?:git\s+)?commit\s+(?:to|history|hash|message|log|id|count|details|author)\b/i.test(request);
+  }
+  return [
+    /^git\s+(?:add|push|pull|merge|rebase|checkout|switch|restore|revert|stash|cherry-pick)\b/i,
+    /^(?:push|merge|rebase|revert|stash)\s+(?:my |the |these |all )*(?:changes?|commits?|branch|pr|pull request|main|head|to)\b/i,
+    /^(?:raise|create|submit)\s+(?:a\s+)?(?:pr|pull request)\b/i,
+    /^(?:implement|refactor|debug)\s+/i,
+    /^(?:fix|write|edit|modify|update|add|remove|change|patch|create)\b[\s\S]{0,160}\b(?:bugs?|code|codebase|tests?|functions?|classes?|components?|repo|repository|failing build|type errors?|lint errors?|\w+\.(?:tsx?|jsx?|py|rs|go|swift|java|css|html|vue|sh))\b/i,
+    /^(?:run|fix)\s+(?:the\s+)?(?:test suite|tests|typecheck|linter)\b/i,
+  ].some(pattern => pattern.test(request));
+}
+
+/** Resolve only verified coding windows. An explicit workspace outranks focus. */
+export function matchCodingWork(
+  text: string,
+  windows: WindowEntry[],
+  context: { windowId?: string; projectPath?: string; liveWindowId?: string; recentFocus?: WindowChoice },
+) {
+  const request = codingInstruction(text);
+  const eligible = windows.filter(w => w.isAgentApp && isIdeQuickActionKind(w.agentKind) && w.projectPath && !w.workspaceMismatch);
+  // Match installed editor names as well as spoken aliases, longest first.
+  const labels = new Set([...eligible.map(w => w.app), 'VS Code', 'VSCode', 'Visual Studio Code',
+    'VS Code Insiders', 'Antigravity IDE', 'Antigravity', 'Cursor', 'Conductor', 'Claude Code', 'Claude', 'Codex']);
+  const names = [...labels].filter(Boolean).sort((a,b) => b.length - a.length)
+    .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const suffix = request.match(new RegExp(`\\s+(${names})(?:\\s+window)?[.!?]?$`, 'i'));
+  const prefix = request.slice(0, suffix?.index);
+  const route = suffix && (prefix.match(/\s+(?:on|in|using|via)(?:\s+the)?$/i)
+    ?? prefix.match(/\s+(?:in|on)\s+(?:the\s+)?([\w.-]+(?:\s+[\w.-]+){0,5})$/i));
+  const targetQuery = route ? suffix?.[1] : undefined;
+  const qualifier = route?.[1]?.replace(/\s+(?:repo(?:sitory)?|project)$/i, '');
+  const message = route ? prefix.slice(0, route.index).trim() : text.trim();
+  let candidates = eligible;
+  if (context.projectPath) candidates = candidates.filter(w => normalizeRepoPath(w.projectPath!) === normalizeRepoPath(context.projectPath!));
+  if (context.windowId && !targetQuery) candidates = candidates.filter(w => w.id === context.windowId);
+  const location = message.match(/\b(?:in|for|of|on)\s+(?:(?:the|my)\s+)?([\w~./-]+(?:\s+[\w.-]+){0,5}?)\s+(?:repo(?:sitory)?|project)\b/i)?.[1];
+  const named = location && !/^(?:this|current|that)$/i.test(location) ? location : undefined;
+  const pathRef = message.match(/\b(?:in|for|of|on)\s+((?:~\/|\/)[\w./-]+)/i)?.[1];
+  const shortName = message.match(/\b(?:in|for|on)\s+(?:the\s+)?(?:repo(?:sitory)?\s+|project\s+)?([\w-]+(?:\s+[\w-]+){0,5})[.!?]?$/i)?.[1];
+  const key = (s: string) => s.toLowerCase().replace(/[\s_-]+/g, '-');
+  const project = named ?? (qualifier && !/^(?:this|current|that)$/i.test(qualifier) ? qualifier : undefined) ?? (shortName && !/^(?:(?:this|current|that) )?(?:repo|repository|project|workspace|window|here|this|it)$/i.test(shortName) ? shortName : undefined);
+  if (pathRef) {
+    const expected = normalizeRepoPath(pathRef);
+    candidates = candidates.filter(w => normalizeRepoPath(w.projectPath!) === expected);
+  } else if (project) {
+    candidates = candidates.filter(w => key(path.basename(w.projectPath!)) === key(project));
+  }
+  if (targetQuery) {
+    const exact = candidates.filter(w => appsMatch(targetQuery, w.app));
+    candidates = !exact.length && /^antigravity$/i.test(targetQuery)
+      ? candidates.filter(w => appsMatch('Antigravity IDE', w.app)) : exact;
+  }
+  if (context.liveWindowId && !context.windowId) {
+    const live = candidates.find(w => w.id === context.liveWindowId);
+    if (live) candidates = [live];
+    else if (!targetQuery && !project && !pathRef && !context.projectPath) candidates = [];
+  } else if (!context.windowId && !context.projectPath && !targetQuery && !project && !pathRef
+      && (context.recentFocus || /\b(?:here|(?:this|current|that) (?:repo(?:sitory)?|project|workspace|window))\b/i.test(message))) {
+    // A different foreground window or a reused ID must never redirect a handoff.
+    const focus = context.recentFocus;
+    const verified = candidates.find(w => (focus ? sameWindow(w, focus) : candidates.length === 1) && w.focused
+      && !w.hidden && !w.minimized && w.onCurrentSpace !== false);
+    if (verified) candidates = [verified];
+    else if (candidates.length === 1) candidates = [];
+  }
+  return { candidates, message };
 }

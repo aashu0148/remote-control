@@ -38,6 +38,7 @@ export class AuditAndJournalStore extends EventEmitter {
     onApprove?: () => Promise<void>;
     onDeny?: () => Promise<void>;
   }>();
+  private projectWrite = Promise.resolve();
   private readonly lastProjectSigByPath = new Map<string, string>();
 
   constructor(paths: StewardPaths) {
@@ -114,7 +115,12 @@ export class AuditAndJournalStore extends EventEmitter {
     await fs.appendFile(this.paths.workingMemoryPath, line, 'utf8');
   }
 
+  public flushProjectMemory(): Promise<void> {
+    return this.projectWrite;
+  }
+
   public async readKnownProjects(): Promise<KnownProjectEntry[]> {
+    await this.flushProjectMemory();
     const raw = await fs.readFile(this.paths.projectsMemoryPath, 'utf8').catch(() => '');
     return parseKnownProjectsMarkdown(raw);
   }
@@ -134,6 +140,13 @@ export class AuditAndJournalStore extends EventEmitter {
     state?: string;
     explicit?: boolean;
   }): Promise<void> {
+    // Inventory reports several windows in one poll. Serialize read/modify/write
+    // so sibling observations cannot erase one another or a verified handoff.
+    this.projectWrite = this.projectWrite.then(() => this.persistProject(input)).catch(() => undefined);
+    return this.projectWrite;
+  }
+
+  private async persistProject(input: Parameters<AuditAndJournalStore['upsertProjectMemory']>[0]): Promise<void> {
     const normPath = normalizeRepoPath(input.projectPath);
     if (!normPath) return;
     const sig = `${input.explicit ? 'explicit' : 'obs'}|${input.tool}|${input.branch ?? ''}|${(input.rootEntries ?? []).slice(0, 6).join(',')}|${input.state ?? ''}`;
@@ -153,7 +166,7 @@ export class AuditAndJournalStore extends EventEmitter {
         () => `# Steward Projects\n\n<!-- Format: - project-name: /path/to/repo | Tool | last known state | updated: ISO -->\n`,
       );
       const lines = raw.split('\n');
-      let effectiveTool = input.tool.trim();
+      const effectiveTool = input.tool.trim();
       let replaced = false;
 
       const updated: string[] = [];
@@ -161,8 +174,8 @@ export class AuditAndJournalStore extends EventEmitter {
         const m = line.match(/^- ([^:]+):\s*([^|]+)\|([^|]+)\|([^|]+)(?:\|\s*updated:\s*(.+))?$/);
         if (m && normalizeRepoPath(m[2].trim()) === normPath) {
           const existingTool = m[3].trim();
-          if (!input.explicit && existingTool && isDedicatedIdeApp(existingTool) && !isDedicatedIdeApp(effectiveTool)) {
-            effectiveTool = existingTool;
+          if (!input.explicit && existingTool !== effectiveTool && isDedicatedIdeApp(existingTool)) {
+            return;
           }
           if (!replaced) {
             replaced = true;

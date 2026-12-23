@@ -46,6 +46,7 @@ import {
   PendingAttachmentsBar,
   useMediaAttachments,
 } from './MediaAttachments';
+import { HandsFreeVoiceDock, useHandsFreeVoice } from './HandsFreeVoiceDock';
 import { useVoiceInput, VoiceMicButton, VoiceRecordingPill } from './VoiceInputButton';
 
 interface Props {
@@ -63,6 +64,10 @@ interface Props {
   onPreviewImage: (url: string, caption: string) => void;
   onNotify?: (title: string, body: string) => void;
   voiceEnabled?: boolean;
+  handsFreeMode?: boolean;
+  handsFreeMuted?: boolean;
+  onHandsFreeMutedChange?: (muted: boolean) => void;
+  onOpenVoiceSetup?: () => void;
 }
 
 const IDE_QUICK_ACTION_KINDS = new Set(['antigravity', 'vscode', 'cursor', 'conductor', 'claude', 'codex']);
@@ -93,6 +98,8 @@ function statusDotColor(status: WindowEntry['status']): string {
       return 'bg-rose-500';
     case 'working':
       return 'bg-emerald-500';
+    case 'unknown':
+      return 'bg-slate-300 dark:bg-slate-600';
     default:
       return 'bg-slate-400 dark:bg-slate-500';
   }
@@ -113,6 +120,10 @@ export const WindowDetail: React.FC<Props> = ({
   onPreviewImage,
   onNotify,
   voiceEnabled = false,
+  handsFreeMode = false,
+  handsFreeMuted,
+  onHandsFreeMutedChange,
+  onOpenVoiceSetup,
 }) => {
   const router = useRouter();
   const route = useAppRoute();
@@ -137,9 +148,16 @@ export const WindowDetail: React.FC<Props> = ({
   const [actionError, setActionError] = useState<string | null>(null);
   const [copiedOutput, setCopiedOutput] = useState(false);
   const [closing, setClosing] = useState(false);
+  const [localHandsFreeMuted, setLocalHandsFreeMuted] = useState(false);
+  const effectiveHandsFreeMuted = handsFreeMuted ?? localHandsFreeMuted;
+  const setEffectiveHandsFreeMuted = onHandsFreeMutedChange ?? setLocalHandsFreeMuted;
+  const handsFreeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const windowVoiceSendRef = useRef<(t: string) => Promise<void>>(async () => undefined);
+
+  const isPaused = Boolean(control && control.state !== 'active');
   const media = useMediaAttachments((err) => setActionError(err));
   const voice = useVoiceInput({
-    enabled: voiceEnabled,
+    enabled: voiceEnabled && !handsFreeMode,
     onTranscript: (text) => {
       setActionError(null);
       setDraft((prev) => {
@@ -153,6 +171,18 @@ export const WindowDetail: React.FC<Props> = ({
         el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
         el.focus();
       });
+    },
+    onError: (err) => setActionError(err),
+  });
+
+  const handsFree = useHandsFreeVoice({
+    active: handsFreeMode && voiceEnabled && !isPaused,
+    muted: effectiveHandsFreeMuted,
+    onMutedChange: setEffectiveHandsFreeMuted,
+    onUtterance: (text) => {
+      handsFreeChainRef.current = handsFreeChainRef.current
+        .then(() => windowVoiceSendRef.current(text))
+        .catch(() => undefined);
     },
     onError: (err) => setActionError(err),
   });
@@ -179,7 +209,6 @@ export const WindowDetail: React.FC<Props> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const outputBottomRef = useRef<HTMLDivElement | null>(null);
 
-  const isPaused = Boolean(control && control.state !== 'active');
   const supportsIdeActions = isIdeQuickActionWindow(windowEntry);
 
   const isStillCurrent = (winId: string, seq: number) =>
@@ -455,10 +484,16 @@ export const WindowDetail: React.FC<Props> = ({
     }
   };
 
-  const sendMessage = async (text: string, useComposerAttachments = true) => {
+  const sendMessage = async (text: string, useComposerAttachments = true, skipBusyGuard = false) => {
     const trimmed = text.trim();
     const attachmentIds = useComposerAttachments ? media.readyIds : [];
-    if ((!trimmed && attachmentIds.length === 0) || sending || ideBusy || (useComposerAttachments && media.isUploading)) return;
+    if (
+      (!trimmed && attachmentIds.length === 0) ||
+      (!skipBusyGuard && (sending || Boolean(ideBusy))) ||
+      (useComposerAttachments && media.isUploading)
+    ) {
+      return;
+    }
     const winId = windowEntry.id;
     const seq = requestSeqRef.current;
     setSending(true);
@@ -503,6 +538,10 @@ export const WindowDetail: React.FC<Props> = ({
   const handleRelay = async (e: React.FormEvent) => {
     e.preventDefault();
     await sendMessage(draft);
+  };
+
+  windowVoiceSendRef.current = async (text: string) => {
+    await sendMessage(text, false, true);
   };
 
   const handleScreenshot = async (openLightbox = false) => {
@@ -999,73 +1038,86 @@ export const WindowDetail: React.FC<Props> = ({
           </div>
         )}
 
-        {media.items.length > 0 && (
-          <div className="px-3.5 pt-2">
-            <PendingAttachmentsBar
-              items={media.items}
-              onRemove={media.removeItem}
-              onRetry={media.retryItem}
-              onPreviewImage={onPreviewImage}
+        {handsFreeMode ? (
+          <div className="px-3 py-2.5">
+            <HandsFreeVoiceDock
+              handsFree={handsFree}
+              voiceEnabled={voiceEnabled}
+              isPaused={isPaused}
+              onOpenVoiceSetup={onOpenVoiceSetup}
             />
           </div>
+        ) : (
+          <>
+            {media.items.length > 0 && (
+              <div className="px-3.5 pt-2">
+                <PendingAttachmentsBar
+                  items={media.items}
+                  onRemove={media.removeItem}
+                  onRetry={media.retryItem}
+                  onPreviewImage={onPreviewImage}
+                />
+              </div>
+            )}
+
+            <VoiceRecordingPill voice={voice} />
+
+            <form onSubmit={handleRelay} className="px-3 py-2.5 flex items-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => router.openSheet({ kind: 'window-actions' })}
+                aria-label="More window actions"
+                className="w-11 h-11 rounded-full bg-[#f5f6f8] border border-slate-200/80 active:bg-slate-200 text-slate-600 dark:bg-[#12151c] dark:border-white/[0.08] dark:active:bg-[#181c26] dark:text-slate-300 flex items-center justify-center shrink-0 transition active:scale-95"
+              >
+                <Plus className="w-5 h-5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => router.openSheet({ kind: 'attach' })}
+                disabled={sending || Boolean(ideBusy) || isPaused}
+                aria-label="Attach media to inject"
+                className={`w-11 h-11 rounded-full border flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-40 ${
+                  media.items.length > 0
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700 dark:bg-emerald-500/15 dark:border-emerald-500/30 dark:text-emerald-400'
+                    : 'bg-[#f5f6f8] border-slate-200/80 active:bg-slate-200 text-slate-600 dark:bg-[#12151c] dark:border-white/[0.08] dark:active:bg-[#181c26] dark:text-slate-300'
+                }`}
+              >
+                <Paperclip className="w-4 h-4" />
+              </button>
+
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={draft}
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  resizeTextarea();
+                }}
+                onPaste={media.handlePaste}
+                enterKeyHint="enter"
+                placeholder={media.items.length > 0 ? `Add note for ${windowEntry.app}…` : `Message ${windowEntry.app}…`}
+                className="flex-1 min-h-[44px] max-h-[120px] rounded-[22px] bg-[#f5f6f8] border border-slate-200/90 px-3.5 py-2.5 text-[16px] leading-snug text-slate-950 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600 dark:bg-[#12151c] dark:border-white/[0.08] dark:text-white dark:placeholder:text-[#687182] dark:focus:border-emerald-500 resize-none"
+              />
+
+              <VoiceMicButton
+                voice={voice}
+                enabled={voiceEnabled}
+                disabled={media.isUploading || isPaused}
+                variant="bordered"
+              />
+
+              <button
+                type="submit"
+                disabled={sending || Boolean(ideBusy) || media.isUploading || voice.state === 'transcribing' || (!draft.trim() && media.readyIds.length === 0) || isPaused}
+                aria-label="Send to window"
+                className="w-11 h-11 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-35 flex items-center justify-center shrink-0 transition"
+              >
+                {sending || media.isUploading ? <Loader2 className="w-5 h-5 animate-spin" /> : <ArrowUp className="w-5 h-5" />}
+              </button>
+            </form>
+          </>
         )}
-
-        <VoiceRecordingPill voice={voice} />
-
-        <form onSubmit={handleRelay} className="px-3 py-2.5 flex items-end gap-1.5">
-          <button
-            type="button"
-            onClick={() => router.openSheet({ kind: 'window-actions' })}
-            aria-label="More window actions"
-            className="w-11 h-11 rounded-full bg-[#f5f6f8] border border-slate-200/80 active:bg-slate-200 text-slate-600 dark:bg-[#12151c] dark:border-white/[0.08] dark:active:bg-[#181c26] dark:text-slate-300 flex items-center justify-center shrink-0 transition active:scale-95"
-          >
-            <Plus className="w-5 h-5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => router.openSheet({ kind: 'attach' })}
-            disabled={sending || Boolean(ideBusy) || isPaused}
-            aria-label="Attach media to inject"
-            className={`w-11 h-11 rounded-full border flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-40 ${
-              media.items.length > 0
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-700 dark:bg-emerald-500/15 dark:border-emerald-500/30 dark:text-emerald-400'
-                : 'bg-[#f5f6f8] border-slate-200/80 active:bg-slate-200 text-slate-600 dark:bg-[#12151c] dark:border-white/[0.08] dark:active:bg-[#181c26] dark:text-slate-300'
-            }`}
-          >
-            <Paperclip className="w-4 h-4" />
-          </button>
-
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            value={draft}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              resizeTextarea();
-            }}
-            onPaste={media.handlePaste}
-            enterKeyHint="enter"
-            placeholder={media.items.length > 0 ? `Add note for ${windowEntry.app}…` : `Message ${windowEntry.app}…`}
-            className="flex-1 min-h-[44px] max-h-[120px] rounded-[22px] bg-[#f5f6f8] border border-slate-200/90 px-3.5 py-2.5 text-[16px] leading-snug text-slate-950 placeholder:text-slate-400 focus:outline-none focus:border-emerald-600 dark:bg-[#12151c] dark:border-white/[0.08] dark:text-white dark:placeholder:text-[#687182] dark:focus:border-emerald-500 resize-none"
-          />
-
-          <VoiceMicButton
-            voice={voice}
-            enabled={voiceEnabled}
-            disabled={media.isUploading || isPaused}
-            variant="bordered"
-          />
-
-          <button
-            type="submit"
-            disabled={sending || Boolean(ideBusy) || media.isUploading || voice.state === 'transcribing' || (!draft.trim() && media.readyIds.length === 0) || isPaused}
-            aria-label="Send to window"
-            className="w-11 h-11 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-35 flex items-center justify-center shrink-0 transition"
-          >
-            {sending || media.isUploading ? <Loader2 className="w-5 h-5 animate-spin" /> : <ArrowUp className="w-5 h-5" />}
-          </button>
-        </form>
       </div>
 
       {/* Attach Media Bottom Sheet for direct window injection */}

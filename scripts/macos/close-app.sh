@@ -3,9 +3,5 @@
 set -euo pipefail
 APP="${1:-}"
 PID="${2:-}"
-if [[ -n "$APP" ]]; then
-  osascript -e "tell application \"$APP\" to quit" 2>/dev/null || true
-elif [[ -n "$PID" ]]; then
-  kill -TERM "$PID" 2>/dev/null || true
-fi
-echo '{"closed":true}'
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+exec node "$ROOT/scripts/lib/live-actions.mjs" quit-app "$APP" "$PID"

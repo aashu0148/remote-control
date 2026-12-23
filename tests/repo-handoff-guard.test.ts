@@ -5,6 +5,7 @@ import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   appsMatch,
+  findNearestProjectRoot,
   createStewardHost,
   parseKnownProjectsMarkdown,
   resolveRepoHandoffTarget,
@@ -12,6 +13,7 @@ import {
   type StewardHostRuntime,
 } from '../packages/host/src/index.js';
 import type { WindowEntry } from '../packages/shared/src/index.js';
+import { resolveWindowWorkspacePath, matchTitleSegmentToPath } from '../scripts/lib/repo-context.mjs';
 import { executeHandTask } from '../scripts/lib/fast-flows.mjs';
 import { runIdeAction } from '../scripts/macos/ide-adapters.mjs';
 
@@ -162,7 +164,7 @@ describe('Context-first repo target resolution, app memory, and workspace-match 
     expect(fromTasks?.sources).toEqual(['past_tasks']);
   });
 
-  it('Scenario 1 (Wrong App): refuses sending to plain Antigravity when repo uses Antigravity IDE', async () => {
+  it('Scenario 1 (Wrong App): verifies explicit app variants and suggests historical apps for unopened projects', async () => {
     const root = await makeTempDir('steward-wrong-app-');
     const remoteControl = await createFakeGitRepo(root, 'remote-control', 'main');
     const carbon = await createFakeGitRepo(root, 'carbon', 'dev');
@@ -187,6 +189,7 @@ describe('Context-first repo target resolution, app memory, and workspace-match 
     expect(resWrongAppCarbon.openApp).toEqual({ app: 'Antigravity IDE', folder: remoteControl });
 
     const resWrongAppSameFolder = resolveRepoHandoffTarget({
+      explicitApp: 'Antigravity IDE',
       repoQuery: remoteControl,
       windows: [
         makeWin({ id: 'mac-51', app: 'Antigravity', title: 'remote-control', projectPath: remoteControl }),
@@ -315,7 +318,7 @@ describe('Context-first repo target resolution, app memory, and workspace-match 
             onCurrentSpace: true,
           },
         ];
-        return JSON.stringify({ opened: true });
+        return JSON.stringify({ ok: true, opened: true, pid: 1375, windowId: 'mac-197' });
       }
       if (action === 'read-window') {
         return JSON.stringify({
@@ -835,5 +838,92 @@ describe('Context-first repo target resolution, app memory, and workspace-match 
 
     const macSkill = await fs.readFile(path.join(REPO_ROOT, 'skills/mac-control/SKILL.md'), 'utf8');
     expect(macSkill).toContain('--repo');
+  });
+});
+
+describe('Live editor selection takes priority over project history', () => {
+  const old = '/demo/old/star-map';
+  const other = '/demo/new/star-map';
+  const history = { knownProjects: [{ name: 'star-map', projectPath: old, app: 'Antigravity IDE' }], tasks: [] };
+  const code = makeWin({ id: 'mac-20', app: 'Code', agentKind: 'vscode', title: 'star-map', projectPath: old });
+  const ide = makeWin({ id: 'mac-21', title: 'star-map', projectPath: old });
+  const copy = makeWin({ ...code, id: 'mac-22', projectPath: other });
+
+  function runner(windows: WindowEntry[]) {
+    const send = vi.fn(async (_action: string, _args: string[]) =>
+      JSON.stringify({ ok: true, verified: true, delivered: true, messageAppearedOnce: true, messageCount: 1 }));
+    const hand = (target: string, repo: string, ...args: string[]) => executeHandTask(
+      [target, 'Check the test result', '--repo', repo, ...args],
+      { history, platform: 'darwin', skipDiskInspection: true, listLiveWindows: async () => windows, runPlatformScript: send },
+    );
+    return { send, hand };
+  }
+
+  it('keeps the workspace when a loose file is open in the editor and rejects indistinguishable titles', async () => {
+    const root = await makeTempDir('steward-loose-file-');
+    const preview = path.join(root, 'preview.txt');
+    await fs.writeFile(preview, 'demo');
+    expect(await findNearestProjectRoot(preview, [root])).toBeNull();
+    const resolved = await resolveWindowWorkspacePath({
+      ...code, projectPath: undefined, title: 'preview.txt — star-map', documentPath: preview,
+    }, { ideFoldersByApp: new Map([['code', [old]]]), skipDiskInspection: true });
+    expect(resolved).toMatchObject({ projectPath: old, source: 'ide_storage_title' });
+    expect(matchTitleSegmentToPath('preview.txt — star-map', [old, other])).toBeNull();
+  });
+
+  it('passes the selected app all the way through to the IDE adapter, even when both editors are open', async () => {
+    const { send, hand } = runner([ide, code]);
+    const result = await hand(code.id, old);
+    expect(result.payload.delivered).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    const args = send.mock.calls[0][1];
+    expect(args[4]).toBe(code.id);
+    expect(JSON.parse(args[6])).toMatchObject({ expectedApp: 'Code', expectedProjectPath: old });
+    expect((await hand('VS Code', old)).payload.window.id).toBe(code.id);
+    expect((await hand('star-map', old)).payload.reason).toBe('ambiguous');
+    expect((await hand(code.id, old, '--app', 'Antigravity IDE')).payload.reason).toBe('wrong_app');
+    expect((await hand('mac-999', old)).payload.reason).toBe('no_window');
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it('resolves the current checkout by name, keeps explicit paths strict and asks when two copies match', async () => {
+    const { hand, send } = runner([ide, code, copy]);
+    expect((await hand(copy.id, 'star-map')).payload.checked.folder).toBe(other);
+    expect((await hand(copy.id, old)).payload.reason).toBe('wrong_folder');
+    expect((await hand('VS Code', 'star-map')).payload.reason).toBe('ambiguous');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((await runner([copy]).hand('VS Code', 'star-map')).payload.checked.folder).toBe(other);
+    expect((await runner([code]).hand('star-map', old)).payload.window.id).toBe(code.id);
+  });
+
+  it('uses the live editor when it is the only verified choice, without treating a terminal as an IDE', () => {
+    const terminal = makeWin({ ...code, id: 'mac-44', app: 'Terminal', agentKind: 'terminal' });
+    const resolve = (windows: WindowEntry[]) => resolveRepoHandoffTarget({ repoQuery: old, ...history, windows });
+    expect(resolve([code, terminal]).window?.id).toBe(code.id);
+    expect(resolve([ide, code]).status).toBe('ambiguous');
+    expect(resolve([terminal]).window).toBeUndefined();
+  });
+
+  it('pins exact IDs in host handoffs and keeps passive observations from overriding an explicit choice', async () => {
+    const { runtime } = await startTestHost([]);
+    const project = { name: 'star-map', projectPath: old };
+    await Promise.all([
+      runtime.store.upsertProjectMemory({ ...project, tool: 'Antigravity IDE', explicit: true }),
+      runtime.store.upsertProjectMemory({ ...project, tool: 'Code' }),
+      runtime.store.upsertProjectMemory({ name: 'other', projectPath: '/demo/other', tool: 'Cursor' }),
+    ]);
+    const remembered = await runtime.store.readKnownProjects();
+    expect(remembered).toHaveLength(2);
+    expect(remembered.find(p => p.name === project.name)?.app).toBe('Antigravity IDE');
+    vi.spyOn(runtime.inventory, 'getWindows').mockReturnValue([ide, code, copy]);
+    const open = vi.spyOn(runtime.relay, 'openApp').mockRejectedValue(new Error('Unexpected launch'));
+    const route = (targetQuery: string, message: string) =>
+      runtime.agent.resolveHandoffForRequest({ targetQuery, message });
+    expect(await route(code.id, 'Check star-map')).toMatchObject({ kind: 'matched', window: { id: code.id } });
+    expect(await route(copy.id, 'Check star-map')).toMatchObject({ kind: 'matched', window: { id: copy.id } });
+    expect(await route(copy.id, 'Check ' + old)).toMatchObject({ kind: 'refused' });
+    expect(await route('VS Code', 'Check star-map')).toMatchObject({ kind: 'refused', resolution: { status: 'ambiguous' } });
+    expect(await route('mac-999', 'Check star-map')).toMatchObject({ kind: 'refused' });
+    expect(open).not.toHaveBeenCalled();
   });
 });

@@ -8,12 +8,14 @@ import {
   classifyAgentApp,
   isIdeQuickActionKind,
   sanitizeBoundChatTitle,
+  type ActiveProcessInfo,
   type ReaderSource,
   type StructuredOutput,
   type WindowEntry,
   type WindowStatus,
   type WorkspaceUiElementHint,
 } from '@steward/shared';
+import type { ActiveProcessScanner } from './process-scanner.js';
 import type { ScriptRunner } from './scripts-runner.js';
 import type { WindowContextEnricher } from './window-context.js';
 
@@ -30,7 +32,28 @@ interface RawWindowRow {
   focused: boolean;
   onCurrentSpace?: boolean;
   minimized?: boolean;
+  hidden?: boolean;
+  fullscreen?: boolean;
+  spaceIndex?: number;
+  activeSpaceIndex?: number;
   documentPath?: string | null;
+}
+
+export interface DisplayInfo {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+  isMain: boolean;
+}
+
+export interface InventoryDeltaEvent {
+  timestamp: string;
+  kind: 'window_opened' | 'window_closed' | 'focus_changed' | 'status_changed' | 'branch_changed' | 'dirty_changed';
+  windowId?: string;
+  app?: string;
+  summary: string;
 }
 
 export interface WindowTransitionEvent {
@@ -50,29 +73,41 @@ export interface WindowOutputEvent {
 export class WindowInventory extends EventEmitter {
   private readonly runner: ScriptRunner;
   private readonly contextEnricher?: WindowContextEnricher;
+  private readonly processScanner?: ActiveProcessScanner;
+  private readonly getExcludedClaudeSessionIds?: () => Set<string>;
   private readonly onProjectObserved?: (win: WindowEntry) => void;
   private windows: WindowEntry[] = [];
   private screenBounds: { width: number; height: number } = { width: 1440, height: 900 };
+  private displays: DisplayInfo[] = [];
+  private screenLocked: boolean | null = null;
   private readonly outputs = new Map<string, StructuredOutput>();
   private readonly lastChangedByWin = new Map<string, number>();
   private readonly lastHashByWin = new Map<string, string>();
   private readonly prevStatusByWin = new Map<string, WindowStatus>();
   private readonly lastDialogsByWin = new Map<string, string[]>();
+  private readonly availableChatsByWin = new Map<string, string[]>();
+  private readonly axTruncatedByWin = new Map<string, boolean>();
+  private readonly deltaEvents: InventoryDeltaEvent[] = [];
+  private hasInitialWindowSnapshot = false;
   private pollTimer: NodeJS.Timeout | null = null;
   private pollCount = 0;
-  private listInFlight: Promise<WindowEntry[]> | null = null;
+  private listInFlight: Promise<WindowEntry[] | Error> | null = null;
   private isReadingOutputs = false;
 
   constructor(
     runner: ScriptRunner,
     options: {
       contextEnricher?: WindowContextEnricher;
+      processScanner?: ActiveProcessScanner;
+      getExcludedClaudeSessionIds?: () => Set<string>;
       onProjectObserved?: (win: WindowEntry) => void;
     } = {},
   ) {
     super();
     this.runner = runner;
     this.contextEnricher = options.contextEnricher;
+    this.processScanner = options.processScanner;
+    this.getExcludedClaudeSessionIds = options.getExcludedClaudeSessionIds;
     this.onProjectObserved = options.onProjectObserved;
   }
 
@@ -82,6 +117,29 @@ export class WindowInventory extends EventEmitter {
 
   public getScreenBounds(): { width: number; height: number } {
     return this.screenBounds;
+  }
+
+  public getDisplayTopology(): DisplayInfo[] {
+    return this.displays;
+  }
+
+  public isScreenLocked(): boolean | null {
+    return this.screenLocked;
+  }
+
+  public getEventsSince(sinceIso?: string, limit = 15): InventoryDeltaEvent[] {
+    const sinceMs = sinceIso ? new Date(sinceIso).getTime() : 0;
+    const filtered = Number.isFinite(sinceMs) && sinceMs > 0
+      ? this.deltaEvents.filter((e) => new Date(e.timestamp).getTime() > sinceMs)
+      : this.deltaEvents;
+    return filtered.slice(-limit);
+  }
+
+  private recordDeltaEvent(ev: Omit<InventoryDeltaEvent, 'timestamp'>): void {
+    this.deltaEvents.push({ timestamp: new Date().toISOString(), ...ev });
+    if (this.deltaEvents.length > 120) {
+      this.deltaEvents.splice(0, this.deltaEvents.length - 120);
+    }
   }
 
   public getWindow(windowId: string): WindowEntry | undefined {
@@ -96,7 +154,7 @@ export class WindowInventory extends EventEmitter {
       const cached = this.getWindow(windowId);
       if (cached) return cached;
     }
-    await this.refresh(false);
+    await this.refresh(false, { requireFresh: options.fresh });
     return this.getWindow(windowId);
   }
 
@@ -128,6 +186,9 @@ export class WindowInventory extends EventEmitter {
       // Every 3rd tick (~7.5s), automatically poll active agent window text (zero-token, no-OCR)
       // so Glance statuses & Push Notifications update automatically while away (W1, W4, M5).
       const shouldReadAgents = this.pollCount % 3 === 0;
+      if (this.pollCount % 12 === 0) {
+        void this.refreshScreenBounds();
+      }
       void this.refresh(shouldReadAgents);
     }, intervalMs);
   }
@@ -143,9 +204,20 @@ export class WindowInventory extends EventEmitter {
     try {
       const raw = await this.runner.runOsScript('screen-bounds', [], 3000);
       if (raw) {
-        const parsed = JSON.parse(raw) as { width?: number; height?: number };
+        const parsed = JSON.parse(raw) as {
+          width?: number;
+          height?: number;
+          screens?: DisplayInfo[];
+          screenLocked?: boolean;
+        };
         if (parsed.width && parsed.height) {
           this.screenBounds = { width: parsed.width, height: parsed.height };
+        }
+        if (Array.isArray(parsed.screens)) {
+          this.displays = parsed.screens;
+        }
+        if (typeof parsed.screenLocked === 'boolean') {
+          this.screenLocked = parsed.screenLocked;
         }
       }
     } catch {
@@ -168,6 +240,7 @@ export class WindowInventory extends EventEmitter {
       const dirs = await fs.readdir(projectsDir, { withFileTypes: true });
       const expectedDirName = projectPath ? this.encodeClaudeProjectDirName(projectPath).toLowerCase() : null;
       let newestFile: { path: string; mtime: number } | null = null;
+      const excludedSessions = this.getExcludedClaudeSessionIds?.() ?? new Set<string>();
       for (const d of dirs) {
         if (!d.isDirectory()) continue;
         if (expectedDirName && d.name.toLowerCase() !== expectedDirName) continue;
@@ -175,6 +248,8 @@ export class WindowInventory extends EventEmitter {
         const files = await fs.readdir(sub).catch(() => []);
         for (const f of files) {
           if (!f.endsWith('.jsonl')) continue;
+          const sid = f.slice(0, -6);
+          if (excludedSessions.has(sid)) continue;
           const full = path.join(sub, f);
           const st = await fs.stat(full).catch(() => null);
           if (st && (!newestFile || st.mtimeMs > newestFile.mtime)) {
@@ -470,6 +545,8 @@ export class WindowInventory extends EventEmitter {
     let readError: string | undefined;
     let readWindowTitle: string | undefined;
     let detectedChatTitle: string | undefined;
+    let detectedAvailableChats: string[] | undefined;
+    let axTruncated = false;
     let uiElements: WorkspaceUiElementHint[] | undefined;
 
     const parseReadPayload = (raw: string) => {
@@ -483,6 +560,7 @@ export class WindowInventory extends EventEmitter {
         windowTitle?: string;
         chatTitle?: string;
         activeChatTitle?: string;
+        truncated?: boolean;
       };
     };
 
@@ -499,6 +577,7 @@ export class WindowInventory extends EventEmitter {
           dialogs = parsed.dialogs ?? [];
           readWindowTitle = parsed.windowTitle || undefined;
           detectedChatTitle = sanitizeBoundChatTitle(parsed.activeChatTitle ?? parsed.chatTitle);
+          if (parsed.truncated) axTruncated = true;
         }
       }
     } catch (err) {
@@ -520,15 +599,30 @@ export class WindowInventory extends EventEmitter {
       readError === 'invalid_window_id';
 
     // Tier 2: App DOM (Electron CDP) or Claude/Codex session transcript BEFORE OCR
+    // Also supports terminal/IDE-hosted Claude Code CLI and Codex CLI sessions scoped to win.projectPath!
     if (!isHardWindowMismatch && rawText.trim().length < 20) {
-      if (win.agentKind === 'claude') {
-        const transcript = await this.tryReadClaudeTranscript(win.projectPath, allowUnscopedFallback);
+      const canCheckClaudeTranscript =
+        win.agentKind === 'claude' ||
+        (Boolean(win.projectPath) && (win.agentKind === 'terminal' || win.agentKind === 'vscode' || win.agentKind === 'cursor'));
+      const canCheckCodexTranscript =
+        win.agentKind === 'codex' ||
+        (Boolean(win.projectPath) && (win.agentKind === 'terminal' || win.agentKind === 'vscode' || win.agentKind === 'cursor'));
+
+      if (canCheckClaudeTranscript) {
+        const transcript = await this.tryReadClaudeTranscript(
+          win.projectPath,
+          win.agentKind === 'claude' ? allowUnscopedFallback : false,
+        );
         if (transcript && transcript.length > rawText.length) {
           rawText = transcript;
           source = 'transcript';
         }
-      } else if (win.agentKind === 'codex') {
-        const transcript = await this.tryReadCodexTranscript(win.projectPath, allowUnscopedFallback);
+      }
+      if (rawText.trim().length < 20 && canCheckCodexTranscript) {
+        const transcript = await this.tryReadCodexTranscript(
+          win.projectPath,
+          win.agentKind === 'codex' ? allowUnscopedFallback : false,
+        );
         if (transcript && transcript.length > rawText.length) {
           rawText = transcript;
           source = 'transcript';
@@ -578,10 +672,12 @@ export class WindowInventory extends EventEmitter {
             trusted?: boolean;
             matchedWindow?: boolean;
             windowTitle?: string;
-            elements?: Array<WorkspaceUiElementHint & { selected?: boolean }>;
+            truncated?: boolean;
+            elements?: Array<WorkspaceUiElementHint & { selected?: boolean; enabled?: boolean }>;
           };
           if (uiParsed.trusted !== false && uiParsed.matchedWindow !== false && Array.isArray(uiParsed.elements)) {
             uiElements = uiParsed.elements;
+            if (uiParsed.truncated) axTruncated = true;
             if (!readWindowTitle && uiParsed.windowTitle) {
               readWindowTitle = uiParsed.windowTitle;
             }
@@ -592,6 +688,11 @@ export class WindowInventory extends EventEmitter {
                 win.projectName,
               );
             }
+            detectedAvailableChats = this.extractVisibleChatTabsFromUi(
+              win.agentKind,
+              uiParsed.elements,
+              win.projectName,
+            );
           }
         }
       } catch {
@@ -600,11 +701,19 @@ export class WindowInventory extends EventEmitter {
     }
 
     this.lastDialogsByWin.set(win.id, dialogs);
+    if (detectedAvailableChats && detectedAvailableChats.length > 0) {
+      this.availableChatsByWin.set(win.id, detectedAvailableChats);
+    }
+    if (axTruncated) {
+      this.axTruncatedByWin.set(win.id, true);
+    } else {
+      this.axTruncatedByWin.delete(win.id);
+    }
 
     const now = Date.now();
     const prevHash = this.lastHashByWin.get(win.id);
-    const prevChangedAt = this.lastChangedByWin.get(win.id) ?? now;
-    const secondsSinceChange = (now - prevChangedAt) / 1000;
+    const prevChangedAt = this.lastChangedByWin.get(win.id) ?? 0;
+    const secondsSinceChange = prevChangedAt > 0 ? (now - prevChangedAt) / 1000 : 999;
 
     const augmentedText =
       dialogs.length > 0
@@ -621,8 +730,12 @@ export class WindowInventory extends EventEmitter {
       activeChatTitle: detectedChatTitle,
       uiElements,
     });
-    const contentChanged = prevHash !== analyzed.contentHash;
-    if (contentChanged) {
+    const contentChanged = prevHash !== undefined && prevHash !== analyzed.contentHash;
+    if (prevHash === undefined) {
+      this.lastHashByWin.set(win.id, analyzed.contentHash);
+      // Do NOT set lastChangedByWin = now on initial baseline discovery, otherwise settled idle windows
+      // falsely appear "working" for the first 10 seconds and emit bogus "finished" transitions.
+    } else if (contentChanged) {
       this.lastHashByWin.set(win.id, analyzed.contentHash);
       this.lastChangedByWin.set(win.id, now);
     }
@@ -634,12 +747,25 @@ export class WindowInventory extends EventEmitter {
           ? `_Could not match window ${win.id} (${readError})._`
           : '_No readable text output captured yet. Tap Screenshot or View to inspect._';
 
+    const isUnreadable = !rawText.trim() && (Boolean(readError) || source === 'none');
     const oneLineStatus =
       !rawText.trim() && readError
         ? readError === 'window_on_other_space'
           ? 'On another Space (focus to read)'
           : `Unreadable (${readError.replace(/_/g, ' ')})`
         : analyzed.oneLineStatus;
+
+    let effectiveStatus: WindowStatus = isUnreadable ? 'unknown' : analyzed.status;
+    let effectiveOneLine = oneLineStatus;
+    const activeProcs = win.activeChildProcesses ?? [];
+    const busyProc = activeProcs.find(
+      (p) => p.kind === 'test_runner' || p.kind === 'build' || (p.kind === 'agent' && (p.cpuPercent ?? 0) >= 1),
+    );
+    if (busyProc && (effectiveStatus === 'idle' || effectiveStatus === 'unknown') && !analyzed.workspaceMismatch) {
+      effectiveStatus = 'working';
+      const procDesc = `${busyProc.name}${busyProc.elapsed ? ` (${busyProc.elapsed})` : ''}`;
+      effectiveOneLine = `Working [proc: ${procDesc}]${analyzed.chatTitle ? ` · ${analyzed.chatTitle}` : ''}`;
+    }
 
     const structured: StructuredOutput = {
       windowId: win.id,
@@ -651,8 +777,8 @@ export class WindowInventory extends EventEmitter {
       conversation: analyzed.conversation,
       source,
       capturedAt: new Date(now).toISOString(),
-      status: analyzed.status,
-      oneLineStatus,
+      status: effectiveStatus,
+      oneLineStatus: effectiveOneLine,
       chatTitle: analyzed.chatTitle,
       conversationWorkspace: analyzed.conversationWorkspace,
       workspaceMismatch: analyzed.workspaceMismatch,
@@ -665,6 +791,51 @@ export class WindowInventory extends EventEmitter {
     this.outputs.set(win.id, structured);
     this.applyOutputToWindow(win.id, structured, contentChanged);
     return structured;
+  }
+
+  private extractVisibleChatTabsFromUi(
+    agentKind: WindowEntry['agentKind'],
+    elements: Array<WorkspaceUiElementHint & { selected?: boolean }>,
+    projectName?: string,
+  ): string[] {
+    const projectLower = projectName?.trim().toLowerCase() ?? '';
+    const labelOf = (el: WorkspaceUiElementHint) =>
+      String(el.title || el.description || el.help || el.value || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const out: string[] = [];
+    const pushClean = (raw: string) => {
+      const clean = sanitizeBoundChatTitle(
+        raw
+          .replace(/^conversation\s*:/i, '')
+          .replace(/(?:,\s*(?:tab|active|selected|preview|modified|dirty|pinned|editors?))+$/i, '')
+          .trim(),
+      );
+      if (clean && clean.toLowerCase() !== projectLower && !out.includes(clean)) {
+        out.push(clean);
+      }
+    };
+    if (agentKind === 'vscode') {
+      for (const el of elements) {
+        if (el.role !== 'AXTab' && el.role !== 'AXRadioButton') continue;
+        const desc = String(el.description ?? '');
+        if (/(?:activity bar|sidebar|explorer|source control|extensions|run and debug)/i.test(desc)) continue;
+        const lbl = labelOf(el);
+        if (lbl.length >= 3 && (/(?:claude|codex|copilot|chat|session)/i.test(desc) || !/\.[a-z0-9]{1,8}$/i.test(lbl))) {
+          pushClean(lbl);
+        }
+      }
+    } else if (agentKind === 'antigravity' || agentKind === 'cursor' || agentKind === 'claude' || agentKind === 'codex') {
+      for (const el of elements) {
+        const lbl = labelOf(el);
+        if (el.role === 'AXButton' && /^conversation\s*:/i.test(lbl)) {
+          pushClean(lbl);
+        } else if ((el.role === 'AXTab' || (el.role === 'AXRow' && el.selected)) && lbl.length >= 4 && lbl.length <= 90) {
+          pushClean(lbl);
+        }
+      }
+    }
+    return out.slice(0, 10);
   }
 
   private extractActiveChatTitleFromUi(
@@ -703,24 +874,25 @@ export class WindowInventory extends EventEmitter {
         (e) =>
           (e.role === 'AXTab' || e.role === 'AXRadioButton') &&
           (e.selected === true || e.value === '1' || /\bactive\b/i.test(String(e.description ?? ''))) &&
+          !/(?:activity bar|explorer|source control|extensions|run and debug|search)/i.test(String(e.description ?? '')) &&
           labelOf(e).length >= 3,
       );
       if (activeTab) {
         const clean = sanitizeBoundChatTitle(
           labelOf(activeTab).replace(/(?:,\s*(?:tab|active|selected|preview|modified|dirty|pinned|editors?))+$/i, '').trim(),
         );
-        if (clean && !/\.[a-z0-9]{1,6}$/i.test(clean) && clean.toLowerCase() !== projectLower) {
+        if (clean && clean.toLowerCase() !== projectLower) {
           return clean;
         }
       }
       return undefined;
     }
 
-    if (agentKind === 'conductor') {
+    if (agentKind === 'conductor' || agentKind === 'cursor' || agentKind === 'claude' || agentKind === 'codex') {
       const selected = elements.find(
         (e) =>
-          e.selected === true &&
-          (e.role === 'AXButton' || e.role === 'AXRow' || e.role === 'AXTab') &&
+          (e.selected === true || (e.role === 'AXTab' && e.value === '1')) &&
+          (e.role === 'AXButton' || e.role === 'AXRow' || e.role === 'AXTab' || e.role === 'AXLink') &&
           labelOf(e).length >= 3,
       );
       if (selected) {
@@ -741,11 +913,13 @@ export class WindowInventory extends EventEmitter {
       status: isMismatch ? 'idle' : output.status,
       oneLineStatus: output.oneLineStatus,
       activeChatTitle: output.chatTitle,
+      availableChats: this.availableChatsByWin.get(windowId) ?? this.windows[idx].availableChats,
+      axTruncated: this.axTruncatedByWin.get(windowId) || undefined,
       workspaceMismatch: output.workspaceMismatch,
       workspaceMismatchReason: output.workspaceMismatchReason,
       conversationWorkspace: output.conversationWorkspace,
       readerSource: output.source,
-      lastChangedAt: new Date(this.lastChangedByWin.get(windowId) ?? Date.now()).toISOString(),
+      lastChangedAt: new Date(this.lastChangedByWin.get(windowId) || Date.now()).toISOString(),
       needsAttention: isMismatch ? false : output.status === 'waiting_for_input' || output.status === 'error',
       attentionReason: isMismatch ? undefined : (output.waitingPrompt ?? output.errorSummary),
     };
@@ -760,7 +934,13 @@ export class WindowInventory extends EventEmitter {
     };
     this.emit('output', outputEvent);
 
-    if (!isMismatch && prevStatus !== updated.status) {
+    if (!isMismatch && prevStatus !== updated.status && prevStatus !== 'unknown') {
+      this.recordDeltaEvent({
+        kind: 'status_changed',
+        windowId: updated.id,
+        app: updated.app,
+        summary: `${updated.app} (${updated.projectName || updated.title}) ${prevStatus} → ${updated.status}${updated.activeChatTitle ? ` [${updated.activeChatTitle}]` : ''}`,
+      });
       const transition: WindowTransitionEvent = {
         window: updated,
         previousStatus: prevStatus,
@@ -771,21 +951,34 @@ export class WindowInventory extends EventEmitter {
     }
   }
 
-  public async refresh(readAgentOutputs = false): Promise<WindowEntry[]> {
+  public async refresh(readAgentOutputs = false, options: { requireFresh?: boolean } = {}): Promise<WindowEntry[]> {
+    // A verification must observe the desktop after the action, even when
+    // a background poll started before the action completed.
+    if (options.requireFresh && this.listInFlight) await this.listInFlight;
     // Coalesce concurrent list-windows calls so rapid focus/refresh callers never receive stale cached data
     if (!this.listInFlight) {
       this.listInFlight = this.refreshWindowList().finally(() => {
         this.listInFlight = null;
       });
     }
-    const latest = await this.listInFlight;
+    const snapshot = await this.listInFlight;
+    if (snapshot instanceof Error && options.requireFresh) throw snapshot;
+    const latest = snapshot instanceof Error ? this.windows : snapshot;
 
     if (readAgentOutputs && !this.isReadingOutputs) {
       this.isReadingOutputs = true;
       try {
-        const agentWins = this.windows.filter((w) => w.isAgentApp).slice(0, 6);
+        // Prioritize on-Space non-minimized agent windows without a hard 6-window drop cap;
+        // skip repeated futile AX reads on off-space windows unless they have transcript/DOM support.
+        const agentWins = this.windows.filter((w) => {
+          if (!w.isAgentApp) return false;
+          if (w.onCurrentSpace === false && w.agentKind !== 'claude' && w.agentKind !== 'codex' && !w.projectPath) {
+            return false;
+          }
+          return true;
+        });
         for (const w of agentWins) {
-          // Background polls strictly use zero-screenshot text/AX/DOM/terminal reads (no OCR cost)
+          // Background polls strictly use zero-screenshot text/AX/DOM/terminal/transcript reads (no OCR cost)
           await this.readWindowOutput(w.id, { allowOcr: false }).catch(() => undefined);
         }
         this.emit('update', this.windows);
@@ -797,10 +990,28 @@ export class WindowInventory extends EventEmitter {
     return latest;
   }
 
-  private async refreshWindowList(): Promise<WindowEntry[]> {
+  private async refreshWindowList(): Promise<WindowEntry[] | Error> {
     try {
       const rawJson = await this.runner.runOsScript('list-windows', [], 8000);
-      const parsed = (rawJson ? JSON.parse(rawJson) : []) as RawWindowRow[];
+      const rawRows = (rawJson ? JSON.parse(rawJson) : []) as RawWindowRow[];
+      // Enforce single-focus invariant on the JS side as well: at most one window per app (and at most
+      // one window overall) may report focused:true even if an OS helper/fallback emits duplicate focus flags.
+      const focusedCandidateIdx = (() => {
+        const focusedIndices: number[] = [];
+        for (let i = 0; i < rawRows.length; i += 1) {
+          if (rawRows[i].focused) focusedIndices.push(i);
+        }
+        if (focusedIndices.length <= 1) return focusedIndices[0] ?? -1;
+        const visibleOnSpace = focusedIndices.find((i) => {
+          const r = rawRows[i];
+          return r.onCurrentSpace !== false && !r.minimized && !r.hidden;
+        });
+        return visibleOnSpace ?? focusedIndices[0];
+      })();
+      const parsed: RawWindowRow[] = rawRows.map((row, idx) =>
+        row.focused && idx !== focusedCandidateIdx ? { ...row, focused: false } : row,
+      );
+      const prevById = new Map(this.windows.map((w) => [w.id, w]));
       const now = Date.now();
       const seenIds = new Set<string>();
 
@@ -808,16 +1019,15 @@ export class WindowInventory extends EventEmitter {
         seenIds.add(row.id);
         const cls = classifyAgentApp(row.app, row.title, row.bundleId ?? '');
         const cached = this.outputs.get(row.id);
-        const lastChanged = this.lastChangedByWin.get(row.id) ?? now;
-        if (!this.lastChangedByWin.has(row.id)) {
-          this.lastChangedByWin.set(row.id, now);
-        }
+        const lastChanged = this.lastChangedByWin.get(row.id) ?? 0;
 
         const isMismatch = Boolean(cached?.workspaceMismatch);
+        const isHidden = Boolean(row.hidden);
+        const isOffSpace = row.onCurrentSpace === false && !row.minimized && !isHidden;
         const status: WindowStatus = isMismatch
           ? 'idle'
-          : (cached?.status ?? (row.focused && cls.isAgentApp ? 'working' : 'idle'));
-        const oneLineStatus = cached?.oneLineStatus ?? (row.focused ? 'Active window' : 'Idle');
+          : (cached?.status ?? (isOffSpace && cls.isAgentApp ? 'unknown' : 'idle'));
+        const oneLineStatus = cached?.oneLineStatus ?? (row.focused ? 'Active window' : isHidden ? 'Hidden' : 'Idle');
 
         return {
           id: row.id,
@@ -829,7 +1039,13 @@ export class WindowInventory extends EventEmitter {
           focused: row.focused,
           onCurrentSpace: row.onCurrentSpace ?? true,
           minimized: row.minimized ?? false,
+          hidden: row.hidden,
+          fullscreen: row.fullscreen,
+          spaceIndex: row.spaceIndex,
+          activeSpaceIndex: row.activeSpaceIndex,
           documentPath: row.documentPath || undefined,
+          availableChats: this.availableChatsByWin.get(row.id),
+          axTruncated: this.axTruncatedByWin.get(row.id) || undefined,
           isAgentApp: cls.isAgentApp,
           agentKind: cls.agentKind,
           status,
@@ -838,16 +1054,48 @@ export class WindowInventory extends EventEmitter {
           workspaceMismatch: cached?.workspaceMismatch,
           workspaceMismatchReason: cached?.workspaceMismatchReason,
           conversationWorkspace: cached?.conversationWorkspace,
-          lastChangedAt: new Date(lastChanged).toISOString(),
+          lastChangedAt: new Date(lastChanged > 0 ? lastChanged : now).toISOString(),
           readerSource: cached?.source ?? 'none',
           needsAttention: isMismatch ? false : status === 'waiting_for_input' || status === 'error',
           attentionReason: isMismatch ? undefined : (cached?.waitingPrompt ?? cached?.errorSummary),
         };
       });
 
-      const enrichedList = this.contextEnricher
+      let enrichedList = this.contextEnricher
         ? await this.contextEnricher.enrichWindows(nextList).catch(() => nextList)
         : nextList;
+
+      // Attach live active child processes (godot/vitest/pytest/gate.sh/cli agents) mapped by repo path
+      if (this.processScanner) {
+        const knownRepos = enrichedList
+          .map((w) => w.projectPath)
+          .filter((p): p is string => typeof p === 'string' && p.length > 0);
+        const procSnap = await this.processScanner.scan(knownRepos).catch(() => null);
+        if (procSnap) {
+          enrichedList = enrichedList.map((w) => {
+            if (!w.projectPath) return w;
+            const procs = procSnap.byProjectPath.get(path.resolve(w.projectPath));
+            if (!procs || procs.length === 0) return w;
+            const busyProc = procs.find(
+              (p) => p.kind === 'test_runner' || p.kind === 'build' || (p.kind === 'agent' && (p.cpuPercent ?? 0) >= 1),
+            );
+            const nextStatus: WindowStatus =
+              busyProc && (w.status === 'idle' || w.status === 'unknown') && !w.workspaceMismatch
+                ? 'working'
+                : w.status;
+            const nextOneLine =
+              nextStatus === 'working' && w.status !== 'working' && busyProc
+                ? `Working [proc: ${busyProc.name}${busyProc.elapsed ? ` (${busyProc.elapsed})` : ''}]${w.activeChatTitle ? ` · ${w.activeChatTitle}` : ''}`
+                : w.oneLineStatus;
+            return {
+              ...w,
+              activeChildProcesses: procs,
+              status: nextStatus,
+              oneLineStatus: nextOneLine,
+            };
+          });
+        }
+      }
 
       enrichedList.sort((a, b) => {
         if (a.needsAttention !== b.needsAttention) return a.needsAttention ? -1 : 1;
@@ -855,6 +1103,63 @@ export class WindowInventory extends EventEmitter {
         if (a.focused !== b.focused) return a.focused ? -1 : 1;
         return a.app.localeCompare(b.app) || a.id.localeCompare(b.id);
       });
+
+      // Record meaningful snapshot deltas (opened, closed, focus switch, branch/dirty change) after first snapshot
+      if (this.hasInitialWindowSnapshot) {
+        const prevFocused = this.windows.find((w) => w.focused);
+        const nextFocused = enrichedList.find((w) => w.focused);
+        if (nextFocused && nextFocused.id !== prevFocused?.id) {
+          this.recordDeltaEvent({
+            kind: 'focus_changed',
+            windowId: nextFocused.id,
+            app: nextFocused.app,
+            summary: `Focus moved to ${nextFocused.app} (${nextFocused.projectName || nextFocused.title})`,
+          });
+        }
+        for (const w of enrichedList) {
+          const prev = prevById.get(w.id);
+          if (!prev) {
+            this.recordDeltaEvent({
+              kind: 'window_opened',
+              windowId: w.id,
+              app: w.app,
+              summary: `Opened ${w.app} (${w.projectName || w.title})`,
+            });
+          } else {
+            if (prev.gitBranch && w.gitBranch && prev.gitBranch !== w.gitBranch) {
+              this.recordDeltaEvent({
+                kind: 'branch_changed',
+                windowId: w.id,
+                app: w.app,
+                summary: `${w.projectName || w.app} branch changed: ${prev.gitBranch} → ${w.gitBranch}`,
+              });
+            }
+            if (
+              typeof prev.gitDirtyCount === 'number' &&
+              typeof w.gitDirtyCount === 'number' &&
+              prev.gitDirtyCount !== w.gitDirtyCount
+            ) {
+              this.recordDeltaEvent({
+                kind: 'dirty_changed',
+                windowId: w.id,
+                app: w.app,
+                summary: `${w.projectName || w.app} dirty files: ${prev.gitDirtyCount} → ${w.gitDirtyCount}`,
+              });
+            }
+          }
+        }
+        for (const [oldId, oldWin] of prevById.entries()) {
+          if (!seenIds.has(oldId)) {
+            this.recordDeltaEvent({
+              kind: 'window_closed',
+              windowId: oldId,
+              app: oldWin.app,
+              summary: `Closed ${oldWin.app} (${oldWin.projectName || oldWin.title})`,
+            });
+          }
+        }
+      }
+      this.hasInitialWindowSnapshot = true;
 
       this.windows = enrichedList;
 
@@ -872,13 +1177,16 @@ export class WindowInventory extends EventEmitter {
           this.lastChangedByWin.delete(id);
           this.lastHashByWin.delete(id);
           this.prevStatusByWin.delete(id);
+          this.lastDialogsByWin.delete(id);
+          this.availableChatsByWin.delete(id);
+          this.axTruncatedByWin.delete(id);
         }
       }
 
       this.emit('update', this.windows);
       return this.windows;
-    } catch {
-      return this.windows;
+    } catch (err) {
+      return err instanceof Error ? err : new Error('Window inventory unavailable');
     }
   }
 }
