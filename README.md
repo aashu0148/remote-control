@@ -48,6 +48,11 @@ npm run start:watchdog # independent memory guardian
 npm run start:host     # host daemon
 ```
 
+### Manual operator benchmarks
+
+Run `npm run bench -- --list` to browse scenarios or `npm run bench -- quick` for one per category.
+The [benchmark guide](benchmarks/README.md) covers model costs, simulated windows, scoring and local host timing reports.
+
 ### Exposing Safely to Your Phone Over Tailscale HTTPS
 ```bash
 tailscale serve --bg http://127.0.0.1:8443

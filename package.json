@@ -22,6 +22,8 @@
     "dev:host": "tsx watch packages/host/src/index.ts",
     "dev:pwa": "npm -w @steward/pwa run dev",
     "test": "vitest run",
+    "bench:host": "vitest run tests/operator-recovery.test.ts tests/desktop-tool.test.ts tests/operator-focus-benchmark.test.ts tests/skydive-multiclick-and-speed.test.ts --maxWorkers=2 --minWorkers=1",
+    "bench": "tsx --tsconfig benchmarks/tsconfig.json benchmarks/cli.ts",
     "typecheck": "npm -w @steward/shared run typecheck && npm -w @steward/watchdog run typecheck && npm -w @steward/host run typecheck && npm -w @steward/pwa run typecheck"
   },
   "devDependencies": {
