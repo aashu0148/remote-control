@@ -5135,6 +5135,7 @@ export class StewardAgent {
     // Always check repo context (Known Projects + past tasks + real workspace folder) BEFORE sending!
     let handIntent = codingChoice ? null : parseHandTaskIntent(trimmed);
     let codingTarget: ReturnType<WindowInventory['getWindow']>;
+    let codingChat: { chatTitle?: string; panel?: string } | undefined;
     const work = codingChoice?.work ?? handIntent?.message ?? trimmed;
     const codingRequest = isCodingWorkRequest(work);
     if (codingRequest && /(?:[,.;!?]\s*|\s+(?:wait|actually)\s+)(?:(?:no|wait|actually)[, ]+)*(?:scratch that|cancel that|never ?mind|don['’]t(?: do (?:it|that))?)[.!?]*$/i.test(work)) {
@@ -5143,8 +5144,8 @@ export class StewardAgent {
     if (codingRequest && !handIntent) {
       const task = inferredTaskId ? this.providers.listTasks?.().find(t => t.id === inferredTaskId) : undefined;
       const recentFocus = recentWindow && 'focused' in recentWindow ? recentWindow.focused : undefined;
-      const windows = await this.inventory.refresh(false, { requireFresh: Boolean(recentFocus || codingChoice) }).catch(() => []);
-      const { candidates: eligible, message } = matchCodingWork(work, windows, {
+      const windows = await this.inventory.refresh(false, { requireFresh: true }).catch(() => []);
+      const { candidates: eligible, message, namedWindow } = matchCodingWork(work, windows, {
         windowId: task?.windowId, projectPath: task?.projectPath,
         liveWindowId: codingChoice ? undefined : options.clientContext?.liveViewWindowId,
         recentFocus,
@@ -5180,6 +5181,22 @@ export class StewardAgent {
         };
       }
       codingTarget = candidates[0];
+      if (namedWindow && codingTarget.agentKind === 'vscode') {
+        const chat = await this.relay.runIdeQuickAction(codingTarget.id, {
+          action: 'read-reply', actor: 'phone', captureScreenshot: false,
+          expectedProjectPath: codingTarget.projectPath, expectedApp: codingTarget.app,
+        }).catch(() => null);
+        const chatTitle = sanitizeBoundChatTitle(chat?.selectedChat);
+        if (!chat?.ok || !chat.verified || chat.refused || chat.windowId !== codingTarget.id
+            || chat.workspaceMismatch || chat.output?.workspaceMismatch
+            || (!chatTitle && (chat.availableChats?.length ?? 0) > 1)) {
+          return {
+            markdown: `I found **${codingTarget.title}** in VS Code but couldn’t verify its coding chat. Which chat should I use?`,
+            steps: ['check-repo-context', 'ide-action:read-reply', 'choose-coding-agent'], deliveryConfirmed: false,
+          };
+        }
+        codingChat = { chatTitle, panel: chat.panel };
+      }
       handIntent = { targetQuery: codingTarget.id, message, newChat: false };
     }
     if (handIntent) {
@@ -5235,8 +5252,8 @@ export class StewardAgent {
             t.id === inferredTaskId && (!t.windowId || t.windowId === targetWin.id)) : undefined;
           const res = await this.relay.handTaskToWindow(targetWin.id, handIntent.message, {
             newChat: handIntent.newChat,
-            panel: handIntent.panelHint ?? match.panelHint ?? boundTask?.chatPanel,
-            chatTitle: !handIntent.newChat ? boundTask?.chatTitle : undefined,
+            panel: handIntent.panelHint ?? match.panelHint ?? boundTask?.chatPanel ?? codingChat?.panel,
+            chatTitle: !handIntent.newChat ? boundTask?.chatTitle ?? codingChat?.chatTitle : undefined,
             liveViewActive: options.liveViewActive,
             actor: 'phone',
             mediaPaths: attachmentPaths.length > 0 ? attachmentPaths : undefined,

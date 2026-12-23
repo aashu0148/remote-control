@@ -550,6 +550,11 @@ describe('Desktop operator routing', () => {
 });
 
 describe('Coding agent ownership', () => {
+  const activeChat = {
+    action: 'read-reply' as const, adapter: 'vscode', app: 'Code', windowId: 'mac-12',
+    ok: true, verified: true, panel: 'claude', selectedChat: 'Improve navigation',
+  };
+
   async function startWindowChat() {
     const { runtime, token } = await startTestHost();
     const windows = [
@@ -569,8 +574,52 @@ describe('Coding agent ownership', () => {
     });
     const chat = async (message: string, channel = 'general') => (await request(runtime.app).post('/api/chat')
       .set('Authorization', `Bearer ${token}`).send({ message, channel, async: false }).expect(200)).body;
-    return { runtime, windows, focus, send, model, chat };
+    const inspect = vi.spyOn(runtime.relay, 'runIdeQuickAction').mockResolvedValue(activeChat);
+    return { runtime, windows, focus, send, model, chat, inspect };
   }
+
+  it('checks the named VS Code workspace and binds its chat before handing off', async () => {
+    const { windows, inspect, send, model, chat } = await startWindowChat();
+    windows[1].onCurrentSpace = false;
+    const result = await chat('Commit all the uncommitted files in the VS Code Star Map window.');
+    expect(inspect).toHaveBeenCalledExactlyOnceWith('mac-12', expect.objectContaining({
+      action: 'read-reply', expectedProjectPath: '/demo/star-map', expectedApp: 'Code',
+    }));
+    expect(inspect).toHaveBeenCalledBefore(send);
+    expect(send).toHaveBeenCalledExactlyOnceWith('mac-12', 'Commit all the uncommitted files',
+      expect.objectContaining({ expectedProjectPath: '/demo/star-map', expectedApp: 'Code',
+        panel: 'claude', chatTitle: 'Improve navigation', newChat: false }));
+    expect(result.interactivePrompt).toBeUndefined();
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it('asks when the named window has no verifiable chat, multiple unselected chats or a workspace mismatch', async () => {
+    const { inspect, send, chat } = await startWindowChat();
+    inspect.mockResolvedValueOnce({ ...activeChat, ok: false, verified: false })
+      .mockResolvedValueOnce({ ...activeChat, selectedChat: undefined, availableChats: ['Design', 'Build'] })
+      .mockResolvedValueOnce({ ...activeChat, workspaceMismatch: true });
+    for (const editor of ['VSCode', 'VS Code', 'Visual Studio Code']) {
+      const result = await chat(`Run tests in the ${editor} star-map window.`);
+      expect(result.steps).toContain('choose-coding-agent');
+    }
+    expect(inspect).toHaveBeenCalledTimes(3);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('never substitutes a sibling editor or guesses between two matching VS Code windows', async () => {
+    const { windows, inspect, send, chat } = await startWindowChat();
+    const work = 'Run tests in the VS Code Star Map window';
+    expect((await chat('Run tests in the other repo in the VS Code Star Map window')).steps)
+      .toContain('choose-coding-agent');
+    windows[1].projectPath = '/demo/star-map-copy';
+    expect((await chat(work)).steps).toContain('choose-coding-agent');
+    windows[1].projectPath = '/demo/star-map';
+    windows.push(makeWin({ id: 'mac-14', projectPath: '/other/star-map' }));
+    expect((await chat(work)).interactivePrompt.options.map((o: { id: string }) => o.id))
+      .toEqual(['agent_mac-12', 'agent_mac-14']);
+    expect(inspect).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
 
   it('narrows a spoken editor choice to the original project and delegates "here" to that verified window', async () => {
     const { chat, focus, send, model, runtime } = await startWindowChat();
@@ -661,6 +710,7 @@ describe('Coding agent ownership', () => {
     expect(model).not.toHaveBeenCalled();
     expect(result.markdown).toContain('Delivered');
     send.mockClear();
+    vi.spyOn(runtime.relay, 'runIdeQuickAction').mockResolvedValue(activeChat);
     await runtime.agent.handleRequest('Can you also do one thing? Commit all the uncommitted changes in the star map VS Code window.');
     expect(send).toHaveBeenCalledExactlyOnceWith('mac-12', 'Commit all the uncommitted changes',
       expect.objectContaining({ expectedProjectPath: '/demo/star-map', expectedApp: 'Code' }));

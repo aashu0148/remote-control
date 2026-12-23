@@ -848,13 +848,20 @@ export function matchCodingWork(
     'VS Code Insiders', 'Antigravity IDE', 'Antigravity', 'Cursor', 'Conductor', 'Claude Code', 'Claude', 'Codex']);
   const names = [...labels].filter(Boolean).sort((a,b) => b.length - a.length)
     .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  // "in the VS Code Star Map window" names the same target as "in the Star Map VS Code window".
+  const appFirst = request.match(new RegExp(
+    `\\s+(?:in|on|using|via)\\s+(?:the\\s+)?(${names})\\s+([\\w.-]+(?:\\s+[\\w.-]+){0,5})\\s+window[.!?]?$`, 'i',
+  ));
   const suffix = request.match(new RegExp(`\\s+(${names})(?:\\s+window)?[.!?]?$`, 'i'));
   const prefix = request.slice(0, suffix?.index);
   const route = suffix && (prefix.match(/\s+(?:on|in|using|via)(?:\s+the)?$/i)
     ?? prefix.match(/\s+(?:in|on)\s+(?:the\s+)?([\w.-]+(?:\s+[\w.-]+){0,5})$/i));
-  const targetQuery = route ? suffix?.[1] : undefined;
-  const qualifier = route?.[1]?.replace(/\s+(?:repo(?:sitory)?|project)$/i, '');
-  const message = route ? prefix.slice(0, route.index).trim() : text.trim();
+  const targetQuery = appFirst?.[1] ?? (route ? suffix?.[1] : undefined);
+  const label = (appFirst?.[2] ?? route?.[1])?.replace(/\s+(?:repo(?:sitory)?|project)$/i, '');
+  const qualifier = label && !/^(?:this|current|that)$/i.test(label) ? label : undefined;
+  const routeStart = appFirst?.index ?? route?.index;
+  const message = routeStart === undefined ? text.trim() : request.slice(0, routeStart).trim();
+  const namedWindow = Boolean(targetQuery && qualifier && /\swindow[.!?]?$/i.test(request));
   let candidates = eligible;
   if (context.projectPath) candidates = candidates.filter(w => normalizeRepoPath(w.projectPath!) === normalizeRepoPath(context.projectPath!));
   if (context.windowId && !targetQuery) candidates = candidates.filter(w => w.id === context.windowId);
@@ -863,7 +870,11 @@ export function matchCodingWork(
   const pathRef = message.match(/\b(?:in|for|of|on)\s+((?:~\/|\/)[\w./-]+)/i)?.[1];
   const shortName = message.match(/\b(?:in|for|on)\s+(?:the\s+)?(?:repo(?:sitory)?\s+|project\s+)?([\w-]+(?:\s+[\w-]+){0,5})[.!?]?$/i)?.[1];
   const key = (s: string) => s.toLowerCase().replace(/[\s_-]+/g, '-');
-  const project = named ?? (qualifier && !/^(?:this|current|that)$/i.test(qualifier) ? qualifier : undefined) ?? (shortName && !/^(?:(?:this|current|that) )?(?:repo|repository|project|workspace|window|here|this|it)$/i.test(shortName) ? shortName : undefined);
+  const project = named ?? qualifier ?? (shortName && !/^(?:(?:this|current|that) )?(?:repo|repository|project|workspace|window|here|this|it)$/i.test(shortName) ? shortName : undefined);
+  // An explicit repo or path in the task must also agree with the window's workspace.
+  if (namedWindow && qualifier && (named || pathRef)) {
+    candidates = candidates.filter(w => key(path.basename(w.projectPath!)) === key(qualifier));
+  }
   if (pathRef) {
     const expected = normalizeRepoPath(pathRef);
     candidates = candidates.filter(w => normalizeRepoPath(w.projectPath!) === expected);
@@ -875,7 +886,7 @@ export function matchCodingWork(
     candidates = !exact.length && /^antigravity$/i.test(targetQuery)
       ? candidates.filter(w => appsMatch('Antigravity IDE', w.app)) : exact;
   }
-  if (context.liveWindowId && !context.windowId) {
+  if (context.liveWindowId && !context.windowId && !namedWindow) {
     const live = candidates.find(w => w.id === context.liveWindowId);
     if (live) candidates = [live];
     else if (!targetQuery && !project && !pathRef && !context.projectPath) candidates = [];
@@ -888,5 +899,5 @@ export function matchCodingWork(
     if (verified) candidates = [verified];
     else if (candidates.length === 1) candidates = [];
   }
-  return { candidates, message };
+  return { candidates, message, namedWindow };
 }
