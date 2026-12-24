@@ -82,6 +82,7 @@ class StewardPcmProcessor extends AudioWorkletProcessor {
         this.offset = 0;
         this.port.postMessage(out.buffer, [out.buffer]);
       }
+      if (e.data === 'flush') this.port.postMessage('flushed');
     };
   }
   process(inputs) {

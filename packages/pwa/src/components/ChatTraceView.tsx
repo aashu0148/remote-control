@@ -166,6 +166,7 @@ function TraceRow({
 }
 
 interface LiveActivityCardProps {
+  detailsOnly?: boolean;
   run: ChatRunState;
   onStop?: () => void;
   stopping?: boolean;
@@ -174,6 +175,7 @@ interface LiveActivityCardProps {
 
 export const LiveActivityCard: React.FC<LiveActivityCardProps> = ({
   run,
+  detailsOnly = false,
   onStop,
   stopping,
   onInspectItem,
@@ -211,43 +213,45 @@ export const LiveActivityCard: React.FC<LiveActivityCardProps> = ({
   const metaSummary =
     toolCount > 0 ? `${toolCount} ${toolCount === 1 ? 'tool' : 'tools'} · ${elapsedText}` : elapsedText;
   const isQuietLong = quietSec >= 35;
+  if (detailsOnly && !run.trace.length && !run.streamingMarkdown.trim() && !isQuietLong) return null;
 
   return (
     <div className="space-y-2.5">
-      {/* Compact Live Status Pill + Stop */}
-      <div className="flex items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          className="min-h-[44px] max-w-full px-3.5 py-2 rounded-full bg-white border border-emerald-500/30 active:bg-slate-50 dark:bg-[#12151c] dark:border-emerald-500/30 dark:active:bg-[#181c26] flex items-center gap-2 text-left transition min-w-0"
-        >
-          <span className="w-2 h-2 rounded-full bg-emerald-500 live-pulse-dot shrink-0" />
-          <span className="text-[13px] font-medium text-slate-900 dark:text-[#f4f6fa] truncate">
-            {run.statusText || 'Steward is working…'}
-          </span>
-          <span className="text-[12px] text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
-            {metaSummary}
-          </span>
-          {expanded ? (
-            <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-          ) : (
-            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-          )}
-        </button>
-
-        {onStop && (
+      {(!detailsOnly || run.trace.length > 0) && (
+        <div className="flex items-center justify-between gap-2">
           <button
             type="button"
-            onClick={onStop}
-            disabled={stopping}
-            aria-label="Stop Steward"
-            className="min-h-[44px] px-3.5 rounded-full bg-rose-50 active:bg-rose-100 text-rose-700 dark:bg-rose-500/12 dark:active:bg-rose-500/20 dark:text-rose-300 text-[13px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50 transition active:scale-95"
+            onClick={() => setExpanded((v) => !v)}
+            className="min-h-[44px] max-w-full px-3.5 py-2 rounded-full bg-white border border-emerald-500/30 active:bg-slate-50 dark:bg-[#12151c] dark:border-emerald-500/30 dark:active:bg-[#181c26] flex items-center gap-2 text-left transition min-w-0"
           >
-            <Square className="w-3 h-3 fill-current" />
-            <span>{stopping ? 'Stopping' : 'Stop'}</span>
+            <span className="w-2 h-2 rounded-full bg-emerald-500 live-pulse-dot shrink-0" />
+            <span className="text-[13px] font-medium text-slate-900 dark:text-[#f4f6fa] truncate">
+              {detailsOnly ? 'Activity' : run.statusText || 'Steward is working…'}
+            </span>
+            <span className="text-[12px] text-slate-400 dark:text-[#687182] tabular-nums shrink-0">
+              {metaSummary}
+            </span>
+            {expanded ? (
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            )}
           </button>
-        )}
-      </div>
+
+          {onStop && (
+            <button
+              type="button"
+              onClick={onStop}
+              disabled={stopping}
+              aria-label="Stop Steward"
+              className="min-h-[44px] px-3.5 rounded-full bg-rose-50 active:bg-rose-100 text-rose-700 dark:bg-rose-500/12 dark:active:bg-rose-500/20 dark:text-rose-300 text-[13px] font-semibold flex items-center gap-1.5 shrink-0 disabled:opacity-50 transition active:scale-95"
+            >
+              <Square className="w-3 h-3 fill-current" />
+              <span>{stopping ? 'Stopping' : 'Stop'}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {isQuietLong && (
         <div className="px-1 text-[12px] text-slate-500 dark:text-[#9ba3b4]">

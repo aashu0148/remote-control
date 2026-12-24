@@ -127,6 +127,11 @@ select {
   animation: pillIn 180ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+@keyframes listening-bar {
+  from { transform: scaleY(0.33); }
+  to { transform: scaleY(1); }
+}
+
 @keyframes livePulseRing {
   0%,
   100% {

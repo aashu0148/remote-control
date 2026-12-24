@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Keyboard, Loader2, Mic, MicOff, Square } from 'lucide-react';
+import { ArrowUp, Keyboard, Loader2, Mic, MicOff, Square } from 'lucide-react';
 import { api } from '../api';
 import {
   CHUNK_SAMPLES,
@@ -211,6 +211,7 @@ interface ActiveUtterance {
   ws: WebSocket | null;
   wsFailed: boolean;
   committed: boolean;
+  readyToFinish?: boolean;
   cancelled: boolean;
   commitSeq: number | null;
   preOpenQueue: Uint8Array[];
@@ -247,6 +248,8 @@ export function useHandsFreeVoice({
   const [waveformBars, setWaveformBars] = useState<number[]>(IDLE_BARS);
   const [partialText, setPartialText] = useState('');
   const [pendingCount, setPendingCount] = useState(0);
+  const [hasRecording, setHasRecording] = useState(false);
+  const [finishing, setFinishing] = useState(false);
 
   const onUtteranceRef = useRef(onUtterance);
   onUtteranceRef.current = onUtterance;
@@ -259,6 +262,7 @@ export function useHandsFreeVoice({
 
   const manualUnmuteTapRef = useRef(false);
   const sessionTokenRef = useRef(0);
+  const mountedRef = useRef(true);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
@@ -271,6 +275,8 @@ export function useHandsFreeVoice({
 
   const preRollRef = useRef<Uint8Array[]>([]);
   const activeUtteranceRef = useRef<ActiveUtterance | null>(null);
+  const pausedUtteranceRef = useRef<ActiveUtterance | null>(null);
+  const finishCaptureRef = useRef<(() => void) | null>(null);
   const flushingUtteranceRef = useRef<ActiveUtterance | null>(null);
   const inFlightSocketsRef = useRef<Set<WebSocket>>(new Set());
   const wasSpeakingRef = useRef(false);
@@ -306,6 +312,7 @@ export function useHandsFreeVoice({
       utt.cancelled = true;
       if (activeUtteranceRef.current === utt) {
         activeUtteranceRef.current = null;
+        setHasRecording(false);
       }
       if (flushingUtteranceRef.current === utt) {
         flushingUtteranceRef.current = null;
@@ -332,7 +339,8 @@ export function useHandsFreeVoice({
   }, []);
 
   const fallbackTranscribeUtteranceHttp = useCallback(
-    async (utt: ActiveUtterance, commitSeq: number, guardToken: number) => {
+    async (utt: ActiveUtterance, commitSeq: number) => {
+      if (!mountedRef.current) return;
       const chunks = utt.allChunks;
       utt.allChunks = [];
       if (chunks.length === 0) {
@@ -342,16 +350,11 @@ export function useHandsFreeVoice({
       try {
         const wavBlob = wrapInt16ChunksAsWav(chunks);
         const res = await api.transcribeAudio(wavBlob, 'audio/wav');
-        if (sessionTokenRef.current !== guardToken && utt.cancelled) {
-          finishCommittedSeq(commitSeq, null);
-          return;
-        }
-        finishCommittedSeq(commitSeq, res.text);
+        if (mountedRef.current) finishCommittedSeq(commitSeq, res.text);
       } catch (err) {
+        if (!mountedRef.current) return;
         finishCommittedSeq(commitSeq, null);
-        if (sessionTokenRef.current === guardToken) {
-          onErrorRef.current?.(err instanceof Error ? err.message : 'Transcription failed');
-        }
+        onErrorRef.current?.(err instanceof Error ? err.message : 'Transcription failed');
       }
     },
     [finishCommittedSeq],
@@ -359,7 +362,9 @@ export function useHandsFreeVoice({
 
   const beginUtterance = useCallback(
     (nowMs: number, initialSpeechMs: number, guardToken: number) => {
-      const preRoll = preRollRef.current;
+      const paused = pausedUtteranceRef.current;
+      pausedUtteranceRef.current = null;
+      const preRoll = paused ? [...paused.allChunks, ...preRollRef.current] : preRollRef.current;
       preRollRef.current = [];
 
       const utt: ActiveUtterance = {
@@ -371,11 +376,12 @@ export function useHandsFreeVoice({
         preOpenQueue: [...preRoll],
         allChunks: [...preRoll],
         startedAtMs: nowMs,
-        speechAccumMs: initialSpeechMs,
+        speechAccumMs: initialSpeechMs + (paused?.speechAccumMs ?? 0),
         silenceSinceMs: null,
         latestPartial: '',
       };
       activeUtteranceRef.current = utt;
+      setHasRecording(true);
       setPartialText('');
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -385,7 +391,7 @@ export function useHandsFreeVoice({
       inFlightSocketsRef.current.add(ws);
 
       ws.onopen = () => {
-        if (utt.cancelled || sessionTokenRef.current !== guardToken) {
+        if (utt.cancelled || (!utt.committed && sessionTokenRef.current !== guardToken)) {
           try {
             ws.send(JSON.stringify({ type: 'cancel' }));
           } catch {
@@ -398,7 +404,7 @@ export function useHandsFreeVoice({
           ws.send(chunk);
         }
         utt.preOpenQueue = [];
-        if (utt.committed) {
+        if (utt.committed && utt.readyToFinish) {
           ws.send(JSON.stringify({ type: 'finish' }));
         }
       };
@@ -426,11 +432,8 @@ export function useHandsFreeVoice({
           } else if (msg.type === 'error') {
             utt.wsFailed = true;
             closeUtteranceSocket(utt);
-            if (utt.committed && utt.commitSeq !== null) {
-              void fallbackTranscribeUtteranceHttp(utt, utt.commitSeq, guardToken);
-            } else {
-              // Keep continuous mic alive; fall back to HTTP when utterance finishes
-              utt.wsFailed = true;
+            if (utt.readyToFinish && utt.commitSeq !== null) {
+              void fallbackTranscribeUtteranceHttp(utt, utt.commitSeq);
             }
           }
         } catch {
@@ -447,8 +450,8 @@ export function useHandsFreeVoice({
         if (utt.ws === ws) {
           utt.ws = null;
         }
-        if (!utt.cancelled && utt.committed && utt.commitSeq !== null && utt.allChunks.length > 0) {
-          void fallbackTranscribeUtteranceHttp(utt, utt.commitSeq, guardToken);
+        if (!utt.cancelled && utt.readyToFinish && utt.commitSeq !== null) {
+          void fallbackTranscribeUtteranceHttp(utt, utt.commitSeq);
         }
       };
     },
@@ -456,8 +459,9 @@ export function useHandsFreeVoice({
   );
 
   const commitUtterance = useCallback(
-    (utt: ActiveUtterance, guardToken: number) => {
+    (utt: ActiveUtterance, alreadyFlushed = false) => {
       if (utt.committed || utt.cancelled) return;
+      setHasRecording(false);
       utt.committed = true;
       const commitSeq = dispatcherRef.current!.reserveSeq();
       utt.commitSeq = commitSeq;
@@ -469,13 +473,13 @@ export function useHandsFreeVoice({
       flushingUtteranceRef.current = utt;
       setPartialText('');
 
-      if (workletNodeRef.current) {
+      if (!alreadyFlushed && workletNodeRef.current) {
         try {
           workletNodeRef.current.port.postMessage('flush');
         } catch {
           // ignore
         }
-      } else if (pendingInt16OffsetRef.current > 0) {
+      } else if (!alreadyFlushed && pendingInt16OffsetRef.current > 0) {
         const tail = pendingInt16Ref.current.slice(0, pendingInt16OffsetRef.current);
         pendingInt16OffsetRef.current = 0;
         const bytes = new Uint8Array(tail.buffer);
@@ -487,7 +491,7 @@ export function useHandsFreeVoice({
         }
       }
 
-      window.setTimeout(() => {
+      const finish = () => {
         if (flushingUtteranceRef.current === utt) {
           flushingUtteranceRef.current = null;
         }
@@ -495,6 +499,7 @@ export function useHandsFreeVoice({
           finishCommittedSeq(commitSeq, null);
           return;
         }
+        utt.readyToFinish = true;
         const ws = utt.ws;
         if (ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'finish' }));
@@ -502,15 +507,19 @@ export function useHandsFreeVoice({
           // ws.onopen will flush preOpenQueue and send finish
         } else {
           closeUtteranceSocket(utt);
-          void fallbackTranscribeUtteranceHttp(utt, commitSeq, guardToken);
+          void fallbackTranscribeUtteranceHttp(utt, commitSeq);
         }
-      }, 22);
+      };
+      if (alreadyFlushed) finish();
+      else window.setTimeout(finish, 22);
     },
     [closeUtteranceSocket, fallbackTranscribeUtteranceHttp, finishCommittedSeq],
   );
 
   const stopHardwareCapture = useCallback(() => {
     sessionTokenRef.current += 1;
+    finishCaptureRef.current = null;
+    setFinishing(false);
     if (meterRafRef.current !== null) {
       window.cancelAnimationFrame(meterRafRef.current);
       meterRafRef.current = null;
@@ -604,6 +613,10 @@ export function useHandsFreeVoice({
 
   useEffect(() => {
     if (!active || muted) {
+      if (!active) {
+        pausedUtteranceRef.current = null;
+        setHasRecording(false);
+      }
       stopHardwareCapture();
       return;
     }
@@ -694,7 +707,8 @@ export function useHandsFreeVoice({
             await ctx.audioWorklet.addModule(url);
             if (disposed || sessionTokenRef.current !== guardToken) return;
             const worklet = new AudioWorkletNode(ctx, 'steward-pcm-processor');
-            worklet.port.onmessage = (ev: MessageEvent<ArrayBuffer>) => {
+            worklet.port.onmessage = (ev: MessageEvent<ArrayBuffer | 'flushed'>) => {
+              if (ev.data === 'flushed') finishCaptureRef.current?.();
               if (ev.data instanceof ArrayBuffer && ev.data.byteLength > 0) {
                 routePcmChunk(new Uint8Array(ev.data));
               }
@@ -818,7 +832,7 @@ export function useHandsFreeVoice({
               currentUtt.speechAccumMs += dt;
               currentUtt.silenceSinceMs = null;
               if (now - currentUtt.startedAtMs >= MAX_UTTERANCE_MS) {
-                commitUtterance(currentUtt, guardToken);
+                commitUtterance(currentUtt);
               }
             } else {
               if (currentUtt.silenceSinceMs === null) {
@@ -831,7 +845,7 @@ export function useHandsFreeVoice({
               if (!hasRealSpeech && silentForMs >= NOISE_ABORT_SILENCE_MS) {
                 abortUtteranceSilently(currentUtt);
               } else if (hasRealSpeech && silentForMs >= UTTERANCE_COMMIT_SILENCE_MS) {
-                commitUtterance(currentUtt, guardToken);
+                commitUtterance(currentUtt);
               }
             }
           }
@@ -887,9 +901,11 @@ export function useHandsFreeVoice({
 
   // Clean up any lingering finalization sockets on full unmount
   useEffect(() => {
+    mountedRef.current = true;
     const sockets = inFlightSocketsRef.current;
     const dispatcher = dispatcherRef.current;
     return () => {
+      mountedRef.current = false;
       for (const ws of sockets) {
         try {
           ws.close();
@@ -902,15 +918,59 @@ export function useHandsFreeVoice({
     };
   }, []);
 
+  const finishCapture = useCallback((send: boolean) => {
+    if (finishCaptureRef.current) return;
+    const utt = activeUtteranceRef.current ?? pausedUtteranceRef.current;
+    if (!utt) {
+      if (!send) onMutedChangeRef.current(true);
+      return;
+    }
+    if (meterRafRef.current !== null) window.cancelAnimationFrame(meterRafRef.current);
+    for (const track of streamRef.current?.getTracks() ?? []) track.stop();
+    const finish = () => {
+      if (finishCaptureRef.current !== finish) return;
+      finishCaptureRef.current = null;
+      setFinishing(false);
+      activeUtteranceRef.current = null;
+      if (send) {
+        pausedUtteranceRef.current = null;
+        commitUtterance(utt, true);
+      } else {
+        // Keep the audio locally while muted, without keeping a live STT session.
+        closeUtteranceSocket(utt);
+        utt.preOpenQueue = [];
+        pausedUtteranceRef.current = utt;
+      }
+      onMutedChangeRef.current(true);
+    };
+    finishCaptureRef.current = finish;
+    if (activeUtteranceRef.current && workletNodeRef.current) {
+      setFinishing(true);
+      window.setTimeout(finish, 150);
+      try {
+        workletNodeRef.current.port.postMessage('flush');
+      } catch {
+        finish();
+      }
+      return;
+    }
+    if (activeUtteranceRef.current && pendingInt16OffsetRef.current) {
+      routePcmChunk(new Uint8Array(pendingInt16Ref.current.slice(0, pendingInt16OffsetRef.current).buffer));
+      pendingInt16OffsetRef.current = 0;
+    }
+    finish();
+  }, [closeUtteranceSocket, commitUtterance, routePcmChunk]);
+
+  const stopAndSend = useCallback(() => finishCapture(true), [finishCapture]);
   const toggleMute = useCallback(() => {
     if (muted) {
       unlockHandsFreeAudioGesture();
       manualUnmuteTapRef.current = true;
       onMutedChangeRef.current(false);
     } else {
-      onMutedChangeRef.current(true);
+      finishCapture(false);
     }
-  }, [muted]);
+  }, [muted, finishCapture]);
 
   return {
     muted,
@@ -920,11 +980,17 @@ export function useHandsFreeVoice({
     waveformBars,
     partialText,
     pendingCount,
+    hasRecording,
+    finishing,
+    stopAndSend,
     toggleMute,
   };
 }
 
+const LISTENING_HEIGHTS = [6, 11, 17, 10, 19, 29, 16, 8, 13, 22, 30, 19, 14, 8, 12, 22, 17, 11, 5];
+
 export interface HandsFreeVoiceDockProps {
+  conversation?: boolean;
   handsFree: ReturnType<typeof useHandsFreeVoice>;
   voiceEnabled: boolean;
   isRunning?: boolean;
@@ -938,6 +1004,7 @@ export interface HandsFreeVoiceDockProps {
 export const HandsFreeVoiceDock: React.FC<HandsFreeVoiceDockProps> = ({
   handsFree,
   voiceEnabled,
+  conversation = false,
   isRunning = false,
   stopping = false,
   onStop,
@@ -958,7 +1025,8 @@ export const HandsFreeVoiceDock: React.FC<HandsFreeVoiceDockProps> = ({
   let status = 'Listening';
   if (!voiceEnabled) status = onOpenVoiceSetup ? 'Set up voice' : 'Voice off on Mac';
   else if (isPaused) status = 'Paused';
-  else if (handsFree.muted) status = 'Muted';
+  else if (handsFree.muted && handsFree.hasRecording) status = 'Paused';
+  else if (handsFree.muted && !handsFree.pendingCount) status = 'Muted';
   else if (starting) status = 'Starting mic…';
   else if (!speaking && handsFree.pendingCount > 0) status = 'Transcribing…';
 
@@ -987,29 +1055,52 @@ export const HandsFreeVoiceDock: React.FC<HandsFreeVoiceDockProps> = ({
             aria-label="Exit Hands-Free mode and return to keyboard"
             className="flex size-11 shrink-0 items-center justify-center rounded-full text-slate-600 active:bg-slate-100 dark:text-slate-300 dark:active:bg-white/10"
           >
-            <Keyboard className="size-5 shrink-0" />
+            <Keyboard className={conversation ? 'size-6' : 'size-5'} />
           </button>
         )}
-        <div className="flex min-w-0 flex-1 items-center justify-center gap-3">
-          <div
-            aria-hidden="true"
-            className={`flex h-8 shrink-0 items-center gap-0.5 ${listening ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}
-          >
-            {handsFree.waveformBars.map((level, i) => (
-              <span
-                key={i}
-                style={{
-                  '--amplitude': speaking ? 0.15 + level * 0.85
-                    : listening ? [0.24, 0.5, 0.78, 0.42, 0.66, 0.38, 0.2][i] : 0.12,
-                } as React.CSSProperties}
-                className="h-8 w-0.75 scale-y-(--amplitude) rounded-full bg-current motion-safe:transition-transform motion-safe:duration-75 motion-reduce:scale-y-25"
-              />
-            ))}
+        {conversation ? (
+          <div className={`flex min-w-0 flex-1 items-center justify-center gap-[15px] text-sm font-[540] tracking-[-0.18px] ${
+            listening ? 'text-[#007959] dark:text-[#57e5b2]' : 'text-slate-600 dark:text-[#a2a9b5]'
+          }`}>
+            <div aria-hidden="true" className="flex h-8 min-w-0 items-center gap-[3px] overflow-hidden">
+              {LISTENING_HEIGHTS.map((height, i) => {
+                const band = Math.round(i * (handsFree.waveformBars.length - 1) / (LISTENING_HEIGHTS.length - 1));
+                return (
+                  <span
+                    key={i}
+                    className={`w-[3px] shrink-0 rounded-full bg-current ${listening && !speaking ? 'motion-safe:animate-[listening-bar_720ms_ease-in-out_infinite_alternate]' : ''}`}
+                    style={{
+                      height: speaking ? 5 + handsFree.waveformBars[band] * 27 : listening ? height : 4,
+                      animationDelay: `-${(i * 473) % 1700}ms`,
+                    }}
+                  />
+                );
+              })}
+            </div>
+            <div role="status" className="shrink-0">{status}</div>
           </div>
-          <div role="status" className={`min-w-0 text-sm font-medium ${listening ? 'text-emerald-700 dark:text-[#57e5b2]' : 'text-slate-700 dark:text-slate-200'}`}>
-            {status}
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center justify-center gap-3">
+            <div
+              aria-hidden="true"
+              className={`flex h-8 shrink-0 items-center gap-0.5 ${listening ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}
+            >
+              {handsFree.waveformBars.map((level, i) => (
+                <span
+                  key={i}
+                  style={{
+                    '--amplitude': speaking ? 0.15 + level * 0.85
+                      : listening ? [0.24, 0.5, 0.78, 0.42, 0.66, 0.38, 0.2][i] : 0.12,
+                  } as React.CSSProperties}
+                  className="h-8 w-0.75 scale-y-(--amplitude) rounded-full bg-current motion-safe:transition-transform motion-safe:duration-75 motion-reduce:scale-y-25"
+                />
+              ))}
+            </div>
+            <div role="status" className={`min-w-0 text-sm font-medium ${listening ? 'text-emerald-700 dark:text-[#57e5b2]' : 'text-slate-700 dark:text-slate-200'}`}>
+              {status}
+            </div>
           </div>
-        </div>
+        )}
         {isRunning && onStop && (
           <button
             type="button"
@@ -1025,7 +1116,7 @@ export const HandsFreeVoiceDock: React.FC<HandsFreeVoiceDockProps> = ({
         <button
           type="button"
           data-testid="hands-free-mic-button"
-          disabled={voiceEnabled ? isPaused : !onOpenVoiceSetup}
+          disabled={voiceEnabled ? isPaused || handsFree.finishing : !onOpenVoiceSetup}
           onClick={voiceEnabled ? handsFree.toggleMute : onOpenVoiceSetup}
           aria-label={!voiceEnabled ? 'Set up Voice-to-Text' : handsFree.muted ? 'Unmute microphone' : 'Mute microphone'}
           aria-pressed={listening}
@@ -1038,6 +1129,18 @@ export const HandsFreeVoiceDock: React.FC<HandsFreeVoiceDockProps> = ({
           {starting ? <Loader2 className="size-5 animate-spin" />
             : listening || !voiceEnabled ? <Mic className="size-5" /> : <MicOff className="size-5" />}
         </button>
+        {voiceEnabled && !isPaused && (
+          <button
+            type="button"
+            data-testid="hands-free-stop-and-send"
+            aria-label="Stop and send"
+            disabled={!handsFree.hasRecording || handsFree.finishing}
+            onClick={handsFree.stopAndSend}
+            className="flex size-11 shrink-0 items-center justify-center rounded-full bg-emerald-700 text-white active:scale-95 disabled:opacity-40 dark:bg-[#57e5b2] dark:text-[#0d251c]"
+          >
+            <ArrowUp className="size-6" />
+          </button>
+        )}
       </div>
     </div>
   );

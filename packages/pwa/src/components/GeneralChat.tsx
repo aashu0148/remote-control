@@ -251,7 +251,6 @@ export const GeneralChat: React.FC<Props> = React.memo(({
   const isRunning = Boolean(activeRun && activeRun.status === 'running');
   const busy = submitting || isRunning || awaitingReplySince !== null;
   const hasComposerContent = draft.trim().length > 0 || media.readyIds.length > 0;
-  const showStopInComposer = isRunning && !hasComposerContent;
 
   const pendingChatKey = useMemo(() => {
     const promptIds = messages
@@ -630,7 +629,7 @@ export const GeneralChat: React.FC<Props> = React.memo(({
 
   const empty = messages.length === 0 && !showPendingBubble && !busy && !sendError;
   const showHandsFreeButton =
-    onToggleHandsFree && !hasComposerContent && !busy && media.items.length === 0 && voice.state === 'idle';
+    onToggleHandsFree && !hasComposerContent && !submitting && media.items.length === 0 && voice.state === 'idle';
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-(--surface-canvas) antialiased">
@@ -764,25 +763,13 @@ export const GeneralChat: React.FC<Props> = React.memo(({
             </div>
           )}
 
-          {/* Compact Live Run Status + Immediate Streaming Text */}
-          {live && isRunning && activeRun && (
-            <div className="space-y-2">
-              <div className="flex min-h-6 items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
-                <Loader2 className="size-4 shrink-0 animate-spin text-emerald-500" />
-                <span className="min-w-0 flex-1 truncate">{activeRun.statusText || 'Working on your Mac…'}</span>
-                {!isHandsFree && !showStopInComposer && (
-                  <button type="button" disabled={stopping} onClick={handleStop}
-                    className="min-h-11 min-w-11 rounded-xl px-2 active:bg-slate-500/10">Stop</button>
-                )}
-              </div>
-              {activeRun.streamingMarkdown && <MarkdownView content={activeRun.streamingMarkdown} />}
-            </div>
+          {live && isRunning && activeRun?.streamingMarkdown && (
+            <MarkdownView content={activeRun.streamingMarkdown} />
           )}
           {!live && isRunning && activeRun && (
             <LiveActivityCard
               run={activeRun}
-              onStop={isHandsFree || showStopInComposer ? undefined : handleStop}
-              stopping={stopping}
+              detailsOnly
               onInspectItem={(item) =>
                 router.openSheet({ kind: 'trace', traceId: item.id, traceMsgId: 'live' })
               }
@@ -815,7 +802,7 @@ export const GeneralChat: React.FC<Props> = React.memo(({
         </div>
       </div>
 
-      <div className="relative shrink-0 space-y-2 px-3.5 pt-2 pb-3">
+      <div className="relative shrink-0 space-y-1.5 px-3.5 pt-[9px] pb-4 [@media(max-height:720px)]:px-3 [@media(max-height:720px)]:pt-[5px] [@media(max-height:720px)]:pb-3">
         {showLatest && (
           <button type="button" aria-label="Jump to latest message" onClick={jumpToLatest}
             className="absolute right-4 bottom-full flex size-11 items-center justify-center rounded-full bg-(--surface-1) text-slate-800 ring-1 ring-slate-900/10 active:scale-95 dark:text-white dark:ring-white/15">
@@ -870,13 +857,29 @@ export const GeneralChat: React.FC<Props> = React.memo(({
           onDelete={(id) => void handleDeleteQueued(id)}
         />
 
+        {isRunning && activeRun && (
+          <div className="flex items-center gap-[9px] px-[5px] text-sm text-slate-600 dark:text-[#a2a9b5]">
+            <span aria-hidden="true" className="size-[15px] shrink-0 rounded-full border-2 border-slate-950/10 border-t-emerald-700 motion-safe:animate-spin dark:border-white/10 dark:border-t-[#57e5b2]" />
+            <span className="min-w-0 flex-1 truncate">{activeRun.statusText || 'Steward is working…'}</span>
+            <button
+              type="button"
+              aria-label="Stop Steward"
+              data-testid={isHandsFree ? 'hands-free-stop-button' : undefined}
+              onClick={handleStop}
+              disabled={stopping}
+              className="flex h-12 min-w-12 shrink-0 items-center justify-center gap-[7px] rounded-xl px-[5px] text-slate-950 active:scale-95 active:bg-slate-500/10 disabled:opacity-50 dark:text-[#f6f7f9]"
+            >
+              <Square className="size-[11px] fill-current" />
+              {stopping ? 'Stopping…' : 'Stop'}
+            </button>
+          </div>
+        )}
+
         {isHandsFree ? (
           <HandsFreeVoiceDock
+            conversation
             handsFree={handsFree}
             voiceEnabled={voiceEnabled}
-            isRunning={isRunning}
-            stopping={stopping}
-            onStop={() => void handleStop()}
             isPaused={isPaused}
             onOpenVoiceSetup={onOpenVoiceSetup}
             onExit={onToggleHandsFree}
@@ -994,7 +997,7 @@ export const GeneralChat: React.FC<Props> = React.memo(({
                   enterKeyHint="enter"
                   placeholder={
                     isRunning
-                      ? 'Queue a follow-up…'
+                      ? 'Follow up…'
                       : media.items.length > 0
                         ? 'Add a note…'
                         : activeTaskContext
@@ -1006,17 +1009,7 @@ export const GeneralChat: React.FC<Props> = React.memo(({
 
                 <VoiceMicButton voice={voice} enabled={voiceEnabled} disabled={media.isUploading} />
 
-                {showStopInComposer ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleStop()}
-                    disabled={stopping}
-                    aria-label="Stop Steward"
-                    className="w-11 h-11 rounded-full bg-rose-600 active:bg-rose-700 dark:bg-rose-500 dark:active:bg-rose-400 active:scale-95 disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition"
-                  >
-                    {stopping ? <Loader2 className="w-4 h-4 animate-spin" /> : <Square className="w-3.5 h-3.5 fill-current" />}
-                  </button>
-                ) : showHandsFreeButton ? (
+                {showHandsFreeButton ? (
                   <button
                     type="button"
                     aria-label={voiceEnabled ? 'Enable Hands-Free mode' : 'Set up hands-free voice'}

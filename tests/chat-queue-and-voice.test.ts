@@ -4,6 +4,9 @@ import path from 'node:path';
 import request from 'supertest';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { HandsFreeVoiceDock } from '../packages/pwa/src/components/HandsFreeVoiceDock';
 import type { ChatMessage, ChatRunState, QueuedChatItem } from '../packages/shared/src/index.js';
 import {
   ChatQueueManager,
@@ -43,6 +46,24 @@ afterEach(async () => {
   while (tempDirs.length > 0) {
     await fs.rm(tempDirs.pop()!, { recursive: true, force: true });
   }
+});
+
+describe('Hands-free voice controls', () => {
+  it.each([true, false])('keeps Stop and send alongside the microphone (muted=%s)', muted => {
+    const render = (hasRecording: boolean) => renderToStaticMarkup(createElement(HandsFreeVoiceDock, {
+      conversation: true, voiceEnabled: true,
+      handsFree: {
+        muted, hasRecording, isListening: !muted, isSpeaking: false, finishing: false, pendingCount: 0,
+        audioLevel: 0, waveformBars: Array(VOICE_BAR_COUNT).fill(0), partialText: '',
+        toggleMute: () => {}, stopAndSend: () => {},
+      },
+    }));
+    const html = render(true);
+    expect(html).toContain(muted ? 'Unmute microphone' : 'Mute microphone');
+    expect(html).toContain('aria-label="Stop and send"');
+    expect(html).not.toContain('disabled=""');
+    expect(render(false)).toMatch(/aria-label="Stop and send"[^>]*disabled=""/);
+  });
 });
 
 describe('ChatQueueManager unit logic', () => {
