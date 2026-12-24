@@ -187,7 +187,7 @@ describe('invokeClaudeCli on Codex', () => {
     expect(await fs.readdir(homeDir)).not.toContain('claude-called');
   });
 
-  it('resumes Codex after Claude fails and only returns to Claude on explicit request', async () => {
+  it('fails over between Claude and Codex in both directions and reports both when neither works', async () => {
     const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), 'steward-codex-failover-'));
     tempDirs.push(homeDir);
     const binDir = path.join(homeDir, 'bin');
@@ -287,19 +287,8 @@ describe('invokeClaudeCli on Codex', () => {
     expect(host2.agent.getStickyAgentKind()).toBe('codex');
     expect((await fs.readFile(claudeHitsPath, 'utf8')).trim().split('\n')).toHaveLength(2);
 
-    // A healthy Claude must remain unused even if Codex runs out of quota.
-    await fs.writeFile(
-      path.join(binDir, 'claude'),
-      [
-        '#!/usr/bin/env node',
-        'const fs = require("node:fs");',
-        `fs.appendFileSync(${JSON.stringify(claudeHitsPath)}, "hit-ok\\n");`,
-        'process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "sess_claude_recovered", model: "sonnet" }) + "\\n");',
-        'process.stdout.write(JSON.stringify({ type: "assistant", session_id: "sess_claude_recovered", message: { content: [{ type: "text", text: "claude recovered" }] } }) + "\\n");',
-        'process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "sess_claude_recovered", result: "claude recovered" }) + "\\n");',
-      ].join('\n'),
-      { mode: 0o755 },
-    );
+    // Codex runs out of quota while Claude is still down: name both failures and keep the selection.
+    // Then Claude recovers and must take over on its own.
     await fs.writeFile(
       path.join(binDir, 'codex'),
       [
@@ -308,7 +297,7 @@ describe('invokeClaudeCli on Codex', () => {
           [
             '{"type":"thread.started","thread_id":"t-dead"}',
             '{"type":"turn.started"}',
-            '{"type":"turn.failed","error":{"message":"insufficient_quota: usage limit reached"}}',
+            '{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Try again later."}}',
           ].join('\n') + '\n',
         )});`,
         'process.exit(1);',
@@ -316,18 +305,39 @@ describe('invokeClaudeCli on Codex', () => {
       { mode: 0o755 },
     );
 
-    await expect(host2.agent.invokeClaudeCli('What is running now?', 'be terse')).rejects.toThrow(/quota|usage limit/i);
+    const bothDown = host2.agent.invokeClaudeCli('What is running now?', 'be terse');
+    await expect(bothDown).rejects.toThrow(/Codex: You’ve hit your usage limit[\s\S]*Claude: .*disabled Claude/);
     expect(host2.agent.getStickyAgentKind()).toBe('codex');
-    expect((await fs.readFile(claudeHitsPath, 'utf8')).trim().split('\n')).toHaveLength(2);
 
-    const retry = await host2.agent.handleRequest('try Claude again', { channel: 'general' });
-    expect(retry.markdown).toContain('Switched to **Claude**');
-    const failbackToClaude = await host2.agent.handleRequest('What is running now?', {
+    const claudeCallPath = path.join(homeDir, 'claude-call.json');
+    await fs.writeFile(
+      path.join(binDir, 'claude'),
+      [
+        '#!/usr/bin/env node',
+        'const fs = require("node:fs");',
+        // The host keeps stdin open for steering, so answer after the first chunk instead of waiting for EOF.
+        'process.stdin.once("data", (stdin) => {',
+        `fs.writeFileSync(${JSON.stringify(claudeCallPath)}, JSON.stringify({ args: process.argv.slice(2), stdin: String(stdin) }));`,
+        `fs.appendFileSync(${JSON.stringify(claudeHitsPath)}, "hit-ok\\n");`,
+        'process.stdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "sess_claude_recovered", model: "sonnet" }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ type: "assistant", session_id: "sess_claude_recovered", message: { content: [{ type: "text", text: "claude recovered" }] } }) + "\\n");',
+        'process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, session_id: "sess_claude_recovered", result: "claude recovered" }) + "\\n");',
+        'process.exit(0); });',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const recovered = await host2.agent.handleRequest('What is running now?', {
       channel: 'general',
       liveViewActive: false,
     });
-    expect(failbackToClaude.markdown).toBe('claude recovered');
+    expect(recovered.markdown).toBe('claude recovered');
     expect(host2.agent.getStickyAgentKind()).toBe('claude');
+
+    // Claude cannot resume the Codex thread, so it gets the request in full plus the earlier turns.
+    const call = JSON.parse(await fs.readFile(claudeCallPath, 'utf8')) as { args: string[]; stdin: string };
+    expect(call.args).not.toContain('--resume');
+    expect(call.stdin).toContain('What is running now?');
+    expect(call.args.join('\n')).toContain('Still on Codex after restart?');
   });
 
   it('parses deliberate user CLI switch requests without hijacking desktop window commands', () => {

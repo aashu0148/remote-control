@@ -231,6 +231,13 @@ export class SessionContinuityStore {
     this.persistAsync();
   }
 
+  /** Recent turns of the live session, for a different CLI that cannot resume it. */
+  public getHandoffSummary(channel: string): string {
+    this.ensureLoaded();
+    const existing = this.sessions.get(channel);
+    return existing ? this.buildRolloverSummary(existing, 'config_changed') : '';
+  }
+
   public invalidateSession(channel: string, preserveSummary = true): void {
     this.ensureLoaded();
     const existing = this.sessions.get(channel);

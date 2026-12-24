@@ -3421,6 +3421,8 @@ export class StewardAgent {
       submission?: FieldSubmission;
       allowMemorySave?: boolean;
       failoverFrom?: { from: AgentCliKind; to: AgentCliKind; reason: string };
+      /** Self-contained prompt for the other CLI, which cannot resume this CLI's session. */
+      failoverPrompt?: string;
     },
   ): Promise<{
     text: string;
@@ -4104,39 +4106,69 @@ export class StewardAgent {
       const cliErr = err instanceof ClaudeCliExecutionError ? err : null;
       const isTimedOut = Boolean(cliErr?.timedOut || (err instanceof Error && err.message.includes('timed out')));
 
-      // Fail over only from Claude to Codex. Returning to Claude requires an explicit switch.
-      if (agentCli.kind === 'claude' && !cliErr?.aborted && !isTimedOut) {
+      // Fail over to the other CLI once per turn. A turn that already ran tools is never replayed.
+      if (!streamOptions?.failoverFrom && !cliErr?.aborted && !isTimedOut) {
         const toolUseCount = (cliErr?.toolEvents ?? []).filter((e) => e.kind === 'tool_use').length;
         const errText = err instanceof Error ? err.message : String(err);
-        const codexCli = this.resolveExplicitCliForKind('codex', cfg);
+        const from = agentCli.kind;
+        const to: AgentCliKind = from === 'claude' ? 'codex' : 'claude';
+        const fromLabel = from === 'codex' ? 'Codex' : 'Claude';
+        const toLabel = to === 'codex' ? 'Codex' : 'Claude';
+        // A missing Codex binary is a setup problem to surface, not a reason to switch.
+        const codexMissing = from === 'codex' && /spawn .* enoent|command not found/i.test(errText);
+        const otherCli = codexMissing ? null : this.resolveExplicitCliForKind(to, cfg);
         const runtimeUnavailable = isAgentCliRuntimeUnavailableError({
           stderr: cliErr?.stderr,
           partialText: cliErr?.partialText,
           message: errText,
           toolUseCount,
         });
-        if (codexCli && toolUseCount === 0 && (runtimeUnavailable || (attempt >= 2 && !resumeSessionId))) {
+        if (otherCli && toolUseCount === 0 && (runtimeUnavailable || (attempt >= 2 && !resumeSessionId))) {
           const cleanReason = errText.replace(/\s+/g, ' ').trim().slice(0, 180);
-          this.setStickyAgentKind('codex', cleanReason);
-          console.warn(`[steward-agent] Claude CLI unavailable (${cleanReason}). Using Codex until you switch back.`);
-          if (streamOptions?.channel) {
-            this.sessionContinuity.invalidateSession(streamOptions.channel, true);
+          console.warn(`[steward-agent] ${fromLabel} CLI unavailable (${cleanReason}). Trying ${toLabel}.`);
+          const channel = streamOptions?.channel;
+          const priorTurns = resumeSessionId && channel ? this.sessionContinuity.getHandoffSummary(channel) : '';
+          if (channel) {
+            this.sessionContinuity.invalidateSession(channel, true);
           }
           streamOptions?.onUpdate?.({
             phase: 'starting',
-            statusText: 'Claude unavailable — switching to Codex…',
-            model: 'codex',
+            statusText: `${fromLabel} unavailable — switching to ${toLabel}…`,
+            model: to === 'codex' ? 'codex' : effectiveModel,
             trace: [],
             streamingMarkdown: '',
             structural: true,
-            logLine: 'failover: claude -> codex',
+            logLine: `failover: ${from} -> ${to}`,
           });
-          return this.invokeClaudeCli(prompt, systemPrompt, 2, skipToolGuard, {
-            ...streamOptions,
-            resumeSessionId: undefined,
-            forcedCli: codexCli,
-            failoverFrom: { from: 'claude', to: 'codex', reason: cleanReason },
-          });
+          let result: Awaited<ReturnType<StewardAgent['invokeClaudeCli']>>;
+          try {
+            result = await this.invokeClaudeCli(
+              streamOptions?.failoverPrompt ?? prompt,
+              priorTurns ? `${systemPrompt}\n\n${priorTurns}` : systemPrompt,
+              2,
+              skipToolGuard,
+              {
+                ...streamOptions,
+                resumeSessionId: undefined,
+                forcedCli: otherCli,
+                failoverFrom: { from, to, reason: cleanReason },
+              },
+            );
+          } catch (otherErr) {
+            // Name both failures, unless the other CLI got far enough that its own error is what matters.
+            if (
+              otherErr instanceof ClaudeCliExecutionError &&
+              !otherErr.aborted &&
+              !otherErr.timedOut &&
+              !otherErr.toolEvents.some((e) => e.kind === 'tool_use')
+            ) {
+              otherErr.message = `${fromLabel}: ${cleanReason}\n\n${toLabel}: ${otherErr.message}`;
+            }
+            throw otherErr;
+          }
+          // Remember the switch only once the other CLI has actually answered.
+          this.setStickyAgentKind(to, cleanReason);
+          return result;
         }
       }
 
@@ -4374,7 +4406,7 @@ export class StewardAgent {
           saveSwitch();
           return {
             markdown: explicitSwitch.target === 'codex'
-              ? 'Switched to **Codex**. I’ll stay on Codex across restarts until you say “try Claude again”.'
+              ? 'Switched to **Codex**. I’ll stay on Codex across restarts, and only use Claude if Codex stops working or you say “try Claude again”.'
               : 'Switched to **Claude**.',
             steps: [`switch-to-${explicitSwitch.target}`],
             model: probe.cliKind === 'codex' ? 'codex' : cfgNow.claude.model,
@@ -5766,6 +5798,9 @@ export class StewardAgent {
       if (continueCheckpoint) {
         const { builtSystem, systemPrompt, cacheCleanStaticSystemPrompt } = await prepareFullContext();
         const preSpawnSuffix = beginInvocation();
+        const checkpointPrompt = enableAutoContinuity
+          ? `[Live Turn Context]\n${builtSystem.dynamicPreamble}\n\n${buildCheckpointFallbackPrompt(continueCheckpoint, baseCliPrompt)}${preSpawnSuffix}`
+          : `${buildCheckpointFallbackPrompt(continueCheckpoint, baseCliPrompt)}${preSpawnSuffix}`;
         if (continueCheckpoint.sessionId) {
           try {
             const resumePrompt = enableAutoContinuity
@@ -5779,6 +5814,7 @@ export class StewardAgent {
               {
                 ...baseStreamOpts(),
                 resumeSessionId: continueCheckpoint.sessionId,
+                failoverPrompt: checkpointPrompt,
               },
             );
           } catch (resumeErr) {
@@ -5793,11 +5829,8 @@ export class StewardAgent {
             runState.statusText = 'Continuing with saved progress…';
             runState.lastActivityAt = new Date().toISOString();
             emitRunProgress(true);
-            const fallbackPrompt = enableAutoContinuity
-              ? `[Live Turn Context]\n${builtSystem.dynamicPreamble}\n\n${buildCheckpointFallbackPrompt(continueCheckpoint, baseCliPrompt)}${preSpawnSuffix}`
-              : `${buildCheckpointFallbackPrompt(continueCheckpoint, baseCliPrompt)}${preSpawnSuffix}`;
             cliOut = await this.invokeClaudeCli(
-              fallbackPrompt,
+              checkpointPrompt,
               enableAutoContinuity ? cacheCleanStaticSystemPrompt : systemPrompt,
               1,
               Boolean(skipRiskCheck),
@@ -5805,11 +5838,8 @@ export class StewardAgent {
             );
           }
         } else {
-          const fallbackPrompt = enableAutoContinuity
-            ? `[Live Turn Context]\n${builtSystem.dynamicPreamble}\n\n${buildCheckpointFallbackPrompt(continueCheckpoint, baseCliPrompt)}${preSpawnSuffix}`
-            : `${buildCheckpointFallbackPrompt(continueCheckpoint, baseCliPrompt)}${preSpawnSuffix}`;
           cliOut = await this.invokeClaudeCli(
-            fallbackPrompt,
+            checkpointPrompt,
             enableAutoContinuity ? cacheCleanStaticSystemPrompt : systemPrompt,
             1,
             Boolean(skipRiskCheck),
@@ -5874,6 +5904,7 @@ export class StewardAgent {
             cliOut = await this.invokeClaudeCli(resumedTurnPrompt, effectiveSystemPrompt, 1, Boolean(skipRiskCheck), {
               ...baseStreamOpts(),
               resumeSessionId: sessionRes.resumeSessionId,
+              failoverPrompt: freshTurnPrompt,
             });
           } catch (resumeErr) {
             const rCliErr = resumeErr instanceof ClaudeCliExecutionError ? resumeErr : null;
