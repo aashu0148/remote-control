@@ -15,28 +15,34 @@ const QUALITY_OPTIONS: Array<{
   {
     id: 'auto',
     title: 'Auto (Adaptive)',
-    subtitle: 'Adjusts bitrate & resolution live to keep latency low on any connection',
+    subtitle: 'Starts at 1440px and moves up to 1920px on a stable connection',
     badge: 'Recommended',
   },
   {
     id: 'saver',
     title: 'Data Saver',
-    subtitle: '854px · ~375–500 kbps · up to 12 fps for slow cellular',
+    subtitle: '1024px · up to 800 kbps · 15 fps',
     badge: 'Low Data',
   },
   {
     id: 'balanced',
     title: 'Balanced',
-    subtitle: '1440px · ~1.4–1.8 Mbps · crisp everyday clarity up to 18 fps',
+    subtitle: '1440px · up to 2.2 Mbps · 20 fps',
     badge: '1440px',
   },
   {
     id: 'crisp',
     title: 'Crisp Text HD',
-    subtitle: '1920px Full HD · ~3.4–4.5 Mbps · razor-sharp code & UI text at 24 fps',
+    subtitle: '1920px · up to 4.5 Mbps · 24 fps',
     badge: 'Full HD',
   },
 ];
+
+const TRANSPORTS = [
+  { id: 'adaptive', title: 'WebRTC UDP', detail: 'Auto' },
+  { id: 'ws', title: 'WebSocket', detail: 'TCP' },
+  { id: 'vnc', title: 'Legacy', detail: 'VNC' },
+] as const;
 
 type LivePageRoute = Extract<PageRoute, { kind: 'live' }>;
 
@@ -76,6 +82,13 @@ export const LiveViewSheets: React.FC<LiveViewSheetsProps> = ({
   onSubmitVncPassword,
 }) => {
   const router = useRouter();
+  const streaming = transport === 'adaptive' || transport === 'ws';
+  const deliveryLabel = !stats.connected ? 'Connecting'
+    : stats.delivery === 'ws' ? 'WebSocket'
+    : stats.routeKind === 'lan' ? 'UDP · Direct'
+    : stats.routeKind === 'turn' ? 'UDP · TURN'
+    : stats.routeKind === 'p2p' ? 'UDP · P2P'
+    : 'Connecting…';
 
   return (
     <>
@@ -146,49 +159,56 @@ export const LiveViewSheets: React.FC<LiveViewSheetsProps> = ({
         open={showQualitySheet}
         onClose={() => router.closeSheet()}
         title="Stream Quality & Latency"
-        subtitle="Google Meet-style adaptive video for low bandwidth"
+        subtitle="WebRTC switches to WebSocket if UDP is unavailable."
       >
         <div className="space-y-4">
           <div className="grid grid-cols-3 gap-2">
-            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] min-w-0 px-2 py-3">
               <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-600 dark:text-slate-400">
                 <Gauge className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                 <span>Bandwidth</span>
               </div>
-              <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
-                {transport === 'adaptive' ? `${stats.txKbps} kbps` : transport === 'vnc' ? 'VNC' : 'JPEG'}
+              <div className="text-[14px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
+                {streaming ? `${stats.txKbps} kbps` : transport === 'vnc' ? 'VNC' : 'JPEG'}
               </div>
               <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5 truncate">
-                {transport === 'adaptive' ? stats.tierLabel : 'Fallback'}
+                {streaming ? stats.tierLabel : 'Fallback'}
               </div>
             </div>
 
-            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] min-w-0 px-2 py-3">
               <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-600 dark:text-slate-400">
                 <Wifi className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
                 <span>Latency</span>
               </div>
-              <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
-                {transport === 'adaptive' && stats.rttMs > 0 ? `${stats.rttMs} ms` : '—'}
+              <div className="text-[14px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
+                {streaming && stats.rttMs > 0 ? `${stats.rttMs} ms` : '—'}
               </div>
               <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5">
-                {stats.health === 'good' ? 'Smooth' : stats.health === 'fair' ? 'Adapting' : 'Congested'}
+                {!streaming ? '—' : stats.health === 'good' ? 'Smooth' : stats.health === 'fair' ? 'Adapting' : 'Congested'}
               </div>
             </div>
 
-            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] p-3">
+            <div className="rounded-2xl bg-slate-50 border border-slate-200/90 dark:bg-[#161b24] dark:border-white/[0.08] min-w-0 px-2 py-3">
               <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-600 dark:text-slate-400">
                 <Activity className="w-3.5 h-3.5 text-violet-600 dark:text-violet-400" />
                 <span>Video</span>
               </div>
-              <div className="text-[16px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
-                {transport === 'adaptive' ? `${stats.fps} fps` : '—'}
+              <div className="text-[14px] font-bold text-slate-950 dark:text-white tabular-nums mt-1">
+                {streaming ? `${stats.fps} fps` : '—'}
               </div>
               <div className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5 tabular-nums truncate">
-                {stats.width > 0 ? `${stats.width}×${stats.height}` : stats.codec}
+                {!streaming ? '—' : stats.width > 0 ? `${stats.width}×${stats.height}` : stats.codec}
               </div>
             </div>
           </div>
+
+          {streaming && (
+            <div className="flex items-center justify-between gap-2 px-1 text-[13px] font-medium text-slate-600 dark:text-slate-300">
+              <span>Active connection</span>
+              <span className="rounded-full bg-slate-100 px-3 py-1 dark:bg-white/10">{deliveryLabel}</span>
+            </div>
+          )}
 
           <div className="space-y-2">
             <div className="text-[13px] font-semibold text-slate-600 dark:text-[#9ba3b4] px-1">
@@ -202,7 +222,7 @@ export const LiveViewSheets: React.FC<LiveViewSheetsProps> = ({
                   type="button"
                   onClick={() => {
                     if (liveRoute) {
-                      router.navigatePage({ ...liveRoute, quality: opt.id, transport: 'adaptive' });
+                      router.navigatePage({ ...liveRoute, quality: opt.id, transport: transport === 'ws' ? 'ws' : 'adaptive' });
                     } else {
                       router.closeSheet();
                     }
@@ -232,41 +252,23 @@ export const LiveViewSheets: React.FC<LiveViewSheetsProps> = ({
             <div className="text-[13px] font-semibold text-slate-600 dark:text-[#9ba3b4] px-1">
               Transport Engine
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  if (liveRoute) {
-                    router.navigatePage({ ...liveRoute, transport: 'adaptive' });
-                  } else {
-                    router.closeSheet();
-                  }
-                }}
-                className={`min-h-[48px] px-3 py-2.5 rounded-2xl border text-[13px] font-semibold transition active:scale-95 ${
-                  transport === 'adaptive'
-                    ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
-                    : 'bg-slate-50 border-slate-200 text-slate-700 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
-                }`}
-              >
-                Adaptive HEVC/H.264
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (liveRoute) {
-                    router.navigatePage({ ...liveRoute, transport: 'vnc' });
-                  } else {
-                    router.closeSheet();
-                  }
-                }}
-                className={`min-h-[48px] px-3 py-2.5 rounded-2xl border text-[13px] font-semibold transition active:scale-95 ${
-                  transport === 'vnc'
-                    ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
-                    : 'bg-slate-50 border-slate-200 text-slate-700 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
-                }`}
-              >
-                Legacy VNC
-              </button>
+            <div className="grid grid-cols-3 gap-2">
+              {TRANSPORTS.map(({ id, title, detail }) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={transport === id}
+                  onClick={() => liveRoute ? router.navigatePage({ ...liveRoute, transport: id }) : router.closeSheet()}
+                  className={`min-h-[48px] min-w-0 px-1 py-2 rounded-2xl border text-[13px] font-semibold transition active:scale-95 ${
+                    transport === id
+                      ? 'bg-emerald-50 border-emerald-400 text-emerald-800 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
+                      : 'bg-slate-50 border-slate-200 text-slate-700 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
+                  }`}
+                >
+                  {title}
+                  <span className="block text-[12px] font-medium">{detail}</span>
+                </button>
+              ))}
             </div>
           </div>
         </div>

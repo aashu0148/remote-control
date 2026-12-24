@@ -27,6 +27,8 @@ export * from './tasks.js';
 export * from './auth.js';
 export * from './push.js';
 export * from './vnc-proxy.js';
+export * from './webrtc-rtp.js';
+export * from './webrtc-peer.js';
 export * from './screen-stream.js';
 export * from './helper-daemon.js';
 export * from './overlay.js';

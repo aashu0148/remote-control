@@ -111,6 +111,7 @@ func sendPacket(
 // MARK: - Stream Configuration
 
 struct StreamParams {
+    var h264Profile: String = "main"
     var format: String = "hevc" // "hevc" | "h264" | "jpeg"
     var windowId: UInt32? = nil
     var maxDim: Int = 854
@@ -121,6 +122,7 @@ struct StreamParams {
 }
 
 struct StdinCommand: Decodable {
+    let h264Profile: String?
     let cmd: String
     let maxDim: Int?
     let fps: Int?
@@ -152,96 +154,12 @@ func computeEvenDimensions(srcW: Int, srcH: Int, maxDim: Int) -> (Int, Int) {
     return (outW, outH)
 }
 
-// MARK: - Ultra-Fast NV12 Luma Change Detector (~40µs per frame)
-// Google Meet "detail" screencast motion classification:
-// - 0 changed cells: identical screen -> 0 kbps (skip!)
-// - <= 6 cells (<0.8%): blinking cursor / spinner / clock -> cap at 3 fps
-// - <= 60 cells (<8%): typing / small UI update -> cap at 10 fps
-// - > 60 cells (>8%): scrolling / window switch -> instant full tier fps!
-
-enum MotionLevel {
-    case identical
-    case micro
-    case medium
-    case high
-}
-
-final class LumaChangeDetector {
-    private let cols = 32
-    private let rows = 24
-    private var prevSig: [UInt8] = []
-    private var prevW = 0
-    private var prevH = 0
-
-    func reset() {
-        prevSig.removeAll(keepingCapacity: true)
-        prevW = 0
-        prevH = 0
-    }
-
-    func inspect(pixelBuffer: CVPixelBuffer, commit: Bool) -> MotionLevel {
-        let w = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
-        let h = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
-        guard w >= 32, h >= 24 else { return .high }
-
-        let total = cols * rows
-        var cur = [UInt8](repeating: 0, count: total)
-
-        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
-
-        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else {
-            return .high
-        }
-        let stride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-        let ptr = base.assumingMemoryBound(to: UInt8.self)
-
-        var idx = 0
-        for r in 0..<rows {
-            let y = (r * h) / rows + (h / (rows * 2))
-            let rowPtr = ptr.advanced(by: min(h - 1, y) * stride)
-            for c in 0..<cols {
-                let x = (c * w) / cols + (w / (cols * 2))
-                cur[idx] = rowPtr[min(w - 1, x)]
-                idx += 1
-            }
-        }
-
-        if prevSig.count != total || prevW != w || prevH != h {
-            if commit {
-                prevSig = cur
-                prevW = w
-                prevH = h
-            }
-            return .high
-        }
-
-        var changedCells = 0
-        for i in 0..<total {
-            let diff = cur[i] > prevSig[i] ? (cur[i] - prevSig[i]) : (prevSig[i] - cur[i])
-            if diff > 3 {
-                changedCells += 1
-            }
-        }
-
-        if commit {
-            prevSig = cur
-            prevW = w
-            prevH = h
-        }
-
-        if changedCells == 0 { return .identical }
-        if changedCells <= 6 { return .micro }
-        if changedCells <= 60 { return .medium }
-        return .high
-    }
-}
-
 // MARK: - Hardware HEVC / H.264 Encoder (Apple VideoToolbox)
 
 final class HardwareVideoEncoder {
     private var session: VTCompressionSession?
     private var codec: String = "hevc" // "hevc" | "h264"
+    private var h264Profile: String = "main"
     private var width: Int = 0
     private var height: Int = 0
     private var fps: Int = 12
@@ -269,11 +187,13 @@ final class HardwareVideoEncoder {
         forceKeyframePending = true
     }
 
-    func updateConfig(codec: String, fps: Int, bitrate: Int, tier: UInt8) {
+    func updateConfig(codec: String, h264Profile: String, fps: Int, bitrate: Int, tier: UInt8) {
         let normalizedCodec = (codec == "hevc") ? "hevc" : "h264"
         let clampedFps = max(1, min(60, fps))
         let clampedBitrate = max(60_000, min(12_000_000, bitrate))
-        let needsReset = normalizedCodec != self.codec || clampedBitrate != self.bitrate || tier != self.tier
+        let needsReset = normalizedCodec != self.codec || h264Profile != self.h264Profile ||
+            clampedBitrate != self.bitrate || tier != self.tier
+        self.h264Profile = h264Profile
         self.codec = normalizedCodec
         self.fps = clampedFps
         self.bitrate = clampedBitrate
@@ -357,6 +277,9 @@ final class HardwareVideoEncoder {
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
         if codec == "hevc" {
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        } else if h264Profile == "baseline" {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CAVLC)
         } else {
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
             VTSessionSetProperty(s, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
@@ -536,7 +459,6 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var params: StreamParams
     private var stream: SCStream?
     private let encoder = HardwareVideoEncoder()
-    private let changeDetector = LumaChangeDetector()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
     private let captureQueue = DispatchQueue(label: "com.steward.stream.capture", qos: .userInteractive)
@@ -547,17 +469,26 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var paused: Bool = false
     private var jpegSeq: UInt32 = 0
     private var forceNextFrame: Bool = true
-    private var lastFrameSentMs: UInt32 = 0
-    private var lastHighMotionMs: UInt32 = 0
-    private var pendingRefinement: Bool = false
-    private var refinementWorkItem: DispatchWorkItem? = nil
-    private var isRestarting: Bool = false
+    private var spaceObserver: NSObjectProtocol?
+    private var targetGeneration: UInt64 = 0
+    private var isRestarting = false
     private var reconfigureGeneration: UInt64 = 0
     private var lastPixelBuffer: CVPixelBuffer? = nil
 
     init(params: StreamParams) {
         self.params = params
         super.init()
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.refreshScreen(desktopOnly: true)
+        }
+    }
+
+    deinit {
+        if let observer = spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
     }
 
     private func withStateLock<T>(_ body: () -> T) -> T {
@@ -566,39 +497,67 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         return body()
     }
 
-    private func markKeyframeForced() {
-        withStateLock {
-            changeDetector.reset()
+    // Discard the previous desktop even if the new Space has no dirty rectangles.
+    private func refreshScreen(desktopOnly: Bool) {
+        let generation = withStateLock { () -> UInt64? in
+            if desktopOnly && params.windowId != nil { return nil }
+            lastPixelBuffer = nil
             forceNextFrame = true
+            guard !paused, !isRestarting else { return nil }
+            return targetGeneration
         }
-        captureQueue.async { [weak self] in
-            self?.encoder.requestKeyframe()
-        }
-    }
-
-    private func clearRestarting() {
-        withStateLock {
-            isRestarting = false
-        }
-    }
-
-    func start() async {
-        do {
-            try await startCapture()
-        } catch {
-            emitStderrJson([
-                "event": "error",
-                "code": "capture_start_failed",
-                "message": error.localizedDescription
-            ])
-            exit(2)
+        guard let generation = generation else { return }
+        if desktopOnly { emitStderrJson(["event": "space_changed"]) }
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(180)) { [weak self] in
+            guard let self = self else { return }
+            let stalled = self.withStateLock {
+                self.targetGeneration == generation && self.lastPixelBuffer == nil && !self.paused
+            }
+            if stalled { self.restartCapture() }
         }
     }
 
-    private func resolveFilterAndSize() async throws -> (SCContentFilter, Int, Int, String) {
+    // A target change during filter resolution must supersede the pending capture.
+    private func restartCapture() {
+        let shouldStart = withStateLock { () -> Bool in
+            targetGeneration &+= 1
+            reconfigureGeneration &+= 1
+            lastPixelBuffer = nil
+            forceNextFrame = true
+            guard !isRestarting else { return false }
+            isRestarting = true
+            return true
+        }
+        guard shouldStart else { return }
+        Task {
+            while true {
+                let (generation, target) = self.withStateLock { (self.targetGeneration, self.params.windowId) }
+                do {
+                    try await self.startCapture(target: target, generation: generation)
+                } catch {
+                    if self.withStateLock({ generation == self.targetGeneration }) {
+                        emitStderrJson(["event": "error", "code": "capture_start_failed", "message": error.localizedDescription])
+                        exit(2)
+                    }
+                }
+                let finished = self.withStateLock { () -> Bool in
+                    guard generation == self.targetGeneration else { return false }
+                    self.isRestarting = false
+                    return true
+                }
+                if finished { return }
+            }
+        }
+    }
+
+    func start() {
+        restartCapture()
+    }
+
+    private func resolveFilterAndSize(target: UInt32?) async throws -> (SCContentFilter, Int, Int, String) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
 
-        if let targetWinId = params.windowId {
+        if let targetWinId = target {
             if let win = content.windows.first(where: { $0.windowID == targetWinId }) {
                 let scale = NSScreen.main?.backingScaleFactor ?? 2.0
                 let w = max(128, Int((Double(win.frame.width) * Double(scale)).rounded()))
@@ -607,7 +566,7 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
 
-        guard let display = content.displays.first else {
+        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
             throw NSError(domain: "StewardStream", code: 1, userInfo: [NSLocalizedDescriptionKey: "No active display found"])
         }
         let scale = NSScreen.main?.backingScaleFactor ?? 2.0
@@ -623,7 +582,8 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.height = outH
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-        cfg.queueDepth = 2
+        // Reserve surfaces for both the cached frame and VideoToolbox’s in-flight frames.
+        cfg.queueDepth = 5
         cfg.showsCursor = true
         cfg.scalesToFit = true
         if #available(macOS 13.0, *) {
@@ -632,17 +592,17 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         return cfg
     }
 
-    private func startCapture() async throws {
-        if let existing = stream {
-            try? await existing.stopCapture()
-            stream = nil
+    private func startCapture(target: UInt32?, generation: UInt64) async throws {
+        let existing = withStateLock { () -> SCStream? in
+            defer { stream = nil }
+            return stream
         }
+        if let existing = existing { try? await existing.stopCapture() }
 
-        let (filter, srcW, srcH, targetDesc) = try await resolveFilterAndSize()
+        let (filter, srcW, srcH, targetDesc) = try await resolveFilterAndSize(target: target)
         let snap = withStateLock { () -> StreamParams in
             self.sourceW = srcW
             self.sourceH = srcH
-            changeDetector.reset()
             forceNextFrame = true
             return params
         }
@@ -650,24 +610,29 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         let cfg = buildStreamConfig(srcW: srcW, srcH: srcH, maxDim: snap.maxDim, fps: snap.fps)
         captureQueue.sync {
             if snap.format != "jpeg" {
-                encoder.updateConfig(codec: snap.format, fps: snap.fps, bitrate: snap.bitrate, tier: snap.tier)
+                encoder.updateConfig(codec: snap.format, h264Profile: snap.h264Profile, fps: snap.fps, bitrate: snap.bitrate, tier: snap.tier)
                 encoder.requestKeyframe()
             }
         }
 
         let newStream = SCStream(filter: filter, configuration: cfg, delegate: self)
         try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+        let active = withStateLock { () -> Bool in
+            guard targetGeneration == generation else { return false }
+            self.stream = newStream
+            return true
+        }
+        guard active else { return }
         try await newStream.startCapture()
-        self.stream = newStream
 
         emitStderrJson([
             "event": "started",
-            "format": params.format,
+            "format": snap.format,
             "target": targetDesc,
             "width": cfg.width,
             "height": cfg.height,
-            "fps": params.fps,
-            "bitrate": params.bitrate
+            "fps": snap.fps,
+            "bitrate": snap.bitrate
         ])
     }
 
@@ -675,7 +640,7 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         switch cmd.cmd {
         case "stop":
             Task {
-                if let s = self.stream {
+                if let s = self.withStateLock({ self.stream }) {
                     try? await s.stopCapture()
                 }
                 self.captureQueue.sync {
@@ -685,49 +650,34 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             }
 
         case "keyframe":
-            let (cached, isPaused) = withStateLock { () -> (CVPixelBuffer?, Bool) in
-                forceNextFrame = true
-                return (lastPixelBuffer, paused)
-            }
             captureQueue.async { [weak self] in
                 guard let self = self else { return }
                 self.encoder.requestKeyframe()
-                if !isPaused, let pb = cached {
-                    self.encodeNow(pixelBuffer: pb, pts: CMTime(value: Int64(monotonicMs()), timescale: 1000))
+                if let cached = self.withStateLock({ self.paused ? nil : self.lastPixelBuffer }) {
+                    self.encodeNow(pixelBuffer: cached)
                 }
             }
 
         case "pause":
-            withStateLock {
-                paused = true
-                refinementWorkItem?.cancel()
-                refinementWorkItem = nil
-            }
+            withStateLock { paused = true }
 
         case "resume":
-            let cached = withStateLock { () -> CVPixelBuffer? in
-                paused = false
-                changeDetector.reset()
-                forceNextFrame = true
-                return lastPixelBuffer
-            }
-            captureQueue.async { [weak self] in
-                guard let self = self else { return }
-                self.encoder.requestKeyframe()
-                if let pb = cached {
-                    self.encodeNow(pixelBuffer: pb, pts: CMTime(value: Int64(monotonicMs()), timescale: 1000))
-                }
-            }
+            withStateLock { paused = false }
+            refreshScreen(desktopOnly: false)
 
         case "reconfigure":
-            let (dimChanged, fpsChanged, encoderChanged, curSrcW, curSrcH, snap, gen, cachedPb, isPaused) = withStateLock {
-                () -> (Bool, Bool, Bool, Int, Int, StreamParams, UInt64, CVPixelBuffer?, Bool) in
+            let (dimChanged, fpsChanged, encoderChanged, curSrcW, curSrcH, snap, gen) = withStateLock {
+                () -> (Bool, Bool, Bool, Int, Int, StreamParams, UInt64) in
                 let prevMaxDim = params.maxDim
                 let prevFps = params.fps
                 let prevBitrate = params.bitrate
                 let prevTier = params.tier
                 let prevJpegQuality = params.jpegQuality
                 let prevFormat = params.format
+                let prevProfile = params.h264Profile
+                if let profile = cmd.h264Profile, profile == "main" || profile == "baseline" {
+                    params.h264Profile = profile
+                }
                 if let md = cmd.maxDim { params.maxDim = max(320, min(2560, md)) }
                 if let f = cmd.fps { params.fps = max(1, min(30, f)) }
                 if let br = cmd.bitrate { params.bitrate = max(60_000, min(12_000_000, br)) }
@@ -742,11 +692,11 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                     params.bitrate != prevBitrate ||
                     params.tier != prevTier ||
                     params.jpegQuality != prevJpegQuality ||
-                    params.format != prevFormat
+                    params.format != prevFormat ||
+                    params.h264Profile != prevProfile
                 reconfigureGeneration &+= 1
-                changeDetector.reset()
                 forceNextFrame = true
-                return (dChanged, fChanged, eChanged, sourceW, sourceH, params, reconfigureGeneration, lastPixelBuffer, paused)
+                return (dChanged, fChanged, eChanged, sourceW, sourceH, params, reconfigureGeneration)
             }
 
             let (outW, outH) = computeEvenDimensions(srcW: curSrcW, srcH: curSrcH, maxDim: snap.maxDim)
@@ -763,101 +713,52 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             captureQueue.async { [weak self] in
                 guard let self = self else { return }
                 if snap.format != "jpeg" {
-                    self.encoder.updateConfig(codec: snap.format, fps: snap.fps, bitrate: snap.bitrate, tier: snap.tier)
+                    self.encoder.updateConfig(codec: snap.format, h264Profile: snap.h264Profile, fps: snap.fps, bitrate: snap.bitrate, tier: snap.tier)
                     self.encoder.requestKeyframe()
                 }
                 // If resolution didn't change, SCStream may not emit a new sampleBuffer on a static screen,
                 // so immediately re-encode the cached buffer at the new bitrate/quality.
-                if !dimChanged, !isPaused, (fpsChanged || encoderChanged), let pb = cachedPb {
-                    self.encodeNow(pixelBuffer: pb, pts: CMTime(value: Int64(monotonicMs()), timescale: 1000))
+                if !dimChanged, (fpsChanged || encoderChanged),
+                   let pb = self.withStateLock({ self.paused ? nil : self.lastPixelBuffer }) {
+                    self.encodeNow(pixelBuffer: pb)
                 }
             }
 
-            if (dimChanged || fpsChanged), let s = stream {
+            if (dimChanged || fpsChanged), let s = withStateLock({ stream }) {
                 let cfg = buildStreamConfig(srcW: curSrcW, srcH: curSrcH, maxDim: snap.maxDim, fps: snap.fps)
                 Task {
-                    try? await s.updateConfiguration(cfg)
-                    self.markKeyframeForced()
-                    // Safety net: on some static windows, SCStream.updateConfiguration may not push a new
-                    // frame immediately when dimensions change. If no frame arrived within 400ms, restart capture.
-                    if dimChanged {
-                        try? await Task.sleep(nanoseconds: 400_000_000)
-                        let stillWaiting = self.withStateLock { () -> Bool in
-                            !self.paused && self.forceNextFrame && self.reconfigureGeneration == gen && !self.isRestarting
+                    do {
+                        try await s.updateConfiguration(cfg)
+                        // Static displays may leave the old surface in place after a resize.
+                        if dimChanged {
+                            try await Task.sleep(nanoseconds: 400_000_000)
+                            let stale = self.withStateLock { () -> Bool in
+                                guard self.stream === s, self.reconfigureGeneration == gen, !self.paused else { return false }
+                                guard let pb = self.lastPixelBuffer else { return true }
+                                return CVPixelBufferGetWidth(pb) != outW || CVPixelBufferGetHeight(pb) != outH
+                            }
+                            if stale { self.restartCapture() }
                         }
-                        if stillWaiting {
-                            let canRestart = self.withStateLock { () -> Bool in
-                                if self.isRestarting { return false }
-                                self.isRestarting = true
-                                return true
-                            }
-                            if canRestart {
-                                defer { self.clearRestarting() }
-                                try? await self.startCapture()
-                            }
+                    } catch {
+                        if self.withStateLock({ self.stream === s && self.reconfigureGeneration == gen }) {
+                            self.restartCapture()
                         }
                     }
                 }
             }
 
         case "target":
-            let newWinId = parseWindowNumber(cmd.windowId)
-            let (shouldRestart, sameTargetCached, isPaused) = withStateLock { () -> (Bool, CVPixelBuffer?, Bool) in
-                if newWinId == params.windowId {
-                    changeDetector.reset()
-                    forceNextFrame = true
-                    return (false, lastPixelBuffer, paused)
-                }
-                params.windowId = newWinId
-                if isRestarting { return (false, nil, paused) }
-                isRestarting = true
-                return (true, nil, paused)
+            let target = parseWindowNumber(cmd.windowId)
+            let changed = withStateLock { () -> Bool in
+                guard params.windowId != target else { return false }
+                params.windowId = target
+                return true
             }
-            if !shouldRestart {
-                captureQueue.async { [weak self] in
-                    guard let self = self else { return }
-                    self.encoder.requestKeyframe()
-                    if !isPaused, let pb = sameTargetCached {
-                        self.encodeNow(pixelBuffer: pb, pts: CMTime(value: Int64(monotonicMs()), timescale: 1000))
-                    }
-                }
-                return
-            }
-
-            Task {
-                defer { self.clearRestarting() }
-                do {
-                    try await self.startCapture()
-                } catch {
-                    emitStderrJson(["event": "target_switch_error", "message": error.localizedDescription])
-                }
-            }
+            if changed { restartCapture() }
 
         default:
             break
         }
-    }
-
-    // Schedules ONE crisp-on-stop refinement frame ~300ms after high motion (e.g. scrolling) stops,
-    // so text becomes razor-sharp right as the user starts reading — then 0 kbps!
-    private func scheduleCrispRefinement() {
-        refinementWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            let (shouldRefine, pb) = self.withStateLock { () -> (Bool, CVPixelBuffer?) in
-                guard !self.paused, self.pendingRefinement, let buf = self.lastPixelBuffer else {
-                    return (false, nil)
-                }
-                self.pendingRefinement = false
-                return (true, buf)
-            }
-            if shouldRefine, let pb = pb {
-                self.encoder.requestKeyframe()
-                self.encodeNow(pixelBuffer: pb, pts: CMTime(value: Int64(monotonicMs()), timescale: 1000))
-            }
-        }
-        refinementWorkItem = item
-        captureQueue.asyncAfter(deadline: .now() + .milliseconds(320), execute: item)
     }
 
     // MARK: SCStreamOutput
@@ -873,62 +774,20 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
-        let (isPaused, maxFps, mustForce) = withStateLock {
-            (paused, params.fps, forceNextFrame)
-        }
-        if isPaused { return }
-
-        // Fast-path OS dirty-rect skip for static screens (0 kbps!)
-        if let dirtyRects = first[.dirtyRects] as? [Any], dirtyRects.isEmpty, !mustForce {
-            return
-        }
-
+        // ScreenCaptureKit caps the frame rate. Further throttling can lose the final update.
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-
-        let nowMs = monotonicMs()
-        let elapsedMs = lastFrameSentMs > 0 ? (nowMs &- lastFrameSentMs) : UInt32.max
-
-        // Content-aware motion classification (Google Meet "detail" screencast gearshift)
-        if !mustForce {
-            let motion = changeDetector.inspect(pixelBuffer: pixelBuffer, commit: false)
-            switch motion {
-            case .identical:
-                // Zero real pixel change (spurious OS redraw / overlay hover) -> 0 bytes sent!
-                return
-            case .micro:
-                // Blinking cursor / spinner / clock tick (<0.8% screen): cap at ~3 fps (330ms)
-                if elapsedMs < 330 { return }
-            case .medium:
-                // Typing / small terminal update (<8% screen): cap at min(maxFps, 10 fps)
-                let medFps = max(1, min(maxFps, 10))
-                let medMinMs = UInt32(max(16, (1000 / medFps) - 6))
-                if elapsedMs < medMinMs { return }
-            case .high:
-                // Active scroll / window switch: burst immediately at full tier fps!
-                let hiMinMs = UInt32(max(12, (1000 / max(1, maxFps)) - 6))
-                if elapsedMs < hiMinMs { return }
-                withStateLock {
-                    lastHighMotionMs = nowMs
-                    pendingRefinement = true
-                }
-                scheduleCrispRefinement()
-            }
-        }
-
-        // Commit luma signature for this actually-encoded frame
-        _ = changeDetector.inspect(pixelBuffer: pixelBuffer, commit: true)
-        lastFrameSentMs = nowMs
-
-        withStateLock {
-            if mustForce { forceNextFrame = false }
+        let forceKeyframe = withStateLock { () -> Bool? in
+            guard self.stream === stream, !paused else { return nil }
             lastPixelBuffer = pixelBuffer
+            defer { forceNextFrame = false }
+            return forceNextFrame
         }
-
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        encodeNow(pixelBuffer: pixelBuffer, pts: pts)
+        guard let forceKeyframe = forceKeyframe else { return }
+        if forceKeyframe { encoder.requestKeyframe() }
+        encodeNow(pixelBuffer: pixelBuffer)
     }
 
-    private func encodeNow(pixelBuffer: CVPixelBuffer, pts: CMTime) {
+    private func encodeNow(pixelBuffer: CVPixelBuffer) {
         let (format, tier, fps, jpegQuality) = withStateLock {
             (params.format, params.tier, params.fps, params.jpegQuality)
         }
@@ -954,28 +813,20 @@ final class StewardScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 payload: jpegData
             )
         } else {
-            encoder.encode(pixelBuffer: pixelBuffer, pts: pts)
+            encoder.encode(pixelBuffer: pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
         }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        emitStderrJson([
-            "event": "stream_stopped",
-            "message": error.localizedDescription
-        ])
-        let hadWindow = withStateLock { () -> Bool in
+        let hadWindow = withStateLock { () -> Bool? in
+            guard self.stream === stream else { return nil }
             let had = params.windowId != nil
             if had { params.windowId = nil }
             return had
         }
-
-        if hadWindow {
-            Task {
-                try? await self.startCapture()
-            }
-        } else {
-            exit(1)
-        }
+        guard let hadWindow = hadWindow else { return }
+        emitStderrJson(["event": "stream_stopped", "message": error.localizedDescription])
+        if hadWindow { restartCapture() } else { exit(1) }
     }
 }
 
@@ -991,6 +842,8 @@ func parseArgs() -> StreamParams {
         switch arg {
         case "--format":
             if let v = next { p.format = v; i += 1 }
+        case "--h264-profile":
+            if let v = next, v == "main" || v == "baseline" { p.h264Profile = v; i += 1 }
         case "--window-id":
             if let v = next { p.windowId = parseWindowNumber(v); i += 1 }
         case "--max-dim":
@@ -1018,6 +871,9 @@ guard #available(macOS 12.3, *) else {
     exit(1)
 }
 
+// Space changes require the AppKit event loop, even in a background helper.
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
 let initialParams = parseArgs()
 let streamer = StewardScreenStreamer(params: initialParams)
 
@@ -1033,8 +889,6 @@ DispatchQueue.global(qos: .utility).async {
     exit(0)
 }
 
-Task {
-    await streamer.start()
-}
+streamer.start()
 
-RunLoop.main.run()
+app.run()

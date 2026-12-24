@@ -1,6 +1,10 @@
+import { reconcileStreamStats } from './stateSync';
+
 export type StreamQualityPref = 'auto' | 'saver' | 'balanced' | 'crisp';
 
 export interface StreamStats {
+  delivery: 'webrtc' | 'ws';
+  routeKind?: 'lan' | 'p2p' | 'turn' | 'proxy';
   connected: boolean;
   codec: 'hevc' | 'h264' | 'jpeg' | 'connecting';
   backend?: string;
@@ -19,6 +23,8 @@ export interface StreamStats {
 
 export interface StreamClientOptions {
   canvas: HTMLCanvasElement;
+  video?: HTMLVideoElement | null;
+  forceWebSocket?: boolean;
   windowId: string | null;
   quality: StreamQualityPref;
   zoom: number;
@@ -27,6 +33,7 @@ export interface StreamClientOptions {
   onError?: (message: string) => void;
 }
 
+const VIDEO_EVENTS = ['loadedmetadata', 'resize', 'loadeddata', 'playing'] as const;
 const STV1_MAGIC = 0x53545631;
 const STV1_HEADER_BYTES = 24;
 const FLAG_KEYFRAME = 0x01;
@@ -110,6 +117,13 @@ function codecFromHvcC(hvcC: Uint8Array): string {
 
 export class AdaptiveStreamClient {
   private readonly canvas: HTMLCanvasElement;
+  private readonly video: HTMLVideoElement | null;
+  private forceWebSocket: boolean;
+  private peer: RTCPeerConnection | null = null;
+  private pendingIce: RTCIceCandidateInit[] = [];
+  private webrtcFallbackTimer: number | null = null;
+  private webrtcStatsTimer: number | null = null;
+  private lastInbound: { bytes: number; time: number } | null = null;
   private readonly ctx: CanvasRenderingContext2D | null;
   private readonly onStats: (stats: StreamStats) => void;
   private readonly onFirstFrame?: () => void;
@@ -141,6 +155,7 @@ export class AdaptiveStreamClient {
   private jpegDecoding = false;
   private queuedJpegBytes: Uint8Array | null = null;
   private stats: StreamStats = {
+    delivery: 'ws',
     connected: false,
     codec: 'connecting',
     tier: 'low',
@@ -164,6 +179,8 @@ export class AdaptiveStreamClient {
 
   constructor(opts: StreamClientOptions) {
     this.canvas = opts.canvas;
+    this.video = opts.video ?? null;
+    this.forceWebSocket = Boolean(opts.forceWebSocket);
     this.ctx = opts.canvas.getContext('2d', { alpha: false, desynchronized: true });
     this.windowId = opts.windowId;
     this.quality = opts.quality;
@@ -199,17 +216,17 @@ export class AdaptiveStreamClient {
       this.reconnectAttempt = 0;
       this.waitingForKeyframe = true;
       this.lastRxSeq = 0;
-      this.stats = { ...this.stats, connected: true };
-      this.onStats(this.stats);
-
+      const preferWebrtc = !this.forceWebSocket && !!this.video && typeof RTCPeerConnection !== 'undefined';
       const codecs: string[] = [];
+      if (preferWebrtc) codecs.push('h264');
       if (this.allowHevc) codecs.push('hevc');
-      if (this.allowH264) codecs.push('h264');
+      if (!preferWebrtc && this.allowH264) codecs.push('h264');
       codecs.push('jpeg');
       this.lastAckedSeq = -1;
       this.framesSinceAck = 0;
       this.sendJson({
         type: 'hello',
+        preferWebrtc,
         codecs,
         windowId: this.windowId,
         viewportW: Math.round(window.innerWidth || 390),
@@ -256,6 +273,147 @@ export class AdaptiveStreamClient {
     };
   }
 
+  private updateStats(patch: Partial<StreamStats>): void {
+    const next = reconcileStreamStats(this.stats, { ...this.stats, ...patch });
+    if (next === this.stats) return;
+    this.stats = next;
+    this.onStats(next);
+  }
+
+  private readonly videoReady = () => {
+    const video = this.video;
+    if (!this.peer || !video?.videoWidth || !video.videoHeight) return;
+    this.updateStats({ width: video.videoWidth, height: video.videoHeight });
+    if (video.readyState >= 2 && !this.gotFirstFrame) {
+      this.gotFirstFrame = true;
+      this.onFirstFrame?.();
+    }
+  };
+
+  private clearFallbackTimer(): void {
+    if (this.webrtcFallbackTimer !== null) window.clearTimeout(this.webrtcFallbackTimer);
+    this.webrtcFallbackTimer = null;
+  }
+
+  private closePeer(): void {
+    this.clearFallbackTimer();
+    if (this.webrtcStatsTimer !== null) window.clearInterval(this.webrtcStatsTimer);
+    this.webrtcStatsTimer = null;
+    this.lastInbound = null;
+    this.pendingIce = [];
+    const pc = this.peer;
+    this.peer = null;
+    pc?.close();
+    if (this.video) {
+      for (const event of VIDEO_EVENTS) this.video.removeEventListener(event, this.videoReady);
+      this.video.srcObject = null;
+    }
+  }
+
+  private fallback(reason?: string): void {
+    if (this.stats.delivery !== 'webrtc') return;
+    this.closePeer();
+    this.updateStats({ delivery: 'ws', routeKind: 'proxy', rttMs: 0, fps: 0, txKbps: 0, droppedTotal: 0 });
+    if (reason) this.sendJson({ type: 'webrtc_fallback', reason });
+    // A browser may support H.264 in <video> without exposing VideoDecoder.
+    if (!this.allowH264) {
+      this.forceWebSocket = true;
+      this.connect();
+    }
+  }
+
+  private addRemoteIce(candidate: RTCIceCandidateInit): void {
+    if (this.stats.delivery !== 'webrtc') return;
+    if (this.peer?.remoteDescription) {
+      void this.peer.addIceCandidate(candidate).catch(() => undefined);
+    } else if (this.pendingIce.length < 64) {
+      this.pendingIce.push(candidate);
+    }
+  }
+
+  private async answerOffer(sdp: string, iceServers: RTCIceServer[], timeoutMs: number): Promise<void> {
+    const video = this.video;
+    if (!video || this.peer || this.stats.delivery !== 'webrtc') return;
+    let pc: RTCPeerConnection;
+    try {
+      pc = new RTCPeerConnection({ iceServers });
+    } catch {
+      this.fallback('peer_error');
+      return;
+    }
+    this.peer = pc;
+    this.webrtcFallbackTimer = window.setTimeout(() => this.fallback('ice_timeout'), timeoutMs);
+    pc.onicecandidate = ({ candidate }) => {
+      if (this.peer === pc && candidate) this.sendJson({ type: 'webrtc_ice', candidate: candidate.toJSON() });
+    };
+    pc.ontrack = ({ streams, track, receiver }) => {
+      if (this.peer !== pc || track.kind !== 'video') return;
+      // Prefer the newest screen frame. The browser still handles packet jitter.
+      if ('jitterBufferTarget' in receiver) {
+        try {
+          receiver.jitterBufferTarget = 0;
+        } catch {
+          // Some engines expose the property without a writable implementation.
+        }
+      }
+      for (const event of VIDEO_EVENTS) video.addEventListener(event, this.videoReady);
+      video.srcObject = streams[0] ?? new MediaStream([track]);
+      void video.play().catch(() => {
+        if (this.peer === pc && !document.hidden) this.fallback('playback_error');
+      });
+    };
+    pc.onconnectionstatechange = pc.oniceconnectionstatechange = () => {
+      if (this.peer !== pc) return;
+      if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') {
+        this.fallback('ice_failed');
+      } else if (pc.connectionState === 'connected' ||
+                 pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        this.clearFallbackTimer();
+        if (this.webrtcStatsTimer === null) {
+          this.webrtcStatsTimer = window.setInterval(() => void this.readPeerStats(pc), 1500);
+        }
+      }
+    };
+    try {
+      await pc.setRemoteDescription({ type: 'offer', sdp });
+      if (this.peer !== pc) return;
+      for (const candidate of this.pendingIce.splice(0)) this.addRemoteIce(candidate);
+      const answer = await pc.createAnswer();
+      if (this.peer !== pc) return;
+      await pc.setLocalDescription(answer);
+      if (this.peer === pc) this.sendJson({ type: 'webrtc_answer', sdp: answer.sdp });
+    } catch {
+      if (this.peer === pc) this.fallback('answer_error');
+    }
+  }
+
+  private async readPeerStats(pc: RTCPeerConnection): Promise<void> {
+    const report = await pc.getStats().catch(() => null);
+    if (this.peer !== pc || !report || this.stats.paused) return;
+    const patch: Partial<StreamStats> = {};
+    let selectedPair: string | undefined;
+    report.forEach((entry) => {
+      if (entry.type === 'transport') selectedPair = entry.selectedCandidatePairId;
+      if (entry.type !== 'inbound-rtp' || (entry.kind ?? entry.mediaType) !== 'video') return;
+      const prev = this.lastInbound;
+      if (prev && entry.timestamp > prev.time) {
+        patch.txKbps = Math.max(0, Math.round(8 * (entry.bytesReceived - prev.bytes) / (entry.timestamp - prev.time)));
+      }
+      this.lastInbound = { bytes: entry.bytesReceived, time: entry.timestamp };
+      patch.fps = Math.round(entry.framesPerSecond ?? 0);
+      patch.droppedTotal = entry.framesDropped ?? 0;
+    });
+    report.forEach((entry) => {
+      if (entry.type !== 'candidate-pair' || entry.state !== 'succeeded') return;
+      if (selectedPair ? entry.id !== selectedPair : !entry.nominated) return;
+      if (typeof entry.currentRoundTripTime === 'number') {
+        patch.rttMs = Math.max(1, Math.round(entry.currentRoundTripTime * 1000));
+        this.sendJson({ type: 'feedback', rttMs: patch.rttMs });
+      }
+    });
+    this.updateStats(patch);
+  }
+
   private handleControlMessage(raw: string): void {
     let msg: Record<string, unknown>;
     try {
@@ -269,9 +427,28 @@ export class AdaptiveStreamClient {
         this.sendJson({ type: 'pong', t: msg.t });
         break;
 
+      case 'webrtc_offer':
+        if (typeof msg.sdp === 'string') {
+          void this.answerOffer(msg.sdp, Array.isArray(msg.iceServers) ? msg.iceServers : [],
+            typeof msg.fallbackTimeoutMs === 'number' ? msg.fallbackTimeoutMs : 4000);
+        }
+        break;
+
+      case 'webrtc_ice':
+        if (msg.candidate) this.addRemoteIce(msg.candidate as RTCIceCandidateInit);
+        break;
+
+      case 'webrtc_state':
+        if (msg.delivery === 'ws' || msg.state === 'failed') this.fallback();
+        else if (this.stats.delivery === 'webrtc' && (msg.routeKind === 'lan' || msg.routeKind === 'p2p' || msg.routeKind === 'turn')) {
+          this.updateStats({ routeKind: msg.routeKind });
+        }
+        break;
+
       case 'ready':
-        this.stats = {
-          ...this.stats,
+        this.updateStats({
+          delivery: msg.delivery === 'webrtc' ? 'webrtc' : 'ws',
+          routeKind: msg.delivery === 'webrtc' ? undefined : 'proxy',
           connected: true,
           codec: msg.format === 'hevc' ? 'hevc' : msg.format === 'h264' ? 'h264' : 'jpeg',
           backend: typeof msg.backend === 'string' ? msg.backend : undefined,
@@ -279,13 +456,15 @@ export class AdaptiveStreamClient {
           tierLabel: typeof msg.tierLabel === 'string' ? msg.tierLabel : this.stats.tierLabel,
           targetBitrateKbps:
             typeof msg.bitrateKbps === 'number' ? msg.bitrateKbps : this.stats.targetBitrateKbps,
-        };
-        this.onStats(this.stats);
+        });
+        if (msg.delivery !== 'webrtc' && msg.format === 'h264' && !this.allowH264) {
+          this.forceWebSocket = true;
+          this.connect();
+        }
         break;
 
       case 'stats':
-        this.stats = {
-          ...this.stats,
+        this.updateStats({
           connected: true,
           codec: msg.format === 'hevc' ? 'hevc' : msg.format === 'h264' ? 'h264' : 'jpeg',
           tier: typeof msg.tier === 'string' ? msg.tier : this.stats.tier,
@@ -294,16 +473,17 @@ export class AdaptiveStreamClient {
             msg.health === 'good' || msg.health === 'fair' || msg.health === 'poor'
               ? msg.health
               : this.stats.health,
-          txKbps: typeof msg.txKbps === 'number' ? msg.txKbps : this.stats.txKbps,
           targetBitrateKbps:
             typeof msg.targetBitrateKbps === 'number'
               ? msg.targetBitrateKbps
               : this.stats.targetBitrateKbps,
-          fps: typeof msg.fps === 'number' ? msg.fps : this.stats.fps,
-          rttMs: typeof msg.rttMs === 'number' ? msg.rttMs : this.stats.rttMs,
-          droppedTotal: typeof msg.droppedTotal === 'number' ? msg.droppedTotal : this.stats.droppedTotal,
-        };
-        this.onStats(this.stats);
+          ...(!this.lastInbound && {
+            txKbps: typeof msg.txKbps === 'number' ? msg.txKbps : this.stats.txKbps,
+            fps: typeof msg.fps === 'number' ? msg.fps : this.stats.fps,
+            rttMs: typeof msg.rttMs === 'number' ? msg.rttMs : this.stats.rttMs,
+            droppedTotal: typeof msg.droppedTotal === 'number' ? msg.droppedTotal : this.stats.droppedTotal,
+          }),
+        });
         break;
 
       case 'error':
@@ -373,6 +553,7 @@ export class AdaptiveStreamClient {
         this.h264Failures += 1;
         if (this.h264Failures >= 3) {
           this.allowH264 = false;
+          this.forceWebSocket = true;
           this.connect();
           return;
         }
@@ -622,6 +803,8 @@ export class AdaptiveStreamClient {
   }
 
   private cleanupSocket(): void {
+    this.closePeer();
+    this.resetDecoder();
     if (this.feedbackTimer !== null) {
       window.clearInterval(this.feedbackTimer);
       this.feedbackTimer = null;
@@ -660,6 +843,5 @@ export class AdaptiveStreamClient {
       this.pendingFrame = null;
     }
     this.queuedJpegBytes = null;
-    this.resetDecoder();
   }
 }

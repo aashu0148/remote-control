@@ -382,7 +382,9 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   });
   const relay = new RelayEngine(paths, runner, inventory, control, store, () => config.screenshots);
   const vncProxy = new VncProxyManager();
-  const screenStream = new ScreenStreamManager(paths, options.streamBackendFactory);
+  const screenStream = new ScreenStreamManager(paths, options.streamBackendFactory, {
+    getWebrtcConfig: () => config.webrtc,
+  });
   const hasActiveLiveView = () => vncProxy.getActiveViewerCount() > 0 || screenStream.getActiveViewerCount() > 0;
   const overlay = new OverlayManager({
     getScreenBounds: () => {
@@ -1185,6 +1187,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
         keepAwake: { ...config.keepAwake, ...((patch.keepAwake as Record<string, unknown> | undefined) ?? {}) },
         stt: { ...config.stt, ...((patch.stt as Record<string, unknown> | undefined) ?? {}) },
         live: { ...config.live, ...((patch.live as Record<string, unknown> | undefined) ?? {}) },
+        webrtc: { ...config.webrtc, ...((patch.webrtc as Record<string, unknown> | undefined) ?? {}) },
       });
       const binaryChanged = merged.claude.binary.trim() !== config.claude.binary.trim();
       config = await saveStewardConfig(paths, merged);

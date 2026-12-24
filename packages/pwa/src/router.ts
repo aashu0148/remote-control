@@ -8,7 +8,7 @@ export type AuditActorFilter = 'all' | 'agent' | 'phone';
 export type SkillsMemorySection = null | 'working' | 'projects' | 'review';
 export type VsCodePanelOption = 'auto' | 'claude' | 'codex';
 export type LiveQualityOption = 'auto' | 'saver' | 'balanced' | 'crisp';
-export type LiveTransportOption = 'adaptive' | 'vnc' | 'snapshot';
+export type LiveTransportOption = 'adaptive' | 'ws' | 'vnc' | 'snapshot';
 
 export type SheetKind =
   | 'vitals'
@@ -168,7 +168,7 @@ function parseLiveQuality(value: string | null): LiveQualityOption {
 }
 
 function parseLiveTransport(value: string | null): LiveTransportOption {
-  if (value === 'vnc' || value === 'snapshot') return value;
+  if (value === 'ws' || value === 'vnc' || value === 'snapshot') return value;
   return 'adaptive';
 }
 

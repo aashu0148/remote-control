@@ -801,6 +801,19 @@ export const ReviewReportSchema = z.object({
 });
 export type ReviewReport = z.infer<typeof ReviewReportSchema>;
 
+export const WebrtcConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  stunUrls: z.array(z.string()).default([
+    'stun:stun.cloudflare.com:3478',
+    'stun:stun.l.google.com:19302',
+  ]),
+  turnUrls: z.array(z.string()).default([]),
+  turnUsername: z.string().optional(),
+  turnCredential: z.string().optional(),
+  iceFallbackTimeoutMs: z.number().int().min(1500).max(15000).default(4000),
+});
+export type WebrtcConfig = z.infer<typeof WebrtcConfigSchema>;
+
 export const StewardConfigSchema = z.object({
   host: z.string().default('127.0.0.1'),
   port: z.number().default(8443),
@@ -897,6 +910,7 @@ export const StewardConfigSchema = z.object({
     removeFillerWords: z.boolean().default(true),
   }).default({}),
   live: LiveConfigSchema.default({}),
+  webrtc: WebrtcConfigSchema.default({}),
   rpId: z.string().default('localhost'),
   rpOrigin: z.string().default('http://localhost:8443'),
 });

@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { type LiveTransportOption, useAppRoute, useRouter } from '../router';
+import { reconcileStreamStats } from '../stateSync';
 import { AdaptiveStreamClient, type StreamQualityPref, type StreamStats } from '../streamClient';
 import { DEFAULT_LIVE_CONFIG, type ChatRunState, type LiveConfig, type OverlayAnnotation, type WindowEntry } from '../types';
 import { HandsFreeVoiceDock, useHandsFreeVoice } from './HandsFreeVoiceDock';
@@ -56,7 +57,7 @@ function formatBitrate(kbps: number): string {
   return `${kbps}k`;
 }
 
-export const LiveView: React.FC<Props> = ({
+export const LiveView: React.FC<Props> = React.memo(({
   targetWindow,
   windows,
   onSelectWindow,
@@ -76,6 +77,7 @@ export const LiveView: React.FC<Props> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const commandTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamClientRef = useRef<AdaptiveStreamClient | null>(null);
   const vncMountRef = useRef<HTMLDivElement | null>(null);
   const rfbRef = useRef<{
@@ -89,6 +91,7 @@ export const LiveView: React.FC<Props> = ({
   const mode: 'window' | 'desktop' =
     targetWindow && liveRoute?.modeOverride !== 'desktop' ? 'window' : 'desktop';
   const transport: TransportMode = liveRoute?.transport ?? 'adaptive';
+  const streaming = transport === 'adaptive' || transport === 'ws';
   const qualityPref: StreamQualityPref = liveRoute?.quality ?? 'auto';
   const showPickerSheet = route.sheet?.kind === 'live-target';
   const showQualitySheet = route.sheet?.kind === 'live-quality';
@@ -107,6 +110,7 @@ export const LiveView: React.FC<Props> = ({
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [stats, setStats] = useState<StreamStats>({
+    delivery: 'ws',
     connected: false,
     codec: 'connecting',
     tier: 'low',
@@ -147,6 +151,10 @@ export const LiveView: React.FC<Props> = ({
   }>({ lastDist: null, dragging: false, lastSingle: null, lastTap: 0 });
 
   const activeWindowId = mode === 'window' && targetWindow ? targetWindow.id : null;
+  const targetWindowRef = useRef(targetWindow);
+  targetWindowRef.current = targetWindow;
+  const screenBoundsRef = useRef(screenBounds);
+  screenBoundsRef.current = screenBounds;
 
   // Auto-dismiss transient status pill
   useEffect(() => {
@@ -155,41 +163,49 @@ export const LiveView: React.FC<Props> = ({
     return () => window.clearTimeout(t);
   }, [statusNote]);
 
-  // Primary Transport: Low-latency hardware H.264 / adaptive JPEG stream over /ws/stream
+  // Both delivery paths share the control socket and the same gesture surface.
   useEffect(() => {
-    if (transport !== 'adaptive') return;
+    if (!streaming) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
 
     setHasFirstFrame(false);
     setStreamError(null);
     let receivedFirst = false;
+    let hasExplicitBackendError = false;
+    let startupElapsed = false;
+    const checkStartup = () => {
+      if (startupElapsed && !receivedFirst && hasExplicitBackendError) {
+        setStatusNote('Switching to JPEG snapshots…');
+        setTransport('snapshot');
+      }
+    };
 
     const client = new AdaptiveStreamClient({
       canvas,
+      video: videoRef.current,
+      forceWebSocket: transport === 'ws',
       windowId: activeWindowId,
       quality: qualityPref,
       zoom: scale,
-      onStats: (next) => setStats(next),
+      onStats: (next) => setStats((prev) => reconcileStreamStats(prev, next)),
       onFirstFrame: () => {
         receivedFirst = true;
         setHasFirstFrame(true);
         setStreamError(null);
       },
       onError: (msg) => {
+        hasExplicitBackendError = true;
         setStreamError(msg);
+        checkStartup();
       },
     });
     streamClientRef.current = client;
 
-    // If no frame arrives within 6s (e.g., Screen Recording permission missing on macOS),
-    // automatically fall back to compressed HTTP JPEG snapshot polling so the user still sees their screen
     const fallbackWatchdog = window.setTimeout(() => {
-      if (!receivedFirst) {
-        setStatusNote('Switching to compressed JPEG stream…');
-        setTransport('snapshot');
-      }
-    }, 6000);
+      startupElapsed = true;
+      checkStartup();
+    }, 12000);
 
     return () => {
       window.clearTimeout(fallbackWatchdog);
@@ -202,8 +218,10 @@ export const LiveView: React.FC<Props> = ({
 
   // Dynamically switch captured window or full desktop without reconnecting WebSocket
   useEffect(() => {
-    if (transport === 'adaptive') {
+    if (streaming) {
       streamClientRef.current?.setTarget(activeWindowId);
+    }
+    if (transport !== 'vnc') {
       setScale(1);
       setPan({ x: 0, y: 0 });
     }
@@ -211,14 +229,14 @@ export const LiveView: React.FC<Props> = ({
 
   // Dynamically update quality preference without reconnecting WebSocket
   useEffect(() => {
-    if (transport === 'adaptive') {
+    if (streaming) {
       streamClientRef.current?.setQuality(qualityPref);
     }
   }, [transport, qualityPref]);
 
   // Zoom-aware resolution hint (debounced slightly so pinch gestures stay silky smooth)
   useEffect(() => {
-    if (transport !== 'adaptive') return;
+    if (!streaming) return;
     const t = window.setTimeout(() => {
       streamClientRef.current?.setZoom(scale);
     }, 220);
@@ -289,26 +307,29 @@ export const LiveView: React.FC<Props> = ({
     };
   }, [transport, qualityPref]);
 
-  // Auto-zoom VNC viewport to target window bounds when in legacy VNC mode
+  // Background window updates must preserve manual zoom and pan.
   useEffect(() => {
-    if (transport === 'vnc' && vncConnected && mode === 'window' && targetWindow && containerRef.current) {
+    if (transport !== 'vnc') return;
+    const win = targetWindowRef.current;
+    const bounds = screenBoundsRef.current;
+    if (vncConnected && mode === 'window' && win && containerRef.current) {
       const rect = containerRef.current.getBoundingClientRect();
-      const desktopW = Math.max(screenBounds.width || 1440, targetWindow.bounds.x + targetWindow.bounds.width);
-      const desktopH = Math.max(screenBounds.height || 900, targetWindow.bounds.y + targetWindow.bounds.height);
-      const zoomW = desktopW / Math.max(320, targetWindow.bounds.width);
-      const zoomH = desktopH / Math.max(240, targetWindow.bounds.height);
+      const desktopW = Math.max(bounds.width || 1440, win.bounds.x + win.bounds.width);
+      const desktopH = Math.max(bounds.height || 900, win.bounds.y + win.bounds.height);
+      const zoomW = desktopW / Math.max(320, win.bounds.width);
+      const zoomH = desktopH / Math.max(240, win.bounds.height);
       const zoom = Math.min(3.5, Math.max(1.1, Math.min(zoomW, zoomH)));
-      const winCenterX = (targetWindow.bounds.x + targetWindow.bounds.width / 2) / desktopW;
-      const winCenterY = (targetWindow.bounds.y + targetWindow.bounds.height / 2) / desktopH;
+      const winCenterX = (win.bounds.x + win.bounds.width / 2) / desktopW;
+      const winCenterY = (win.bounds.y + win.bounds.height / 2) / desktopH;
       const offsetX = (0.5 - winCenterX) * rect.width * zoom;
       const offsetY = (0.5 - winCenterY) * rect.height * zoom;
       setScale(Number(zoom.toFixed(2)));
       setPan({ x: Math.round(offsetX), y: Math.round(offsetY) });
-    } else if (transport !== 'adaptive') {
+    } else {
       setScale(1);
       setPan({ x: 0, y: 0 });
     }
-  }, [transport, vncConnected, mode, targetWindow, screenBounds]);
+  }, [transport, vncConnected, mode, activeWindowId]);
 
   // Compressed JPEG snapshot fallback (only used if native ScreenCaptureKit & ffmpeg both unavailable)
   useEffect(() => {
@@ -580,7 +601,7 @@ export const LiveView: React.FC<Props> = ({
         ? 'JPEG'
         : !stats.connected
           ? 'Connecting'
-          : `${codecLabel} · ${formatBitrate(stats.txKbps)}`;
+          : `${stats.delivery === 'webrtc' ? 'UDP' : 'WS'} · ${codecLabel} · ${formatBitrate(stats.txKbps)}`;
 
   const speedShortLabel =
     liveConfig.modelSpeed === 'fast'
@@ -703,11 +724,19 @@ export const LiveView: React.FC<Props> = ({
           }}
           className="w-full h-full flex items-center justify-center transition-transform duration-75"
         >
-          {/* Adaptive Hardware H.264 / WS-JPEG Canvas */}
+          <video
+            ref={videoRef}
+            playsInline
+            muted
+            autoPlay
+            className={`max-w-full max-h-full object-contain select-none pointer-events-none ${
+              streaming && stats.delivery === 'webrtc' && hasFirstFrame ? 'block' : 'absolute opacity-0'
+            }`}
+          />
           <canvas
             ref={canvasRef}
             className={`max-w-full max-h-full object-contain select-none pointer-events-none ${
-              transport === 'adaptive' && hasFirstFrame ? 'block' : 'hidden'
+              streaming && stats.delivery === 'ws' && hasFirstFrame ? 'block' : 'hidden'
             }`}
           />
 
@@ -739,7 +768,7 @@ export const LiveView: React.FC<Props> = ({
           )}
 
           {/* Loading State */}
-          {((transport === 'adaptive' && !hasFirstFrame) ||
+          {((streaming && !hasFirstFrame) ||
             (transport === 'snapshot' && !displayFrameUrl)) && (
             <div className="flex flex-col items-center gap-2.5 text-slate-400 px-6 text-center">
               <Loader2 className="w-6 h-6 animate-spin text-emerald-400" />
@@ -925,4 +954,5 @@ export const LiveView: React.FC<Props> = ({
       />
     </div>
   );
-};
+});
+LiveView.displayName = 'LiveView';

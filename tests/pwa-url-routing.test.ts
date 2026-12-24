@@ -116,6 +116,7 @@ describe('PWA URL route parsing and serialization', () => {
       ['/live', '/live'],
       ['/live/win_42', '/live/win_42'],
       ['/live/win_42?mode=desktop&quality=crisp&transport=vnc', '/live/win_42?mode=desktop&quality=crisp&transport=vnc'],
+      ['/live/win_42?transport=ws', '/live/win_42?transport=ws'],
       ['/host', '/host'],
       ['/host/processes', '/host/processes'],
       ['/host/audit', '/host/audit'],

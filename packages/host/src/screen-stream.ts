@@ -1,8 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { WebrtcConfigSchema, type WebrtcConfig } from '@steward/shared';
+import type { RTCIceCandidateInit } from 'werift';
 import type { WebSocket } from 'ws';
 import type { StewardPaths } from './config.js';
+import { WebrtcStreamPeer, type WebrtcRouteKind } from './webrtc-peer.js';
 
 // === STV1 Binary Wire Protocol (24-byte big-endian header) ===
 export const STV1_MAGIC = 0x53545631; // "STV1"
@@ -261,9 +264,9 @@ export interface StreamTierSpec {
 }
 
 export const STREAM_TIERS: readonly StreamTierSpec[] = [
-  { index: 0, id: 'ultra_low', label: 'Ultra Saver', maxDim: 640, fps: 8, bitrate: 240_000, jpegQuality: 0.45 },
-  { index: 1, id: 'low', label: 'Data Saver', maxDim: 854, fps: 12, bitrate: 500_000, jpegQuality: 0.56 },
-  { index: 2, id: 'balanced', label: 'Balanced', maxDim: 1440, fps: 18, bitrate: 1_800_000, jpegQuality: 0.74 },
+  { index: 0, id: 'ultra_low', label: 'Ultra Saver', maxDim: 854, fps: 12, bitrate: 450_000, jpegQuality: 0.54 },
+  { index: 1, id: 'low', label: 'Data Saver', maxDim: 1024, fps: 15, bitrate: 800_000, jpegQuality: 0.62 },
+  { index: 2, id: 'balanced', label: 'Balanced', maxDim: 1440, fps: 20, bitrate: 2_200_000, jpegQuality: 0.76 },
   { index: 3, id: 'crisp', label: 'Crisp HD', maxDim: 1920, fps: 24, bitrate: 4_500_000, jpegQuality: 0.86 },
 ];
 
@@ -275,6 +278,8 @@ export interface AbrTelemetrySample {
   droppedFramesDelta: number;
   decodeQueueSize: number;
   framesDeliveredRecently: boolean;
+  delivery?: 'webrtc' | 'ws';
+  pliDelta?: number;
 }
 
 export interface EffectiveStreamTarget {
@@ -306,11 +311,10 @@ export class AdaptiveBitrateController {
     this.codec = codec;
     if (initialPreference === 'crisp') {
       this.tierIndex = 3;
-    } else if (initialPreference === 'balanced') {
-      this.tierIndex = 2;
-    } else {
-      // Fast-start at Tier 1 (Data Saver) in Auto/Saver mode so first frame appears immediately even on slow cellular
+    } else if (initialPreference === 'saver') {
       this.tierIndex = 1;
+    } else {
+      this.tierIndex = 2;
     }
   }
 
@@ -372,21 +376,16 @@ export class AdaptiveBitrateController {
 
   public getMaxInFlightFrames(): number {
     const fps = this.getCurrentTier().fps;
-    return Math.max(10, Math.ceil(fps * 0.65));
+    // Allow enough outstanding frames to cover a full round trip on slow tunnels.
+    const bdpSeconds = Math.max(0.8, (this.latestRttMs + 200) / 1000);
+    return Math.max(16, Math.ceil(fps * bdpSeconds * 1.5));
   }
 
   public getEffectiveTarget(): EffectiveStreamTarget {
     const tier = STREAM_TIERS[this.tierIndex];
     let maxDim = tier.maxDim;
-    if (this.preference === 'auto') {
-      // In Auto mode, scale resolution with device screen pixels and pinch-zoom so zoomed-in code is crisp
-      // without artificially starving manual quality presets (saver / balanced / crisp).
-      const phoneLongestCss = Math.max(this.viewportW, this.viewportH);
-      const baseDpr = Math.max(2, this.dpr);
-      const effectiveScale = this.zoom >= 1.35 ? Math.min(3.5, baseDpr * 1.25) : Math.min(3, baseDpr);
-      const desiredMaxDim = Math.round(phoneLongestCss * effectiveScale * (this.zoom >= 1.35 ? 1.15 : 0.85));
-      const roundedDesired = Math.max(854, Math.min(1920, Math.round(desiredMaxDim / 64) * 64));
-      maxDim = Math.min(tier.maxDim, roundedDesired);
+    if (this.preference === 'auto' && this.zoom >= 1.35 && maxDim < 1920) {
+      maxDim = Math.min(1920, Math.round((maxDim * Math.min(1.35, 0.85 + this.zoom * 0.22)) / 64) * 64);
     }
     // HEVC achieves equivalent screen-text sharpness at ~25% lower bitrate than H.264
     const bitrate = this.codec === 'hevc' ? Math.round(tier.bitrate * 0.75) : tier.bitrate;
@@ -407,6 +406,13 @@ export class AdaptiveBitrateController {
 
   public getRttMs(): number {
     return this.latestRttMs;
+  }
+
+  public resetPathMetrics(): void {
+    this.baselineRttMs = null;
+    this.latestRttMs = 40;
+    this.cleanIntervals = 0;
+    this.health = 'good';
   }
 
   public getHealth(): 'good' | 'fair' | 'poor' {
@@ -431,24 +437,27 @@ export class AdaptiveBitrateController {
     }
 
     const queueDelayMs = this.baselineRttMs !== null ? Math.max(0, this.latestRttMs - this.baselineRttMs) : 0;
+    const isWebrtc = sample.delivery === 'webrtc';
+    const pliDelta = sample.pliDelta ?? 0;
     const maxBuf = this.getMaxBufferedBytes();
     const severeInFlight = this.getMaxInFlightFrames();
-    const mildInFlight = Math.max(6, Math.ceil(this.getCurrentTier().fps * 0.45));
-    const severeCongestion =
-      sample.droppedFramesDelta >= 2 ||
-      sample.bufferedBytes > maxBuf ||
-      sample.inFlightFrames >= severeInFlight ||
-      sample.decodeQueueSize >= 3 ||
-      this.latestRttMs > 380 ||
-      queueDelayMs > 150;
+    const mildInFlight = Math.max(10, Math.ceil(severeInFlight * 0.72));
 
-    const mildCongestion =
-      sample.droppedFramesDelta >= 1 ||
-      sample.bufferedBytes > maxBuf * 0.6 ||
-      sample.inFlightFrames >= mildInFlight ||
-      sample.decodeQueueSize >= 2 ||
-      this.latestRttMs > 220 ||
-      queueDelayMs > 75;
+    const severeCongestion = isWebrtc
+      ? pliDelta >= 3 || (queueDelayMs > 220 && pliDelta >= 1)
+      : sample.droppedFramesDelta >= 2 ||
+        sample.bufferedBytes > maxBuf ||
+        sample.inFlightFrames >= severeInFlight ||
+        sample.decodeQueueSize >= 4 ||
+        queueDelayMs > 220;
+
+    const mildCongestion = isWebrtc
+      ? pliDelta >= 1 || queueDelayMs > 180
+      : sample.droppedFramesDelta >= 1 ||
+        sample.bufferedBytes > maxBuf * 0.75 ||
+        sample.inFlightFrames >= mildInFlight ||
+        sample.decodeQueueSize >= 3 ||
+        queueDelayMs > 120;
 
     if (severeCongestion) {
       this.health = 'poor';
@@ -478,7 +487,6 @@ export class AdaptiveBitrateController {
       return false;
     }
 
-    // Additive increase: ramp up when streaming cleanly with zero congestion
     if (!sample.framesDeliveredRecently) {
       return false;
     }
@@ -487,14 +495,10 @@ export class AdaptiveBitrateController {
     const maxAllowed = this.getMaxAllowedTier();
     if (
       this.tierIndex < maxAllowed &&
-      this.cleanIntervals >= 4 &&
-      sample.nowMs - this.lastUpgradeAtMs >= 4500 &&
-      sample.nowMs - this.lastDowngradeAtMs >= 5000
+      this.cleanIntervals >= 3 &&
+      sample.nowMs - this.lastUpgradeAtMs >= 3000 &&
+      sample.nowMs - this.lastDowngradeAtMs >= 4000
     ) {
-      // Only jump to Tier 3 (Crisp HD) automatically when zoomed in or on clean low-RTT links
-      if (this.tierIndex === 2 && this.zoom < 1.35 && this.latestRttMs > 90) {
-        return false;
-      }
       this.tierIndex += 1;
       this.cleanIntervals = 0;
       this.lastUpgradeAtMs = sample.nowMs;
@@ -509,6 +513,7 @@ export class AdaptiveBitrateController {
 
 export interface CaptureBackendConfig {
   format: 'hevc' | 'h264' | 'jpeg';
+  h264Profile?: 'main' | 'baseline';
   windowId?: string;
   maxDim: number;
   fps: number;
@@ -567,6 +572,9 @@ function createMacNativeBackend(binPath: string, initial: CaptureBackendConfig):
     '--jpeg-quality',
     String(initial.jpegQuality),
   ];
+  if (initial.h264Profile) {
+    args.push('--h264-profile', initial.h264Profile);
+  }
   if (initial.windowId) {
     args.push('--window-id', initial.windowId);
   }
@@ -919,8 +927,20 @@ function createFfmpegBackend(initial: CaptureBackendConfig): CaptureBackend {
 // === Client Control Messages ===
 
 interface ClientStreamMessage {
-  type: 'hello' | 'feedback' | 'target' | 'quality' | 'pli' | 'pause' | 'resume' | 'pong';
+  type:
+    | 'hello'
+    | 'feedback'
+    | 'target'
+    | 'quality'
+    | 'pli'
+    | 'pause'
+    | 'resume'
+    | 'pong'
+    | 'webrtc_answer'
+    | 'webrtc_ice'
+    | 'webrtc_fallback';
   codecs?: string[];
+  preferWebrtc?: boolean;
   windowId?: string | null;
   viewportW?: number;
   viewportH?: number;
@@ -931,6 +951,14 @@ interface ClientStreamMessage {
   decodeQueueSize?: number;
   rttMs?: number;
   t?: number;
+  sdp?: string;
+  candidate?: RTCIceCandidateInit | null;
+  reason?: string;
+}
+
+export interface ScreenStreamManagerOptions {
+  getWebrtcConfig?: () => WebrtcConfig;
+  includeLoopbackCandidate?: boolean;
 }
 
 // === ScreenStreamManager ===
@@ -938,11 +966,19 @@ interface ClientStreamMessage {
 export class ScreenStreamManager {
   private readonly paths: StewardPaths;
   private readonly customFactory?: CaptureBackendFactory;
+  private readonly getWebrtcConfig?: () => WebrtcConfig;
+  private readonly includeLoopbackCandidate: boolean;
   private readonly activeSessions = new Set<{ ws: WebSocket; cleanup: () => void }>();
 
-  constructor(paths: StewardPaths, customFactory?: CaptureBackendFactory) {
+  constructor(
+    paths: StewardPaths,
+    customFactory?: CaptureBackendFactory,
+    options?: ScreenStreamManagerOptions,
+  ) {
     this.paths = paths;
     this.customFactory = customFactory;
+    this.getWebrtcConfig = options?.getWebrtcConfig;
+    this.includeLoopbackCandidate = options?.includeLoopbackCandidate !== false;
   }
 
   public getActiveViewerCount(): number {
@@ -955,6 +991,10 @@ export class ScreenStreamManager {
     rawSock?.setNoDelay?.(true);
 
     let backend: CaptureBackend | null = null;
+    let webrtcPeer: WebrtcStreamPeer | null = null;
+    let webrtcFallbackTimer: NodeJS.Timeout | null = null;
+    let delivery: 'webrtc' | 'ws' = 'ws';
+    let routeKind: WebrtcRouteKind | 'proxy' = 'proxy';
     let abr = new AdaptiveBitrateController('auto');
     let closed = false;
     let format: 'hevc' | 'h264' | 'jpeg' = 'h264';
@@ -968,10 +1008,27 @@ export class ScreenStreamManager {
     let awaitingRecoveryKeyframe = false;
     let lastKeyframeReqAt = 0;
     let lastConfigPacket: Stv1Packet | null = null;
+    let lastKeyframePacket: Stv1Packet | null = null;
     let clientDecodeQueue = 0;
     let pingTimer: NodeJS.Timeout | null = null;
     let abrTimer: NodeJS.Timeout | null = null;
     let paused = false;
+
+    const clearWebrtcTimer = () => {
+      if (webrtcFallbackTimer) {
+        clearTimeout(webrtcFallbackTimer);
+        webrtcFallbackTimer = null;
+      }
+    };
+
+    const closeWebrtcPeer = () => {
+      clearWebrtcTimer();
+      if (webrtcPeer) {
+        const peer = webrtcPeer;
+        webrtcPeer = null;
+        void peer.close();
+      }
+    };
 
     const sendJson = (obj: Record<string, unknown>) => {
       if (closed || ws.readyState !== ws.OPEN) return;
@@ -979,6 +1036,37 @@ export class ScreenStreamManager {
         ws.send(JSON.stringify(obj));
       } catch {
         // ignore
+      }
+    };
+
+    const switchToWebSocketFallback = (reason: string) => {
+      closeWebrtcPeer();
+      if (closed || delivery === 'ws') return;
+      delivery = 'ws';
+      routeKind = 'proxy';
+      // The tunnel's baseline RTT and frame acknowledgments start on this path.
+      abr.resetPathMetrics();
+      lastSentSeq = 0;
+      lastAckSeq = 0;
+      awaitingRecoveryKeyframe = !lastKeyframePacket;
+      sendJson({
+        type: 'webrtc_state',
+        state: 'failed',
+        reason,
+        delivery: 'ws',
+        routeKind: 'proxy',
+      });
+      if (!paused && ws.readyState === ws.OPEN) {
+        if (lastConfigPacket) {
+          ws.send(lastConfigPacket.raw, { binary: true });
+        }
+        if (lastKeyframePacket) {
+          bytesSentWindow += lastKeyframePacket.raw.length;
+          framesSentWindow += 1;
+          hasDeliveredAnyFrame = true;
+          ws.send(lastKeyframePacket.raw, { binary: true });
+        }
+        backend?.requestKeyframe();
       }
     };
 
@@ -991,6 +1079,7 @@ export class ScreenStreamManager {
         if (abrTimer) clearInterval(abrTimer);
         pingTimer = null;
         abrTimer = null;
+        closeWebrtcPeer();
         if (backend) {
           backend.stop();
           backend = null;
@@ -1008,20 +1097,40 @@ export class ScreenStreamManager {
     this.activeSessions.add(sessionRecord);
 
     const startBackend = (hello: ClientStreamMessage) => {
+      closeWebrtcPeer();
       if (backend) {
         backend.stop();
         backend = null;
       }
+      lastConfigPacket = null;
+      lastKeyframePacket = null;
 
+      const webrtcCfg = this.getWebrtcConfig?.() ?? WebrtcConfigSchema.parse({});
       const nativeBin = resolveNativeStreamBinary(this.paths);
       const clientCodecs = Array.isArray(hello.codecs) ? hello.codecs : [];
+      const useWebrtc = Boolean(
+        hello.preferWebrtc &&
+          webrtcCfg.enabled !== false &&
+          clientCodecs.includes('h264'),
+      );
+
       const canUseNativeHevc = Boolean(nativeBin && !this.customFactory) || clientCodecs[0] === 'hevc';
-      if (canUseNativeHevc && clientCodecs.includes('hevc') && (Boolean(nativeBin) || Boolean(this.customFactory))) {
+      if (useWebrtc) {
+        format = 'h264';
+        delivery = 'webrtc';
+        routeKind = 'p2p';
+      } else if (canUseNativeHevc && clientCodecs.includes('hevc') && (Boolean(nativeBin) || Boolean(this.customFactory))) {
         format = 'hevc';
+        delivery = 'ws';
+        routeKind = 'proxy';
       } else if (clientCodecs.includes('h264')) {
         format = 'h264';
+        delivery = 'ws';
+        routeKind = 'proxy';
       } else {
         format = 'jpeg';
+        delivery = 'ws';
+        routeKind = 'proxy';
       }
 
       const pref: QualityPreference =
@@ -1032,6 +1141,7 @@ export class ScreenStreamManager {
       const target = abr.getEffectiveTarget();
       const cfg: CaptureBackendConfig = {
         format,
+        h264Profile: 'main',
         windowId: hello.windowId || undefined,
         maxDim: target.maxDim,
         fps: target.fps,
@@ -1058,6 +1168,8 @@ export class ScreenStreamManager {
       sendJson({
         type: 'ready',
         format,
+        delivery,
+        routeKind,
         backend: backend.kind,
         tier: target.tier.id,
         tierLabel: target.tier.label,
@@ -1065,6 +1177,79 @@ export class ScreenStreamManager {
         fps: target.fps,
         bitrateKbps: Math.round(target.bitrate / 1000),
       });
+
+      if (useWebrtc) {
+        try {
+          const peer = new WebrtcStreamPeer({
+            webrtcConfig: webrtcCfg,
+            includeLoopbackCandidate: this.includeLoopbackCandidate,
+            onIceCandidate: (candidate) => {
+              if (webrtcPeer === peer && !closed) {
+                sendJson({ type: 'webrtc_ice', candidate });
+              }
+            },
+            onKeyframeRequest: () => {
+              if (webrtcPeer === peer && !closed && !paused) {
+                lastKeyframeReqAt = Date.now();
+                backend?.requestKeyframe();
+              }
+            },
+            onStateChange: (state, detectedRoute) => {
+              if (webrtcPeer !== peer || closed) return;
+              if (state === 'connected') {
+                clearWebrtcTimer();
+                routeKind = detectedRoute ?? 'p2p';
+                sendJson({
+                  type: 'webrtc_state',
+                  state: 'connected',
+                  delivery: 'webrtc',
+                  routeKind,
+                });
+                if (peer.getNegotiatedProfile() === 'baseline') {
+                  // A cached Main IDR cannot initialize a Baseline-only decoder.
+                  lastKeyframePacket = null;
+                  backend?.reconfigure({ h264Profile: 'baseline' });
+                }
+                if (lastConfigPacket) {
+                  peer.updateAvcC(lastConfigPacket.payload);
+                }
+                // A static desktop may produce no new frames while ICE connects.
+                if (!paused && lastKeyframePacket) {
+                  const sent = peer.sendFrame(lastKeyframePacket.payload, true, lastKeyframePacket.tsMs);
+                  if (sent > 0) {
+                    lastSentSeq = lastKeyframePacket.seq;
+                    bytesSentWindow += sent;
+                    framesSentWindow += 1;
+                    hasDeliveredAnyFrame = true;
+                  }
+                }
+                if (!paused) {
+                  lastKeyframeReqAt = Date.now();
+                  backend?.requestKeyframe();
+                }
+              } else if (state === 'failed' || state === 'closed') {
+                switchToWebSocketFallback('ice_failed');
+              }
+            },
+          });
+          webrtcPeer = peer;
+          const fallbackTimeoutMs = webrtcCfg.iceFallbackTimeoutMs;
+          webrtcFallbackTimer = setTimeout(() => {
+            if (webrtcPeer === peer && peer.getState() !== 'connected') {
+              switchToWebSocketFallback('ice_timeout');
+            }
+          }, fallbackTimeoutMs);
+          webrtcFallbackTimer.unref?.();
+          void peer.createOffer().then(({ sdp, iceServers }) => {
+            if (closed || webrtcPeer !== peer) return;
+            sendJson({ type: 'webrtc_offer', sdp, iceServers, fallbackTimeoutMs });
+          }).catch(() => {
+            if (webrtcPeer === peer) switchToWebSocketFallback('offer_error');
+          });
+        } catch {
+          switchToWebSocketFallback('peer_error');
+        }
+      }
 
       backend.onStatus((info) => {
         sendJson({ type: 'status', ...info });
@@ -1080,11 +1265,28 @@ export class ScreenStreamManager {
         const isConfig = (pkt.flags & STV1_FLAG_CONFIG) !== 0;
         const isKeyframe = (pkt.flags & STV1_FLAG_KEYFRAME) !== 0;
 
-        // Always remember latest avcC config packet so we can pair it with recovery keyframes
         if (isConfig) {
           lastConfigPacket = pkt;
+          lastKeyframePacket = null;
+          if (delivery === 'webrtc') {
+            webrtcPeer?.updateAvcC(pkt.payload);
+            return;
+          }
           if (!awaitingRecoveryKeyframe && ws.bufferedAmount < abr.getMaxBufferedBytes() * 2) {
             ws.send(pkt.raw, { binary: true });
+          }
+          return;
+        }
+
+        if (delivery === 'webrtc') {
+          // Only replay a cached IDR if it still represents the current screen.
+          lastKeyframePacket = isKeyframe ? pkt : null;
+          const sent = webrtcPeer?.sendFrame(pkt.payload, isKeyframe, pkt.tsMs) ?? 0;
+          if (sent > 0) {
+            lastSentSeq = pkt.seq;
+            bytesSentWindow += sent;
+            framesSentWindow += 1;
+            hasDeliveredAnyFrame = true;
           }
           return;
         }
@@ -1095,10 +1297,11 @@ export class ScreenStreamManager {
           lastSentSeq = 0;
           lastAckSeq = 0;
         }
+        // Exclude frames captured before WebSocket delivery from the congestion window.
+        if (lastSentSeq === 0) lastAckSeq = Math.max(0, pkt.seq - 1);
         const inFlight = Math.max(0, lastSentSeq - lastAckSeq);
 
-        // Zero-Bufferbloat Frame Shedding:
-        // Never allow stale frames to accumulate in the TCP send buffer on slow networks!
+        // Discard dependent frames until the socket drains and a fresh keyframe arrives.
         if (!isKeyframe) {
           if (awaitingRecoveryKeyframe) {
             droppedFramesWindow += 1;
@@ -1149,17 +1352,22 @@ export class ScreenStreamManager {
     abrTimer = setInterval(() => {
       if (closed || !backend || paused) return;
       const nowMs = Date.now();
-      const inFlight = Math.max(0, lastSentSeq - lastAckSeq);
-      // Treat an idle-but-connected healthy screen (static desktop skipping redundant frames) as ready to
-      // ramp up in Auto mode so users don't get stuck on the initial fast-start Data Saver frame forever.
-      const healthyIdle = hasDeliveredAnyFrame && ws.bufferedAmount === 0 && inFlight === 0 && abr.getRttMs() <= 150;
+      const inFlight = delivery === 'webrtc' ? 0 : Math.max(0, lastSentSeq - lastAckSeq);
+      const pliDelta = delivery === 'webrtc' ? (webrtcPeer?.consumePliDelta() ?? 0) : 0;
+      const webrtcReady = delivery === 'webrtc' && webrtcPeer?.getState() === 'connected';
+      // A static screen can be healthy even when capture emits no frames.
+      const healthyIdle =
+        hasDeliveredAnyFrame &&
+        (webrtcReady || (ws.bufferedAmount === 0 && inFlight === 0));
       const changed = abr.evaluate({
         nowMs,
-        bufferedBytes: ws.bufferedAmount,
+        bufferedBytes: delivery === 'webrtc' ? 0 : ws.bufferedAmount,
         inFlightFrames: inFlight,
         droppedFramesDelta: droppedFramesWindow,
         decodeQueueSize: clientDecodeQueue,
         framesDeliveredRecently: framesSentWindow > 0 || healthyIdle,
+        delivery,
+        pliDelta,
       });
 
       const target = abr.getEffectiveTarget();
@@ -1174,8 +1382,13 @@ export class ScreenStreamManager {
         });
       }
 
-      // If we were waiting for a recovery keyframe and the buffer is now clear, force one immediately!
-      if (awaitingRecoveryKeyframe && ws.bufferedAmount < abr.getMaxBufferedBytes() * 0.45 && nowMs - lastKeyframeReqAt > 400) {
+      // A static screen may never trigger recovery in the packet handler.
+      if (
+        delivery === 'ws' &&
+        awaitingRecoveryKeyframe &&
+        ws.bufferedAmount < abr.getMaxBufferedBytes() * 0.45 &&
+        nowMs - lastKeyframeReqAt > 400
+      ) {
         lastKeyframeReqAt = nowMs;
         backend.requestKeyframe();
       }
@@ -1183,6 +1396,8 @@ export class ScreenStreamManager {
       const txKbps = Math.round((bytesSentWindow * 8) / 1000);
       sendJson({
         type: 'stats',
+        delivery,
+        routeKind,
         tier: target.tier.id,
         tierLabel: target.tier.label,
         health: target.health,
@@ -1220,7 +1435,8 @@ export class ScreenStreamManager {
           break;
 
         case 'pong':
-          if (typeof msg.t === 'number') {
+          // Use the media path RTT for WebRTC, since signaling may traverse a tunnel.
+          if (typeof msg.t === 'number' && delivery === 'ws') {
             const rtt = Math.max(1, Date.now() - msg.t);
             const changed = abr.evaluate({
               nowMs: Date.now(),
@@ -1230,6 +1446,7 @@ export class ScreenStreamManager {
               droppedFramesDelta: 0,
               decodeQueueSize: clientDecodeQueue,
               framesDeliveredRecently: false,
+              delivery,
             });
             if (changed && backend) {
               const target = abr.getEffectiveTarget();
@@ -1250,6 +1467,18 @@ export class ScreenStreamManager {
           }
           if (typeof msg.decodeQueueSize === 'number') {
             clientDecodeQueue = msg.decodeQueueSize;
+          }
+          if (typeof msg.rttMs === 'number' && Number.isFinite(msg.rttMs) && msg.rttMs > 0) {
+            abr.evaluate({
+              nowMs: Date.now(),
+              rttMs: msg.rttMs,
+              bufferedBytes: 0,
+              inFlightFrames: 0,
+              droppedFramesDelta: 0,
+              decodeQueueSize: clientDecodeQueue,
+              framesDeliveredRecently: false,
+              delivery,
+            });
           }
           let needReconfig = false;
           if (
@@ -1276,9 +1505,31 @@ export class ScreenStreamManager {
           break;
         }
 
+        case 'webrtc_answer':
+          if (webrtcPeer && typeof msg.sdp === 'string' && msg.sdp.trim()) {
+            const peer = webrtcPeer;
+            void peer.applyAnswer(msg.sdp).catch(() => {
+              if (webrtcPeer === peer) {
+                switchToWebSocketFallback('answer_error');
+              }
+            });
+          }
+          break;
+
+        case 'webrtc_ice':
+          if (webrtcPeer) {
+            void webrtcPeer.addIceCandidate(msg.candidate);
+          }
+          break;
+
+        case 'webrtc_fallback':
+          switchToWebSocketFallback(typeof msg.reason === 'string' && msg.reason ? msg.reason : 'client_fallback');
+          break;
+
         case 'target':
           if (backend) {
             awaitingRecoveryKeyframe = false;
+            lastKeyframePacket = null;
             lastSentSeq = 0;
             lastAckSeq = 0;
             backend.setTarget(msg.windowId || undefined);
@@ -1301,6 +1552,8 @@ export class ScreenStreamManager {
             }
             sendJson({
               type: 'stats',
+              delivery,
+              routeKind,
               tier: target.tier.id,
               tierLabel: target.tier.label,
               health: target.health,
