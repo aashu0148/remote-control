@@ -125,7 +125,7 @@ const STARTER_PROMPTS = [
   },
 ];
 
-export const GeneralChat: React.FC<Props> = ({
+export const GeneralChat: React.FC<Props> = React.memo(({
   messages,
   chatLoaded,
   showStarters,
@@ -268,13 +268,16 @@ export const GeneralChat: React.FC<Props> = ({
     }
   }, [messages, awaitingReplySince]);
 
+  const onSyncChatRef = useRef(onSyncChat);
+  onSyncChatRef.current = onSyncChat;
+
   useEffect(() => {
     if (awaitingReplySince === null) return;
     const timer = window.setTimeout(() => {
       void api
         .getChat('general')
         .then((res) => {
-          onSyncChat(res.messages, res.activeRun ?? null, res.queue);
+          onSyncChatRef.current(res.messages, res.activeRun ?? null, res.queue);
           if (!res.activeRun) {
             setAwaitingReplySince(null);
             setPendingUserText(null);
@@ -284,7 +287,7 @@ export const GeneralChat: React.FC<Props> = ({
         .catch(() => undefined);
     }, 3500);
     return () => window.clearTimeout(timer);
-  }, [awaitingReplySince, onSyncChat]);
+  }, [awaitingReplySince]);
 
   useEffect(() => {
     if (connected || (!isRunning && awaitingReplySince === null)) return;
@@ -292,7 +295,7 @@ export const GeneralChat: React.FC<Props> = ({
       void api
         .getChat('general')
         .then((res) => {
-          onSyncChat(res.messages, res.activeRun ?? null, res.queue);
+          onSyncChatRef.current(res.messages, res.activeRun ?? null, res.queue);
           if (!res.activeRun) {
             setAwaitingReplySince(null);
             setPendingUserText(null);
@@ -302,7 +305,7 @@ export const GeneralChat: React.FC<Props> = ({
         .catch(() => undefined);
     }, 2000);
     return () => window.clearInterval(id);
-  }, [connected, isRunning, awaitingReplySince, onSyncChat]);
+  }, [connected, isRunning, awaitingReplySince]);
 
   useEffect(() => {
     if (!isRunning) setStopping(false);
@@ -1224,4 +1227,5 @@ export const GeneralChat: React.FC<Props> = ({
       </BottomSheet>
     </div>
   );
-};
+});
+GeneralChat.displayName = 'GeneralChat';

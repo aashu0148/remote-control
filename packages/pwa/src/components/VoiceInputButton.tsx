@@ -224,6 +224,10 @@ export function useVoiceInput({
   const finishedRef = useRef(false);
   const wsFailedRef = useRef(false);
   const stopRecordingRef = useRef<() => void>(() => undefined);
+  const onTranscriptRef = useRef(onTranscript);
+  onTranscriptRef.current = onTranscript;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
   const onPartialRef = useRef(onPartialTranscript);
   onPartialRef.current = onPartialTranscript;
   const autoFinishRef = useRef(autoFinishOnSilence);
@@ -351,23 +355,23 @@ export function useVoiceInput({
       const res = await api.transcribeAudio(wavBlob, 'audio/wav');
       const text = res.text.trim();
       if (text) {
-        onTranscript(text);
+        onTranscriptRef.current(text);
       } else {
-        onError?.('No speech detected. Try speaking a bit closer to the mic.');
+        onErrorRef.current?.('No speech detected. Try speaking a bit closer to the mic.');
       }
     } catch (err) {
-      onError?.(err instanceof Error ? err.message : 'Transcription failed');
+      onErrorRef.current?.(err instanceof Error ? err.message : 'Transcription failed');
     } finally {
       setState('idle');
       setElapsedSec(0);
       setPartialText('');
     }
-  }, [onError, onTranscript]);
+  }, []);
 
   const startRecording = useCallback(async () => {
     if (!enabled || state !== 'idle') return;
     if (!navigator.mediaDevices?.getUserMedia) {
-      onError?.('Voice recording requires HTTPS and microphone support in your mobile browser.');
+      onErrorRef.current?.('Voice recording requires HTTPS and microphone support in your mobile browser.');
       return;
     }
 
@@ -375,7 +379,7 @@ export function useVoiceInput({
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) {
-      onError?.('This mobile browser does not support Web Audio microphone capture.');
+      onErrorRef.current?.('This mobile browser does not support Web Audio microphone capture.');
       return;
     }
 
@@ -435,9 +439,9 @@ export function useVoiceInput({
           setElapsedSec(0);
           setPartialText('');
           if (finalText) {
-            onTranscript(finalText);
+            onTranscriptRef.current(finalText);
           } else {
-            onError?.('No speech detected. Try speaking a bit closer to the mic.');
+            onErrorRef.current?.('No speech detected. Try speaking a bit closer to the mic.');
           }
         } else if (msg.type === 'error') {
           wsFailedRef.current = true;
@@ -446,7 +450,7 @@ export function useVoiceInput({
             void fallbackTranscribeHttp();
           } else {
             resetAll();
-            onError?.(msg.error || 'Voice streaming failed');
+            onErrorRef.current?.(msg.error || 'Voice streaming failed');
           }
         }
       } catch {
@@ -613,12 +617,12 @@ export function useVoiceInput({
       resetAll();
       const msg = err instanceof Error ? err.message : String(err);
       if (/permission|denied|notallowed/i.test(msg)) {
-        onError?.('Microphone permission denied. Allow mic access in your browser settings.');
+        onErrorRef.current?.('Microphone permission denied. Allow mic access in your browser settings.');
       } else {
-        onError?.(msg || 'Could not start microphone recording.');
+        onErrorRef.current?.(msg || 'Could not start microphone recording.');
       }
     }
-  }, [closeSocket, enabled, fallbackTranscribeHttp, onError, onTranscript, resetAll, sendPcmBytes, state]);
+  }, [closeSocket, enabled, fallbackTranscribeHttp, resetAll, sendPcmBytes, state]);
 
   const stopRecording = useCallback(() => {
     if (finishedRef.current || state !== 'recording') return;

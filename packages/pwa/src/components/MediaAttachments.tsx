@@ -45,6 +45,8 @@ export function useMediaAttachments(onError?: (msg: string) => void) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const itemsRef = useRef<PendingMediaItem[]>([]);
   itemsRef.current = items;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   useEffect(() => {
     return () => {
@@ -80,7 +82,7 @@ export function useMediaAttachments(onError?: (msg: string) => void) {
 
       const available = MAX_ATTACHMENTS_PER_MESSAGE - itemsRef.current.length;
       if (available <= 0) {
-        onError?.(`You can attach up to ${MAX_ATTACHMENTS_PER_MESSAGE} files per message.`);
+        onErrorRef.current?.(`You can attach up to ${MAX_ATTACHMENTS_PER_MESSAGE} files per message.`);
         return;
       }
 
@@ -88,7 +90,7 @@ export function useMediaAttachments(onError?: (msg: string) => void) {
       for (const file of list.slice(0, available)) {
         if (file.size === 0) continue;
         if (file.size > MAX_FILE_BYTES) {
-          onError?.(`"${file.name}" is larger than 25 MB.`);
+          onErrorRef.current?.(`"${file.name}" is larger than 25 MB.`);
           continue;
         }
         const localId = `pending_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -107,7 +109,7 @@ export function useMediaAttachments(onError?: (msg: string) => void) {
         void uploadOne(item.localId, item.file);
       }
     },
-    [onError, uploadOne],
+    [uploadOne],
   );
 
   const removeItem = useCallback((localId: string) => {

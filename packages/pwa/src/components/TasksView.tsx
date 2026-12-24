@@ -403,7 +403,7 @@ const DoneTaskRow = React.memo<{
   </button>
 ));
 
-export const TasksView: React.FC<Props> = ({
+export const TasksView: React.FC<Props> = React.memo(({
   tasks,
   schedules,
   windows,
@@ -745,6 +745,20 @@ export const TasksView: React.FC<Props> = ({
     }
   }, [onTaskUpdated, onNotify]);
 
+  const handleCompleteStaleTaskVoid = useCallback(
+    (task: AgentTask) => {
+      void handleCompleteStaleTask(task);
+    },
+    [handleCompleteStaleTask],
+  );
+
+  const handleResumeStaleTaskVoid = useCallback(
+    (task: AgentTask) => {
+      void handleResumeStaleTask(task);
+    },
+    [handleResumeStaleTask],
+  );
+
   const handleRequestDeleteTask = useCallback((task: AgentTask) => {
     router.openSheet({ kind: 'delete-task', taskId: task.id });
   }, [router]);
@@ -986,8 +1000,8 @@ export const TasksView: React.FC<Props> = ({
                     task={t}
                     busy={busyId === t.id}
                     onSelect={onSelectTask}
-                    onComplete={(task) => void handleCompleteStaleTask(task)}
-                    onResume={(task) => void handleResumeStaleTask(task)}
+                    onComplete={handleCompleteStaleTaskVoid}
+                    onResume={handleResumeStaleTaskVoid}
                     onDelete={handleRequestDeleteTask}
                   />
                 ))}
@@ -1449,4 +1463,5 @@ export const TasksView: React.FC<Props> = ({
       />
     </div>
   );
-};
+});
+TasksView.displayName = 'TasksView';

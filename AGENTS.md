@@ -31,3 +31,25 @@ Every design decision, component, stylesheet, interaction, and layout in `packag
    - Use slide-up **bottom sheets** (with backdrop dismiss and drag handle) instead of centered desktop modals or ugly native `<select>` pickers when selecting windows/options.
    - Make all screenshots tappable into a full-screen zoomable lightbox so small desktop text is readable on a phone screen.
    - Surface clear loading skeletons, offline/paused recovery actions, and visible toast feedback near the top of the viewport.
+
+## 2. Strict Rule: Render Stability & UI State Preservation (`packages/pwa`)
+
+The Steward PWA receives continuous background updates (WebSocket `health`, `latency`, `windows`, `tasks`, `keep_awake`, `chat_progress`, and 10s `control` syncs). Background updates MUST NEVER reset interactive user state (pinch-zoom/pan, open form edits, scroll position, active timers, or recording/voice state) or trigger unnecessary subtree re-renders.
+
+Every change to `packages/pwa` MUST obey these non-negotiable constraints:
+
+1. **Never Put Unstable Callbacks or Full Server Objects in State-Resetting `useEffect` Dependencies**:
+   - Never include callback props (`onClose`, `onSyncChat`, `onRefreshAudit`, `onError`, `onTranscript`, etc.) in `useEffect` dependency arrays that reset UI state, restart timers/intervals, re-fetch data, or re-bind global listeners. Store callbacks in a ref (`const onCloseRef = useRef(onClose); onCloseRef.current = onClose;`) and keep effect deps strictly minimal.
+   - Never depend on full server objects (`task`, `windowEntry`, `targetWindow`, `screenBounds`, `control`) in effects that reset zoom/pan or seed form inputs. Key those effects ONLY on primitive identifiers or open-state transitions (e.g., `[src]`, `[transport, mode, activeWindowId]`, `[showEditSheet, task.id]`), reading latest object fields through a ref.
+
+2. **Reconcile All Polling & WebSocket Payloads Structurally**:
+   - Never call `setState(incomingPayload)` blindly on periodic polls or WebSocket broadcasts (`control`, `windows`, `tasks`, `confirmations`, `schedules`, `overlays`, `keepAwake`, `tunnelLatency`, `stt`, `liveConfig`, `chat_queue`, `windowOutput`, `streamStats`).
+   - Always pass incoming payloads through structural reconcilers (`packages/pwa/src/stateSync.ts`, `taskSync.ts`, `controlSync.ts`) that return the exact `prev` reference (`===`) when nothing meaningfully changed, and preserve `===` identity on unchanged items inside arrays.
+
+3. **Keep Props to Views, Overlays, and `React.memo` Components Referentially Stable**:
+   - Wrap top-level views, overlays (`ImageLightbox`), and list row components in `React.memo`.
+   - Never pass inline arrow functions (`() => ...`), inline fallback arrays (`?? []`), or inline object literals (`{{ ... }}`) as props from `App.tsx` or list parents to memoized children or overlays. Use `useCallback`, `useMemo`, and module-level empty constants (`EMPTY_MESSAGES`, `EMPTY_QUEUE`, `REMARK_PLUGINS`, `MARKDOWN_COMPONENTS`).
+
+4. **Protect Active User Edits & Gestures**:
+   - Form sheets/drilldowns (e.g., Edit Task, Host Settings) MUST seed their local inputs once on open (or entity ID switch) and never overwrite in-progress user edits when background WS updates arrive.
+   - Interactive media/canvas views (`ImageLightbox`, `LiveView`) MUST preserve user pinch-zoom and pan across all background host updates, resetting only when the target image URL or stream target ID explicitly changes.

@@ -60,7 +60,7 @@ interface NormalizedMark {
  * boxes, circles, pointers, callouts, and cursor pulses stay locked to the right
  * UI control on 375px–430px portrait phone screens.
  */
-export const LiveOverlayLayer: React.FC<LiveOverlayLayerProps> = ({
+export const LiveOverlayLayer: React.FC<LiveOverlayLayerProps> = React.memo(({
   annotations,
   mode,
   targetWindow,
@@ -78,7 +78,9 @@ export const LiveOverlayLayer: React.FC<LiveOverlayLayerProps> = ({
     const measure = () => {
       const rect = el.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
-        setBoxSize({ w: rect.width, h: rect.height });
+        setBoxSize((prev) =>
+          prev.w === rect.width && prev.h === rect.height ? prev : { w: rect.width, h: rect.height },
+        );
       }
     };
     measure();
@@ -91,12 +93,22 @@ export const LiveOverlayLayer: React.FC<LiveOverlayLayerProps> = ({
     return () => window.removeEventListener('resize', measure);
   }, []);
 
-  // Locally prune expired annotations between WebSocket updates
+  // Schedule a single timer for the nearest expiring annotation instead of polling every 500ms.
   useEffect(() => {
     if (annotations.length === 0) return;
-    const id = window.setInterval(() => setNowMs(Date.now()), 500);
-    return () => window.clearInterval(id);
-  }, [annotations.length]);
+    const now = Date.now();
+    let nextExpiry = Infinity;
+    for (const a of annotations) {
+      const exp = Date.parse(a.expiresAt);
+      if (Number.isFinite(exp) && exp > now && exp < nextExpiry) {
+        nextExpiry = exp;
+      }
+    }
+    if (!Number.isFinite(nextExpiry)) return;
+    const delay = Math.max(50, nextExpiry - now + 20);
+    const id = window.setTimeout(() => setNowMs(Date.now()), delay);
+    return () => window.clearTimeout(id);
+  }, [annotations, nowMs]);
 
   const liveAnnotations = useMemo(
     () =>
@@ -240,7 +252,8 @@ export const LiveOverlayLayer: React.FC<LiveOverlayLayerProps> = ({
       </div>
     </div>
   );
-};
+});
+LiveOverlayLayer.displayName = 'LiveOverlayLayer';
 
 interface ClearOverlaysPillProps {
   annotations: OverlayAnnotation[];

@@ -166,7 +166,7 @@ function formatCadence(task: AgentTask): string {
   return 'Scheduled';
 }
 
-export const TaskDetailView: React.FC<Props> = ({
+export const TaskDetailView: React.FC<Props> = React.memo(({
   task,
   allTasks,
   windows,
@@ -309,13 +309,19 @@ export const TaskDetailView: React.FC<Props> = ({
     }
   }, [messages, awaitingReplySince]);
 
+  const onSyncChatRef = useRef(onSyncChat);
+  onSyncChatRef.current = onSyncChat;
+  const taskRef = useRef(task);
+  taskRef.current = task;
+  const seededEditTaskIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (awaitingReplySince === null) return;
     const timer = window.setTimeout(() => {
       void api
         .getChat(channel)
         .then((res) => {
-          onSyncChat(res.messages, res.activeRun ?? null, res.queue);
+          onSyncChatRef.current(res.messages, res.activeRun ?? null, res.queue);
           if (!res.activeRun) {
             setAwaitingReplySince(null);
             setPendingUserText(null);
@@ -325,7 +331,7 @@ export const TaskDetailView: React.FC<Props> = ({
         .catch(() => undefined);
     }, 3500);
     return () => window.clearTimeout(timer);
-  }, [awaitingReplySince, channel, onSyncChat]);
+  }, [awaitingReplySince, channel]);
 
   useEffect(() => {
     if (connected || (!isRunning && awaitingReplySince === null)) return;
@@ -333,7 +339,7 @@ export const TaskDetailView: React.FC<Props> = ({
       void api
         .getChat(channel)
         .then((res) => {
-          onSyncChat(res.messages, res.activeRun ?? null, res.queue);
+          onSyncChatRef.current(res.messages, res.activeRun ?? null, res.queue);
           if (!res.activeRun) {
             setAwaitingReplySince(null);
             setPendingUserText(null);
@@ -343,7 +349,7 @@ export const TaskDetailView: React.FC<Props> = ({
         .catch(() => undefined);
     }, 2000);
     return () => window.clearInterval(id);
-  }, [connected, isRunning, awaitingReplySince, channel, onSyncChat]);
+  }, [connected, isRunning, awaitingReplySince, channel]);
 
   useEffect(() => {
     if (!isRunning) setStopping(false);
@@ -385,18 +391,25 @@ export const TaskDetailView: React.FC<Props> = ({
     }
   }, [chatLoaded, traceSheetId, liveInspectedItem, router]);
 
+  // Live task updates must preserve unsaved edits.
   useEffect(() => {
-    if (!showEditSheet) return;
-    setEditTitle(task.title);
-    setEditObjective(task.objective);
-    setEditInstructions(task.instructions);
-    setEditCriteriaText(task.acceptanceCriteria.join('\n'));
-    setEditPriority(task.priority);
-    setEditWindowId(task.windowId ?? '');
-    setEditSchedMode(task.schedule.mode === 'cron' ? 'cron' : 'interval');
-    setEditIntervalMin(task.schedule.intervalMinutes ?? 10);
-    setEditCron(task.schedule.cron ?? '*/15 * * * *');
-  }, [showEditSheet, task]);
+    if (!showEditSheet) {
+      seededEditTaskIdRef.current = null;
+      return;
+    }
+    if (seededEditTaskIdRef.current === task.id) return;
+    seededEditTaskIdRef.current = task.id;
+    const current = taskRef.current;
+    setEditTitle(current.title);
+    setEditObjective(current.objective);
+    setEditInstructions(current.instructions);
+    setEditCriteriaText(current.acceptanceCriteria.join('\n'));
+    setEditPriority(current.priority);
+    setEditWindowId(current.windowId ?? '');
+    setEditSchedMode(current.schedule.mode === 'cron' ? 'cron' : 'interval');
+    setEditIntervalMin(current.schedule.intervalMinutes ?? 10);
+    setEditCron(current.schedule.cron ?? '*/15 * * * *');
+  }, [showEditSheet, task.id]);
 
   const boundWindow = useMemo(
     () => (task.windowId ? windows.find((w) => w.id === task.windowId) ?? null : null),
@@ -1869,4 +1882,5 @@ export const TaskDetailView: React.FC<Props> = ({
       />
     </div>
   );
-};
+});
+TaskDetailView.displayName = 'TaskDetailView';

@@ -24,6 +24,21 @@ import {
   findManagedTaskForWindow,
   reconcileTasksSnapshot,
 } from './taskSync';
+import {
+  chatMessagesAreEquivalent,
+  confirmationsAreEquivalent,
+  reconcileChatMessages,
+  reconcileConfirmations,
+  reconcileKeepAwake,
+  reconcileLiveConfig,
+  reconcileOverlays,
+  reconcileQueuedItems,
+  reconcileSchedules,
+  reconcileScreenBounds,
+  reconcileStt,
+  reconcileTunnelLatency,
+  reconcileWindows,
+} from './stateSync';
 import { AuthGate } from './components/AuthGate';
 import { GeneralChat } from './components/GeneralChat';
 import { GlanceView } from './components/GlanceView';
@@ -61,6 +76,54 @@ import {
 type Tab = PrimaryTab;
 
 const GENERAL_CHAT_START_KEY = 'steward.generalChat.afterMessageId';
+const EMPTY_MESSAGES: ChatMessage[] = [];
+const EMPTY_QUEUE: QueuedChatItem[] = [];
+
+function reconcileChatQueuesMap(
+  prev: Record<string, QueuedChatItem[]>,
+  incoming: Record<string, QueuedChatItem[]>,
+): Record<string, QueuedChatItem[]> {
+  const prevKeys = Object.keys(prev);
+  const incKeys = Object.keys(incoming);
+  let changed = prevKeys.length !== incKeys.length;
+  const next: Record<string, QueuedChatItem[]> = {};
+  for (const key of incKeys) {
+    const merged = reconcileQueuedItems(prev[key], incoming[key] ?? []);
+    next[key] = merged;
+    if (merged !== prev[key]) changed = true;
+  }
+  return changed ? next : prev;
+}
+
+function reconcileActiveRunsMap(
+  prev: Record<string, ChatRunState>,
+  incomingRuns: ChatRunState[],
+): Record<string, ChatRunState> {
+  const next: Record<string, ChatRunState> = {};
+  for (const run of incomingRuns) {
+    if (run.status === 'running') next[run.channel] = run;
+  }
+  const prevKeys = Object.keys(prev);
+  const nextKeys = Object.keys(next);
+  if (prevKeys.length !== nextKeys.length) return next;
+  for (const key of nextKeys) {
+    const a = prev[key];
+    const b = next[key];
+    if (
+      !a ||
+      a.runId !== b.runId ||
+      a.status !== b.status ||
+      a.phase !== b.phase ||
+      a.statusText !== b.statusText ||
+      a.streamingMarkdown !== b.streamingMarkdown ||
+      a.trace.length !== b.trace.length ||
+      a.lastActivityAt !== b.lastActivityAt
+    ) {
+      return next;
+    }
+  }
+  return prev;
+}
 
 export const App: React.FC = () => {
   const router = useRouter();
@@ -101,7 +164,7 @@ export const App: React.FC = () => {
     }
   });
   const generalMessages = useMemo(() => {
-    const history = messagesByChannel.general ?? [];
+    const history = messagesByChannel.general ?? EMPTY_MESSAGES;
     const boundary = history.findIndex((message) => message.id === generalChatAfterId);
     // Once the last old message ages out of the host's history, every message is new.
     return boundary === -1 ? history : history.slice(boundary + 1);
@@ -126,6 +189,20 @@ export const App: React.FC = () => {
   const hasAnyPendingRef = useRef<boolean>(false);
   const selectedTaskIdRef = useRef<string | null>(selectedTaskId);
   selectedTaskIdRef.current = selectedTaskId;
+  const controlRef = useRef<ControlStatus | null>(control);
+  controlRef.current = control;
+  const togglingRef = useRef<boolean>(toggling);
+  togglingRef.current = toggling;
+  const windowsRef = useRef<WindowEntry[]>(windows);
+  windowsRef.current = windows;
+  const pageRef = useRef(page);
+  pageRef.current = page;
+  const tabRef = useRef<Tab>(tab);
+  tabRef.current = tab;
+  const hasSheetRef = useRef<boolean>(Boolean(route.sheet));
+  hasSheetRef.current = Boolean(route.sheet);
+  const generalRawMessagesRef = useRef<ChatMessage[] | undefined>(messagesByChannel.general);
+  generalRawMessagesRef.current = messagesByChannel.general;
   const lastViewedWindowIdRef = useRef<string | undefined>(undefined);
   const lastViewedTaskIdRef = useRef<string | undefined>(undefined);
   if (selectedWindowId) lastViewedWindowIdRef.current = selectedWindowId;
@@ -205,37 +282,63 @@ export const App: React.FC = () => {
     }
   }, [checkAuth]);
 
+  const syncChannelState = useCallback(
+    (channel: string, messages: ChatMessage[], activeRun: ChatRunState | null, queue?: QueuedChatItem[]) => {
+      setMessagesByChannel((prev) => {
+        const merged = reconcileChatMessages(prev[channel], messages);
+        return merged === prev[channel] ? prev : { ...prev, [channel]: merged };
+      });
+      setChatLoadedByChannel((prev) => (prev[channel] ? prev : { ...prev, [channel]: true }));
+      if (Array.isArray(queue)) {
+        setQueuedByChannel((prev) => {
+          const merged = reconcileQueuedItems(prev[channel], queue);
+          return merged === prev[channel] ? prev : { ...prev, [channel]: merged };
+        });
+      }
+      setActiveRunsByChannel((prev) => {
+        if (activeRun && activeRun.status === 'running') {
+          const existing = prev[channel];
+          if (
+            existing &&
+            existing.runId === activeRun.runId &&
+            existing.status === activeRun.status &&
+            existing.phase === activeRun.phase &&
+            existing.statusText === activeRun.statusText &&
+            existing.streamingMarkdown === activeRun.streamingMarkdown &&
+            existing.trace.length === activeRun.trace.length &&
+            existing.lastActivityAt === activeRun.lastActivityAt
+          ) {
+            return prev;
+          }
+          return { ...prev, [channel]: activeRun };
+        }
+        if (!prev[channel]) return prev;
+        const next = { ...prev };
+        delete next[channel];
+        return next;
+      });
+    },
+    [],
+  );
+
   const loadSnapshot = useCallback(async () => {
     const snap = await api.snapshot();
     applyControl(snap.control);
-    if (snap.keepAwake) setKeepAwake(snap.keepAwake);
-    if (snap.stt) setStt(snap.stt);
+    if (snap.keepAwake) setKeepAwake((prev) => reconcileKeepAwake(prev, snap.keepAwake!));
+    if (snap.stt) setStt((prev) => reconcileStt(prev, snap.stt!));
     setHealth(snap.health);
-    setWindows(snap.windows);
-    if (snap.screenBounds) setScreenBounds(snap.screenBounds);
-    setConfirmations(snap.confirmations);
+    setWindows((prev) => reconcileWindows(prev, snap.windows));
+    if (snap.screenBounds) setScreenBounds((prev) => reconcileScreenBounds(prev, snap.screenBounds!));
+    setConfirmations((prev) => reconcileConfirmations(prev, snap.confirmations));
     if (Array.isArray(snap.tasks)) setTasks((prev) => reconcileTasksSnapshot(prev, snap.tasks!));
-    if (Array.isArray(snap.schedules)) setSchedules(snap.schedules);
-    if (snap.chatQueues) setQueuedByChannel(snap.chatQueues);
-    if (Array.isArray(snap.overlays)) setOverlays(snap.overlays);
-    if (snap.live) setLiveConfig({ ...DEFAULT_LIVE_CONFIG, ...snap.live });
+    if (Array.isArray(snap.schedules)) setSchedules((prev) => reconcileSchedules(prev, snap.schedules!));
+    if (snap.chatQueues) setQueuedByChannel((prev) => reconcileChatQueuesMap(prev, snap.chatQueues!));
+    if (Array.isArray(snap.overlays)) setOverlays((prev) => reconcileOverlays(prev, snap.overlays!));
+    if (snap.live) setLiveConfig((prev) => reconcileLiveConfig(prev, { ...DEFAULT_LIVE_CONFIG, ...snap.live }));
     setSnapshotLoaded(true);
     const generalChat = await api.getChat('general');
-    setMessagesByChannel((prev) => ({ ...prev, general: generalChat.messages }));
-    setChatLoadedByChannel((prev) => ({ ...prev, general: true }));
-    if (Array.isArray(generalChat.queue)) {
-      setQueuedByChannel((prev) => ({ ...prev, general: generalChat.queue! }));
-    }
-    setActiveRunsByChannel((prev) => {
-      const next = { ...prev };
-      if (generalChat.activeRun && generalChat.activeRun.status === 'running') {
-        next.general = generalChat.activeRun;
-      } else {
-        delete next.general;
-      }
-      return next;
-    });
-  }, [applyControl]);
+    syncChannelState('general', generalChat.messages, generalChat.activeRun ?? null, generalChat.queue);
+  }, [applyControl, syncChannelState]);
 
   // Auto-reconnecting live WebSocket stream + mobile foreground/resume resync
   useEffect(() => {
@@ -260,20 +363,7 @@ export const App: React.FC = () => {
         void api
           .getChat('general')
           .then((r) => {
-            setMessagesByChannel((prev) => ({ ...prev, general: r.messages }));
-            setChatLoadedByChannel((prev) => ({ ...prev, general: true }));
-            if (Array.isArray(r.queue)) {
-              setQueuedByChannel((prev) => ({ ...prev, general: r.queue! }));
-            }
-            setActiveRunsByChannel((prev) => {
-              const next = { ...prev };
-              if (r.activeRun && r.activeRun.status === 'running') {
-                next.general = r.activeRun;
-              } else {
-                delete next.general;
-              }
-              return next;
-            });
+            syncChannelState('general', r.messages, r.activeRun ?? null, r.queue);
           })
           .catch(() => undefined);
         const openTaskId = selectedTaskIdRef.current;
@@ -282,20 +372,7 @@ export const App: React.FC = () => {
           void api
             .getChat(ch)
             .then((r) => {
-              setMessagesByChannel((prev) => ({ ...prev, [ch]: r.messages }));
-              setChatLoadedByChannel((prev) => ({ ...prev, [ch]: true }));
-              if (Array.isArray(r.queue)) {
-                setQueuedByChannel((prev) => ({ ...prev, [ch]: r.queue! }));
-              }
-              setActiveRunsByChannel((prev) => {
-                const next = { ...prev };
-                if (r.activeRun && r.activeRun.status === 'running') {
-                  next[ch] = r.activeRun;
-                } else {
-                  delete next[ch];
-                }
-                return next;
-              });
+              syncChannelState(ch, r.messages, r.activeRun ?? null, r.queue);
             })
             .catch(() => undefined);
         }
@@ -324,29 +401,26 @@ export const App: React.FC = () => {
                 live?: LiveConfig;
               };
               applyControl(p.control);
-              if (p.keepAwake) setKeepAwake(p.keepAwake);
-              if (p.stt) setStt(p.stt);
+              if (p.keepAwake) setKeepAwake((prev) => reconcileKeepAwake(prev, p.keepAwake!));
+              if (p.stt) setStt((prev) => reconcileStt(prev, p.stt!));
               viaTunnelRef.current = Boolean(p.viaTunnel);
               if (!p.viaTunnel) {
-                setTunnelLatency(null);
+                setTunnelLatency((prev) => reconcileTunnelLatency(prev, null));
               } else if (p.latency) {
-                setTunnelLatency(p.latency.active ? p.latency : null);
+                const nextLat = p.latency.active ? p.latency : null;
+                setTunnelLatency((prev) => reconcileTunnelLatency(prev, nextLat));
               }
               setHealth(p.health);
-              setWindows(p.windows);
-              setConfirmations(p.confirmations);
+              setWindows((prev) => reconcileWindows(prev, p.windows));
+              setConfirmations((prev) => reconcileConfirmations(prev, p.confirmations));
               if (Array.isArray(p.tasks)) setTasks((prev) => reconcileTasksSnapshot(prev, p.tasks!));
-              if (Array.isArray(p.schedules)) setSchedules(p.schedules);
-              if (p.chatQueues) setQueuedByChannel(p.chatQueues);
-              if (Array.isArray(p.overlays)) setOverlays(p.overlays);
-              if (p.live) setLiveConfig({ ...DEFAULT_LIVE_CONFIG, ...p.live });
+              if (Array.isArray(p.schedules)) setSchedules((prev) => reconcileSchedules(prev, p.schedules!));
+              if (p.chatQueues) setQueuedByChannel((prev) => reconcileChatQueuesMap(prev, p.chatQueues!));
+              if (Array.isArray(p.overlays)) setOverlays((prev) => reconcileOverlays(prev, p.overlays!));
+              if (p.live) setLiveConfig((prev) => reconcileLiveConfig(prev, { ...DEFAULT_LIVE_CONFIG, ...p.live }));
               setSnapshotLoaded(true);
               if (Array.isArray(p.activeRuns)) {
-                const map: Record<string, ChatRunState> = {};
-                for (const run of p.activeRuns) {
-                  if (run.status === 'running') map[run.channel] = run;
-                }
-                setActiveRunsByChannel(map);
+                setActiveRunsByChannel((prev) => reconcileActiveRunsMap(prev, p.activeRuns!));
               }
               break;
             }
@@ -368,7 +442,8 @@ export const App: React.FC = () => {
             }
             case 'latency': {
               const lat = msg.payload as TunnelLatency;
-              setTunnelLatency(lat && lat.active ? lat : null);
+              const nextLat = lat && lat.active ? lat : null;
+              setTunnelLatency((prev) => reconcileTunnelLatency(prev, nextLat));
               break;
             }
             case 'tasks':
@@ -385,10 +460,10 @@ export const App: React.FC = () => {
               break;
             }
             case 'schedules':
-              setSchedules(msg.payload as ScheduleItem[]);
+              setSchedules((prev) => reconcileSchedules(prev, msg.payload as ScheduleItem[]));
               break;
             case 'windows':
-              setWindows(msg.payload as WindowEntry[]);
+              setWindows((prev) => reconcileWindows(prev, msg.payload as WindowEntry[]));
               break;
             case 'health':
               setHealth(msg.payload as HostHealth);
@@ -397,17 +472,18 @@ export const App: React.FC = () => {
               applyControl(msg.payload as ControlStatus);
               break;
             case 'keep_awake':
-              setKeepAwake(msg.payload as KeepAwakeStatus);
+              setKeepAwake((prev) => reconcileKeepAwake(prev, msg.payload as KeepAwakeStatus));
               break;
             case 'stt':
-              setStt(msg.payload as SttStatus);
+              setStt((prev) => reconcileStt(prev, msg.payload as SttStatus));
               break;
             case 'chat_message': {
               const cm = msg.payload as ChatMessage;
               setMessagesByChannel((prev) => {
-                const list = prev[cm.channel] ?? [];
+                const list = prev[cm.channel] ?? EMPTY_MESSAGES;
                 const idx = list.findIndex((m) => m.id === cm.id);
                 if (idx !== -1) {
+                  if (chatMessagesAreEquivalent(list[idx], cm)) return prev;
                   const next = [...list];
                   next[idx] = cm;
                   return { ...prev, [cm.channel]: next };
@@ -439,7 +515,10 @@ export const App: React.FC = () => {
             }
             case 'chat_queue': {
               const q = msg.payload as { channel: string; items: QueuedChatItem[] };
-              setQueuedByChannel((prev) => ({ ...prev, [q.channel]: q.items }));
+              setQueuedByChannel((prev) => {
+                const merged = reconcileQueuedItems(prev[q.channel], q.items);
+                return merged === prev[q.channel] ? prev : { ...prev, [q.channel]: merged };
+              });
               break;
             }
             case 'audit_entry': {
@@ -452,6 +531,7 @@ export const App: React.FC = () => {
               setConfirmations((prev) => {
                 const idx = prev.findIndex((c) => c.id === cf.id);
                 if (idx === -1) return [cf, ...prev];
+                if (confirmationsAreEquivalent(prev[idx], cf)) return prev;
                 const next = [...prev];
                 next[idx] = cf;
                 return next;
@@ -460,13 +540,14 @@ export const App: React.FC = () => {
             }
             case 'overlay_updated': {
               const items = msg.payload as OverlayAnnotation[];
-              setOverlays(Array.isArray(items) ? items : []);
+              const safeItems = Array.isArray(items) ? items : [];
+              setOverlays((prev) => reconcileOverlays(prev, safeItems));
               break;
             }
             case 'live_config': {
               const nextLive = msg.payload as LiveConfig;
               if (nextLive) {
-                setLiveConfig((prev) => ({ ...prev, ...nextLive }));
+                setLiveConfig((prev) => reconcileLiveConfig(prev, { ...prev, ...nextLive }));
               }
               break;
             }
@@ -535,7 +616,7 @@ export const App: React.FC = () => {
       window.removeEventListener('online', handleForeground);
       wsRef.current?.close();
     };
-  }, [authStatus?.authenticated, applyControl, loadSnapshot, recheckPendingItems, reconnectSeq, showToast, syncControl]);
+  }, [authStatus?.authenticated, applyControl, loadSnapshot, recheckPendingItems, reconnectSeq, showToast, syncChannelState, syncControl]);
 
   useEffect(() => {
     if (!authStatus?.authenticated) return;
@@ -547,171 +628,177 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [authStatus?.authenticated, connected, syncControl]);
 
-  const handleToggleControl = async () => {
-    if (!control || toggling) return;
+  const handleToggleControl = useCallback(() => {
+    const current = controlRef.current;
+    if (!current || togglingRef.current) return;
+    togglingRef.current = true;
     setToggling(true);
-    try {
-      const next =
-        control.state === 'active'
-          ? await api.pause()
-          : await api.resume();
-      applyControl(next);
-      showToast(
-        next.state === 'active' ? 'Steward Active' : 'Steward Paused',
-        next.state === 'active'
-          ? 'Steward can act on your Mac again.'
-          : 'Read-only mode enabled until you resume.',
-      );
-    } catch (err) {
-      showToast('Control Error', err instanceof Error ? err.message : 'Could not switch state');
-    } finally {
-      setToggling(false);
-    }
-  };
+    void (async () => {
+      try {
+        const next = current.state === 'active' ? await api.pause() : await api.resume();
+        applyControl(next);
+        showToast(
+          next.state === 'active' ? 'Steward Active' : 'Steward Paused',
+          next.state === 'active'
+            ? 'Steward can act on your Mac again.'
+            : 'Read-only mode enabled until you resume.',
+        );
+      } catch (err) {
+        showToast('Control Error', err instanceof Error ? err.message : 'Could not switch state');
+      } finally {
+        togglingRef.current = false;
+        setToggling(false);
+      }
+    })();
+  }, [applyControl, showToast]);
 
-  const handleResumeControl = async () => {
-    if (toggling) return;
+  const handleResumeControl = useCallback(() => {
+    if (togglingRef.current) return;
+    togglingRef.current = true;
     setToggling(true);
-    try {
-      const next = await api.resume();
-      applyControl(next);
-      showToast('Steward Active', 'Steward has control again.');
-    } catch (err) {
-      showToast('Resume Failed', err instanceof Error ? err.message : 'Could not resume');
-    } finally {
-      setToggling(false);
-    }
-  };
+    void (async () => {
+      try {
+        const next = await api.resume();
+        applyControl(next);
+        showToast('Steward Active', 'Steward has control again.');
+      } catch (err) {
+        showToast('Resume Failed', err instanceof Error ? err.message : 'Could not resume');
+      } finally {
+        togglingRef.current = false;
+        setToggling(false);
+      }
+    })();
+  }, [applyControl, showToast]);
 
-  const handleRefreshWindows = async () => {
+  const handleRefreshWindows = useCallback(() => {
     setRefreshing(true);
-    try {
-      const res = await api.refreshWindows();
-      setWindows(res.windows);
-      if (hasAnyPendingRef.current) {
-        recheckPendingItems({ scope: 'all', force: true });
+    void (async () => {
+      try {
+        const res = await api.refreshWindows();
+        setWindows((prev) => reconcileWindows(prev, res.windows));
+        if (hasAnyPendingRef.current) {
+          recheckPendingItems({ scope: 'all', force: true });
+        }
+      } catch (err) {
+        showToast('Refresh Failed', err instanceof Error ? err.message : 'Could not refresh windows');
+      } finally {
+        setRefreshing(false);
       }
-    } catch (err) {
-      showToast('Refresh Failed', err instanceof Error ? err.message : 'Could not refresh windows');
-    } finally {
-      setRefreshing(false);
-    }
-  };
+    })();
+  }, [recheckPendingItems, showToast]);
 
-  const handleResolveConfirmation = async (id: string, approve: boolean) => {
-    try {
-      await api.resolveConfirmation(id, approve);
-      showToast(approve ? 'Approved' : 'Denied', approve ? 'Action approved for Steward.' : 'Action denied.');
-    } catch (err) {
-      showToast('Error', err instanceof Error ? err.message : 'Could not resolve confirmation');
-    }
-  };
+  const handleResolveConfirmation = useCallback(
+    (id: string, approve: boolean) => {
+      void (async () => {
+        try {
+          await api.resolveConfirmation(id, approve);
+          showToast(approve ? 'Approved' : 'Denied', approve ? 'Action approved for Steward.' : 'Action denied.');
+        } catch (err) {
+          showToast('Error', err instanceof Error ? err.message : 'Could not resolve confirmation');
+        }
+      })();
+    },
+    [showToast],
+  );
 
-  const handleUpdateLiveConfig = async (patch: Partial<LiveConfig>) => {
-    const seq = ++liveConfigSeqRef.current;
-    const previous = liveConfigRef.current;
-    const optimistic = { ...previous, ...patch };
-    liveConfigRef.current = optimistic;
-    setLiveConfig(optimistic);
-    if (patch.annotationsEnabled === false) {
-      setOverlays([]);
-    }
-    try {
-      const updated = await api.updateLiveConfig(patch);
-      if (seq === liveConfigSeqRef.current && updated?.live) {
-        const merged = { ...DEFAULT_LIVE_CONFIG, ...updated.live };
-        liveConfigRef.current = merged;
-        setLiveConfig(merged);
+  const handleUpdateLiveConfig = useCallback(
+    (patch: Partial<LiveConfig>) => {
+      const seq = ++liveConfigSeqRef.current;
+      const previous = liveConfigRef.current;
+      const optimistic = { ...previous, ...patch };
+      liveConfigRef.current = optimistic;
+      setLiveConfig(optimistic);
+      if (patch.annotationsEnabled === false) {
+        setOverlays((prev) => (prev.length === 0 ? prev : []));
       }
-    } catch (err) {
-      if (seq === liveConfigSeqRef.current) {
-        liveConfigRef.current = previous;
-        setLiveConfig(previous);
-      }
-      showToast('Settings Error', err instanceof Error ? err.message : 'Could not update speed settings');
-    }
-  };
+      void (async () => {
+        try {
+          const updated = await api.updateLiveConfig(patch);
+          if (seq === liveConfigSeqRef.current && updated?.live) {
+            const merged = { ...DEFAULT_LIVE_CONFIG, ...updated.live };
+            liveConfigRef.current = merged;
+            setLiveConfig((prev) => reconcileLiveConfig(prev, merged));
+          }
+        } catch (err) {
+          if (seq === liveConfigSeqRef.current) {
+            liveConfigRef.current = previous;
+            setLiveConfig(previous);
+          }
+          showToast('Settings Error', err instanceof Error ? err.message : 'Could not update speed settings');
+        }
+      })();
+    },
+    [showToast],
+  );
 
-  const openVoiceSetup = () => {
+  const openVoiceSetup = useCallback(() => {
     router.navigatePage({ kind: 'host', drilldown: 'voice', auditFilter: 'all', expandedMemory: null });
-  };
+  }, [router]);
 
-  const handleClearOverlays = async () => {
-    setOverlays([]);
-    try {
-      await api.clearOverlays();
-    } catch {
-      // ignore transient error
-    }
-  };
+  const handleClearOverlays = useCallback(() => {
+    setOverlays((prev) => (prev.length === 0 ? prev : []));
+    void api.clearOverlays().catch(() => undefined);
+  }, []);
 
-  const handleResetGeneralSession = async () => {
-    try {
-      await api.resetChat('general', false);
-    } catch (err) {
-      showToast('Reset Failed', err instanceof Error ? err.message : 'Could not reset session');
-      return;
-    }
-    const afterId = messagesByChannel.general?.at(-1)?.id ?? '';
-    setGeneralChatAfterId(afterId);
-    try {
-      localStorage.setItem(GENERAL_CHAT_START_KEY, afterId);
-    } catch {
-      // Keep the session boundary in memory when storage is unavailable.
-    }
-    if (tab !== 'chat') showToast('New session', 'Started a fresh chat.');
-  };
+  const handleResetGeneralSession = useCallback(() => {
+    void (async () => {
+      try {
+        await api.resetChat('general', false);
+      } catch (err) {
+        showToast('Reset Failed', err instanceof Error ? err.message : 'Could not reset session');
+        return;
+      }
+      const afterId = generalRawMessagesRef.current?.at(-1)?.id ?? '';
+      setGeneralChatAfterId(afterId);
+      try {
+        localStorage.setItem(GENERAL_CHAT_START_KEY, afterId);
+      } catch {
+        // Keep the session boundary in memory when storage is unavailable.
+      }
+      if (tabRef.current !== 'chat') showToast('New session', 'Started a fresh chat.');
+    })();
+  }, [showToast]);
 
-  const handleCompactGeneralSession = async () => {
-    try {
-      const res = await api.compactChat('general');
-      showToast(
-        'Session Compacted',
-        res.compacted ? 'Compressed session history for faster turns.' : 'Session is already compact.',
-      );
-    } catch (err) {
-      showToast('Compact Failed', err instanceof Error ? err.message : 'Could not compact session');
-    }
-  };
+  const handleCompactGeneralSession = useCallback(() => {
+    void (async () => {
+      try {
+        const res = await api.compactChat('general');
+        showToast(
+          'Session Compacted',
+          res.compacted ? 'Compressed session history for faster turns.' : 'Session is already compact.',
+        );
+      } catch (err) {
+        showToast('Compact Failed', err instanceof Error ? err.message : 'Could not compact session');
+      }
+    })();
+  }, [showToast]);
 
-  const handleStopGeneralRun = async () => {
+  const handleStopGeneralRun = useCallback(async () => {
     await api.cancelChat('general');
-  };
+  }, []);
 
-  const handleRefreshAudit = useCallback(async () => {
-    try {
-      const res = await api.getAudit(150);
-      setAuditEntries(res.entries);
-    } catch {
-      // ignore transient error
-    }
+  const handleRefreshAudit = useCallback(() => {
+    void api
+      .getAudit(150)
+      .then((res) => setAuditEntries(res.entries))
+      .catch(() => undefined);
   }, []);
 
   const handleTaskUpdated = useCallback((updated: AgentTask) => {
     setTasks((prev) => applyTaskUpdate(prev, updated));
   }, []);
 
-  const loadChannelHistory = useCallback((channel: string) => {
-    void api
-      .getChat(channel)
-      .then((r) => {
-        setMessagesByChannel((prev) => ({ ...prev, [channel]: r.messages }));
-        setChatLoadedByChannel((prev) => ({ ...prev, [channel]: true }));
-        if (Array.isArray(r.queue)) {
-          setQueuedByChannel((prev) => ({ ...prev, [channel]: r.queue! }));
-        }
-        setActiveRunsByChannel((prev) => {
-          const next = { ...prev };
-          if (r.activeRun && r.activeRun.status === 'running') {
-            next[channel] = r.activeRun;
-          } else {
-            delete next[channel];
-          }
-          return next;
-        });
-      })
-      .catch(() => undefined);
-  }, []);
+  const loadChannelHistory = useCallback(
+    (channel: string) => {
+      void api
+        .getChat(channel)
+        .then((r) => {
+          syncChannelState(channel, r.messages, r.activeRun ?? null, r.queue);
+        })
+        .catch(() => undefined);
+    },
+    [syncChannelState],
+  );
 
   useEffect(() => {
     if (!authStatus?.authenticated || !selectedTaskId) return;
@@ -720,11 +807,15 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!authStatus?.authenticated || !selectedWindowId) return;
+    const ch = `window:${selectedWindowId}`;
     void api
-      .getChat(`window:${selectedWindowId}`)
+      .getChat(ch)
       .then((r) => {
-        setMessagesByChannel((prev) => ({ ...prev, [`window:${selectedWindowId}`]: r.messages }));
-        setChatLoadedByChannel((prev) => ({ ...prev, [`window:${selectedWindowId}`]: true }));
+        setMessagesByChannel((prev) => {
+          const merged = reconcileChatMessages(prev[ch], r.messages);
+          return merged === prev[ch] ? prev : { ...prev, [ch]: merged };
+        });
+        setChatLoadedByChannel((prev) => (prev[ch] ? prev : { ...prev, [ch]: true }));
       })
       .catch(() => undefined);
   }, [authStatus?.authenticated, selectedWindowId]);
@@ -840,6 +931,160 @@ export const App: React.FC = () => {
     [router],
   );
 
+  const handleCloseLightbox = useCallback(() => {
+    router.closeLightbox();
+  }, [router]);
+
+  const handleCloseSheet = useCallback(() => {
+    router.closeSheet();
+  }, [router]);
+
+  const handleReconnect = useCallback(() => {
+    setReconnectSeq((n) => n + 1);
+  }, []);
+
+  const handleBackToNow = useCallback(() => {
+    router.goBackFromDetail({ kind: 'now', showBackground: false });
+  }, [router]);
+
+  const handleBackToTasks = useCallback(() => {
+    router.goBackFromDetail({ kind: 'tasks', segment: 'active' });
+  }, [router]);
+
+  const handleSelectLiveWindow = useCallback(
+    (w: WindowEntry | null) => {
+      const current = pageRef.current;
+      if (current.kind === 'live') {
+        router.navigatePage({
+          ...current,
+          windowId: w?.id ?? null,
+          modeOverride: null,
+        });
+      }
+    },
+    [router],
+  );
+
+  const handleWindowClosed = useCallback(() => {
+    router.goBackFromDetail({ kind: 'now', showBackground: false });
+    handleRefreshWindows();
+  }, [router, handleRefreshWindows]);
+
+  const handleOpenWindowById = useCallback(
+    (winId: string) => {
+      router.navigatePage({ kind: 'window', windowId: winId, vsCodePanel: 'auto' });
+    },
+    [router],
+  );
+
+  const handleTaskDeletedFromDetail = useCallback(
+    (deletedId: string) => {
+      setTasks((prev) => prev.filter((t) => t.id !== deletedId));
+      router.goBackFromDetail({ kind: 'tasks', segment: 'active' });
+    },
+    [router],
+  );
+
+  const handleTaskDeletedFromList = useCallback((id: string) => {
+    setTasks((prev) => prev.filter((x) => x.id !== id));
+  }, []);
+
+  const handleSyncGeneralChat = useCallback(
+    (messages: ChatMessage[], activeRun: ChatRunState | null, queue?: QueuedChatItem[]) => {
+      syncChannelState('general', messages, activeRun, queue);
+    },
+    [syncChannelState],
+  );
+
+  const handleGeneralQueueChanged = useCallback((queue: QueuedChatItem[]) => {
+    setQueuedByChannel((prev) => {
+      const merged = reconcileQueuedItems(prev.general, queue);
+      return merged === prev.general ? prev : { ...prev, general: merged };
+    });
+  }, []);
+
+  const handleSyncTaskChat = useCallback(
+    (messages: ChatMessage[], activeRun: ChatRunState | null, queue?: QueuedChatItem[]) => {
+      const tid = selectedTaskIdRef.current;
+      if (!tid) return;
+      syncChannelState(`task:${tid}`, messages, activeRun, queue);
+    },
+    [syncChannelState],
+  );
+
+  const handleTaskQueueChanged = useCallback((queue: QueuedChatItem[]) => {
+    const tid = selectedTaskIdRef.current;
+    if (!tid) return;
+    const ch = `task:${tid}`;
+    setQueuedByChannel((prev) => {
+      const merged = reconcileQueuedItems(prev[ch], queue);
+      return merged === prev[ch] ? prev : { ...prev, [ch]: merged };
+    });
+  }, []);
+
+  const handleSelectTaskContext = useCallback(
+    (t: AgentTask | null) => {
+      router.navigatePage(
+        { kind: 'chat', contextTaskId: t?.id ?? null },
+        { replace: !hasSheetRef.current },
+      );
+    },
+    [router],
+  );
+
+  const handleFocusWindowById = useCallback(
+    (windowId: string) => {
+      const target = windowsRef.current.find((w) => w.id === windowId);
+      if (target) {
+        openWindowDetail(target);
+      }
+    },
+    [openWindowDetail],
+  );
+
+  const handleToggleHandsFree = useCallback(() => {
+    handleUpdateLiveConfig({ handsFreeVoice: !liveConfigRef.current.handsFreeVoice });
+  }, [handleUpdateLiveConfig]);
+
+  const handleChangeHostDrilldown = useCallback(
+    (next: HostDrilldown) => {
+      if (next === null) {
+        router.goBackFromDetail({
+          kind: 'host',
+          drilldown: null,
+          auditFilter: 'all',
+          expandedMemory: null,
+        });
+      } else {
+        router.navigatePage({
+          kind: 'host',
+          drilldown: next,
+          auditFilter: 'all',
+          expandedMemory: null,
+        });
+      }
+    },
+    [router],
+  );
+
+  const handleLoggedOut = useCallback(() => {
+    setSnapshotLoaded(false);
+    setChatLoadedByChannel({});
+    router.resetTo({ kind: 'now', showBackground: false });
+    void checkAuth();
+  }, [router, checkAuth]);
+
+  const chatClientContext = useMemo(
+    () => ({
+      activeTab: tab,
+      route: typeof window !== 'undefined' ? window.location.pathname + window.location.search : undefined,
+      lastViewedWindowId: lastViewedWindowIdRef.current,
+      lastViewedTaskId: activeTaskContextId ?? lastViewedTaskIdRef.current,
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [tab, page, activeTaskContextId],
+  );
+
   const liveActivity: LiveActivitySummary | null = useMemo(() => {
     if (generalActiveRun && tab !== 'chat') {
       return {
@@ -940,8 +1185,8 @@ export const App: React.FC = () => {
           keepAwake={keepAwake}
           tunnelLatency={tunnelLatency}
           connected={connected}
-          onToggleControl={() => void handleToggleControl()}
-          onReconnect={() => setReconnectSeq((n) => n + 1)}
+          onToggleControl={handleToggleControl}
+          onReconnect={handleReconnect}
           onOpenHost={openHostOverview}
           toggling={toggling}
           liveActivity={liveActivity}
@@ -957,18 +1202,10 @@ export const App: React.FC = () => {
           <LiveView
             targetWindow={liveWindow}
             windows={windows}
-            onSelectWindow={(w) => {
-              if (page.kind === 'live') {
-                router.navigatePage({
-                  ...page,
-                  windowId: w?.id ?? null,
-                  modeOverride: null,
-                });
-              }
-            }}
+            onSelectWindow={handleSelectLiveWindow}
             screenBounds={screenBounds}
             overlays={overlays}
-            onClearOverlays={() => void handleClearOverlays()}
+            onClearOverlays={handleClearOverlays}
             liveConfig={liveConfig}
             activeRun={generalActiveRun}
             handsFreeMuted={handsFreeMuted}
@@ -976,25 +1213,22 @@ export const App: React.FC = () => {
             onOpenVoiceSetup={openVoiceSetup}
             onStopRun={handleStopGeneralRun}
             voiceEnabled={Boolean(stt?.active)}
-            onBack={() => router.goBackFromDetail({ kind: 'now', showBackground: false })}
+            onBack={handleBackToNow}
           />
         ) : page.kind === 'window' ? (
           selectedWindow ? (
             <WindowDetail
               windowEntry={selectedWindow}
               windows={windows}
-              messages={messagesByChannel[`window:${selectedWindow.id}`] ?? []}
+              messages={messagesByChannel[`window:${selectedWindow.id}`] ?? EMPTY_MESSAGES}
               control={control}
               managedTask={managedWindowTask}
               onOpenTask={openTaskDetail}
-              onSelectWindow={(w) => openWindowDetail(w)}
-              onResumeControl={() => void handleResumeControl()}
-              onBack={() => router.goBackFromDetail({ kind: 'now', showBackground: false })}
-              onOpenLiveView={(w) => openLiveView(w)}
-              onClosed={() => {
-                router.goBackFromDetail({ kind: 'now', showBackground: false });
-                void handleRefreshWindows();
-              }}
+              onSelectWindow={openWindowDetail}
+              onResumeControl={handleResumeControl}
+              onBack={handleBackToNow}
+              onOpenLiveView={openLiveView}
+              onClosed={handleWindowClosed}
               onPreviewImage={handlePreviewImage}
               onNotify={showToast}
               voiceEnabled={Boolean(stt?.active)}
@@ -1064,48 +1298,24 @@ export const App: React.FC = () => {
               task={selectedTask}
               allTasks={tasks}
               windows={windows}
-              messages={messagesByChannel[`task:${selectedTask.id}`] ?? []}
+              messages={messagesByChannel[`task:${selectedTask.id}`] ?? EMPTY_MESSAGES}
               chatLoaded={Boolean(chatLoadedByChannel[`task:${selectedTask.id}`])}
               activeRun={activeRunsByChannel[`task:${selectedTask.id}`] ?? null}
-              queue={queuedByChannel[`task:${selectedTask.id}`] ?? []}
+              queue={queuedByChannel[`task:${selectedTask.id}`] ?? EMPTY_QUEUE}
               connected={connected}
               control={control}
               confirmations={confirmations}
-              onSyncChat={(messages, activeRun, queue) => {
-                const ch = `task:${selectedTask.id}`;
-                setMessagesByChannel((prev) => ({ ...prev, [ch]: messages }));
-                setChatLoadedByChannel((prev) => ({ ...prev, [ch]: true }));
-                if (Array.isArray(queue)) {
-                  setQueuedByChannel((prev) => ({ ...prev, [ch]: queue }));
-                }
-                setActiveRunsByChannel((prev) => {
-                  const next = { ...prev };
-                  if (activeRun && activeRun.status === 'running') {
-                    next[ch] = activeRun;
-                  } else {
-                    delete next[ch];
-                  }
-                  return next;
-                });
-              }}
-              onQueueChanged={(queue) => {
-                const ch = `task:${selectedTask.id}`;
-                setQueuedByChannel((prev) => ({ ...prev, [ch]: queue }));
-              }}
-              onResumeControl={() => void handleResumeControl()}
-              onResolveConfirmation={(id, approve) => void handleResolveConfirmation(id, approve)}
+              onSyncChat={handleSyncTaskChat}
+              onQueueChanged={handleTaskQueueChanged}
+              onResumeControl={handleResumeControl}
+              onResolveConfirmation={handleResolveConfirmation}
               onRecheckPending={recheckPendingItems}
-              onBack={() => router.goBackFromDetail({ kind: 'tasks', segment: 'active' })}
+              onBack={handleBackToTasks}
               onDiscussInChat={discussTaskInChat}
-              onOpenWindow={(winId) => {
-                router.navigatePage({ kind: 'window', windowId: winId, vsCodePanel: 'auto' });
-              }}
+              onOpenWindow={handleOpenWindowById}
               onPreviewImage={handlePreviewImage}
               onTaskChanged={handleTaskUpdated}
-              onTaskDeleted={(deletedId) => {
-                setTasks((prev) => prev.filter((t) => t.id !== deletedId));
-                router.goBackFromDetail({ kind: 'tasks', segment: 'active' });
-              }}
+              onTaskDeleted={handleTaskDeletedFromDetail}
               onNotify={showToast}
               voiceEnabled={Boolean(stt?.active)}
             />
@@ -1168,9 +1378,9 @@ export const App: React.FC = () => {
             onOpenLiveView={openLiveView}
             onSelectTask={handleSelectTaskFromGlance}
             onTaskUpdated={handleTaskUpdated}
-            onRefresh={() => void handleRefreshWindows()}
+            onRefresh={handleRefreshWindows}
             refreshing={refreshing}
-            onResolveConfirmation={(id, approve) => void handleResolveConfirmation(id, approve)}
+            onResolveConfirmation={handleResolveConfirmation}
             onRecheckPending={recheckPendingItems}
             onPreviewImage={handlePreviewImage}
             onNotify={showToast}
@@ -1185,9 +1395,7 @@ export const App: React.FC = () => {
             onDiscussTask={discussTaskInChat}
             onTasksChanged={setTasks}
             onTaskUpdated={handleTaskUpdated}
-            onTaskDeleted={(id) => {
-              setTasks((prev) => prev.filter((x) => x.id !== id));
-            }}
+            onTaskDeleted={handleTaskDeletedFromList}
             onSchedulesChanged={setSchedules}
             onRecheckPending={recheckPendingItems}
             onNotify={showToast}
@@ -1199,52 +1407,20 @@ export const App: React.FC = () => {
             showStarters={generalChatAfterId === null}
             chatLoaded={Boolean(chatLoadedByChannel.general)}
             activeRun={generalActiveRun}
-            queue={queuedByChannel.general ?? []}
+            queue={queuedByChannel.general ?? EMPTY_QUEUE}
             connected={connected}
             confirmations={confirmations}
             control={control}
             tasks={tasks}
             activeTaskContext={activeTaskContext}
-            onSelectTaskContext={(t) => {
-              router.navigatePage(
-                { kind: 'chat', contextTaskId: t?.id ?? null },
-                { replace: !route.sheet },
-              );
-            }}
+            onSelectTaskContext={handleSelectTaskContext}
             onOpenTask={openTaskDetail}
-            onFocusWindow={(windowId) => {
-              const target = windows.find((w) => w.id === windowId);
-              if (target) {
-                openWindowDetail(target);
-              }
-            }}
-            clientContext={{
-              activeTab: tab,
-              route: typeof window !== 'undefined' ? window.location.pathname + window.location.search : undefined,
-              lastViewedWindowId: lastViewedWindowIdRef.current,
-              lastViewedTaskId: activeTaskContextId ?? lastViewedTaskIdRef.current,
-            }}
-            onSyncChat={(messages, activeRun, queue) => {
-              setMessagesByChannel((prev) => ({ ...prev, general: messages }));
-              setChatLoadedByChannel((prev) => ({ ...prev, general: true }));
-              if (Array.isArray(queue)) {
-                setQueuedByChannel((prev) => ({ ...prev, general: queue }));
-              }
-              setActiveRunsByChannel((prev) => {
-                const next = { ...prev };
-                if (activeRun && activeRun.status === 'running') {
-                  next.general = activeRun;
-                } else {
-                  delete next.general;
-                }
-                return next;
-              });
-            }}
-            onQueueChanged={(queue) => {
-              setQueuedByChannel((prev) => ({ ...prev, general: queue }));
-            }}
-            onResumeControl={() => void handleResumeControl()}
-            onResolveConfirmation={(id, approve) => void handleResolveConfirmation(id, approve)}
+            onFocusWindow={handleFocusWindowById}
+            clientContext={chatClientContext}
+            onSyncChat={handleSyncGeneralChat}
+            onQueueChanged={handleGeneralQueueChanged}
+            onResumeControl={handleResumeControl}
+            onResolveConfirmation={handleResolveConfirmation}
             onRecheckPending={recheckPendingItems}
             onPreviewImage={handlePreviewImage}
             voiceEnabled={Boolean(stt?.active)}
@@ -1252,29 +1428,13 @@ export const App: React.FC = () => {
             handsFreeMuted={handsFreeMuted}
             onHandsFreeMutedChange={setHandsFreeMuted}
             onOpenVoiceSetup={openVoiceSetup}
-            onToggleHandsFree={() => void handleUpdateLiveConfig({ handsFreeVoice: !liveConfig.handsFreeVoice })}
-            onResetSession={() => void handleResetGeneralSession()}
+            onToggleHandsFree={handleToggleHandsFree}
+            onResetSession={handleResetGeneralSession}
           />
         ) : (
           <SystemPanel
             drilldown={hostDrilldown}
-            onChangeDrilldown={(next) => {
-              if (next === null) {
-                router.goBackFromDetail({
-                  kind: 'host',
-                  drilldown: null,
-                  auditFilter: 'all',
-                  expandedMemory: null,
-                });
-              } else {
-                router.navigatePage({
-                  kind: 'host',
-                  drilldown: next,
-                  auditFilter: 'all',
-                  expandedMemory: null,
-                });
-              }
-            }}
+            onChangeDrilldown={handleChangeHostDrilldown}
             health={health}
             control={control}
             keepAwake={keepAwake}
@@ -1283,15 +1443,10 @@ export const App: React.FC = () => {
             onSttChanged={setStt}
             connected={connected}
             auditEntries={auditEntries}
-            onRefreshAudit={() => void handleRefreshAudit()}
+            onRefreshAudit={handleRefreshAudit}
             onPreviewImage={handlePreviewImage}
             onNotify={showToast}
-            onLoggedOut={() => {
-              setSnapshotLoaded(false);
-              setChatLoadedByChannel({});
-              router.resetTo({ kind: 'now', showBackground: false });
-              void checkAuth();
-            }}
+            onLoggedOut={handleLoggedOut}
           />
         )}
       </main>
@@ -1364,18 +1519,18 @@ export const App: React.FC = () => {
       {/* Co-Pilot Speed & Session Bottom Sheet */}
       <LiveSpeedSheet
         open={route.sheet?.kind === 'live-speed'}
-        onClose={() => router.closeSheet()}
+        onClose={handleCloseSheet}
         liveConfig={liveConfig}
-        onUpdateLiveConfig={(patch) => void handleUpdateLiveConfig(patch)}
+        onUpdateLiveConfig={handleUpdateLiveConfig}
         onResetSession={chatLoadedByChannel.general ? handleResetGeneralSession : undefined}
-        onCompactSession={() => void handleCompactGeneralSession()}
+        onCompactSession={handleCompactGeneralSession}
       />
 
       {/* Full-Screen Zoomable Screenshot Lightbox */}
       <ImageLightbox
         src={lightboxSrc}
         caption={route.lightbox?.caption}
-        onClose={() => router.closeLightbox()}
+        onClose={handleCloseLightbox}
       />
     </div>
   );

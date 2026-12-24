@@ -8,9 +8,11 @@ interface ImageLightboxProps {
   onClose: () => void;
 }
 
-export const ImageLightbox: React.FC<ImageLightboxProps> = ({ src, caption, onClose }) => {
+export const ImageLightbox: React.FC<ImageLightboxProps> = React.memo(({ src, caption, onClose }) => {
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const touchRef = useRef<{
     lastDist: number | null;
     lastSingle: { x: number; y: number } | null;
@@ -21,12 +23,16 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ src, caption, onCl
     if (!src) return;
     setScale(1);
     setPan({ x: 0, y: 0 });
+  }, [src]);
+
+  useEffect(() => {
+    if (!src) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [src, onClose]);
+  }, [src]);
 
   if (!src) return null;
 
@@ -162,4 +168,5 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({ src, caption, onCl
   );
 
   return typeof document !== 'undefined' ? createPortal(lightbox, document.body) : lightbox;
-};
+});
+ImageLightbox.displayName = 'ImageLightbox';

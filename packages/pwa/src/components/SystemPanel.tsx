@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -84,7 +84,7 @@ const MODEL_LABELS: Record<string, string> = {
   haiku: 'Claude Haiku',
 };
 
-export const SystemPanel: React.FC<Props> = ({
+export const SystemPanel: React.FC<Props> = React.memo(({
   drilldown,
   onChangeDrilldown,
   health,
@@ -158,11 +158,18 @@ export const SystemPanel: React.FC<Props> = ({
     }
   }, [deleteSttModelId, stt, sttModelToDelete, router]);
 
+  const onRefreshAuditRef = useRef(onRefreshAudit);
+  onRefreshAuditRef.current = onRefreshAudit;
+  const drilldownRef = useRef(drilldown);
+  drilldownRef.current = drilldown;
+
   useEffect(() => {
     if (control?.startupState) setStartupState(control.startupState);
   }, [control?.startupState]);
 
+  // Keep live updates from overwriting unsaved settings.
   useEffect(() => {
+    if (drilldownRef.current === 'config') return;
     if (typeof keepAwake?.enabled === 'boolean') setKeepAwakeEnabled(keepAwake.enabled);
     if (keepAwake?.when) setKeepAwakeWhen(keepAwake.when);
     if (typeof keepAwake?.allowLidClosed === 'boolean') setKeepAwakeAllowLidClosed(keepAwake.allowLidClosed);
@@ -229,18 +236,18 @@ export const SystemPanel: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    onRefreshAudit();
+    onRefreshAuditRef.current();
     void loadEvolution();
     void loadConfig();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    if (drilldown === 'audit') onRefreshAudit();
+    if (drilldown === 'audit') onRefreshAuditRef.current();
     if (drilldown === 'skills') void loadEvolution();
     if (drilldown === 'config') void loadConfig();
     if (drilldown === 'security') void loadPasskeys();
-  }, [drilldown, onRefreshAudit]);
+  }, [drilldown]);
 
   const handleRunReview = async () => {
     setBusy(true);
@@ -1812,4 +1819,5 @@ export const SystemPanel: React.FC<Props> = ({
       />
     </div>
   );
-};
+});
+SystemPanel.displayName = 'SystemPanel';

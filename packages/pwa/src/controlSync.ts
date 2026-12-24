@@ -19,6 +19,18 @@ export function mergeControlStatus(
     return current;
   }
 
+  if (
+    current.state === incoming.state &&
+    current.humanActive === incoming.humanActive &&
+    current.effectiveActing === incoming.effectiveActing &&
+    current.updatedAt === incoming.updatedAt &&
+    current.updatedBy === incoming.updatedBy &&
+    current.startupState === incoming.startupState &&
+    current.autoYieldOnHumanInput === incoming.autoYieldOnHumanInput
+  ) {
+    return current;
+  }
+
   return incoming;
 }
 

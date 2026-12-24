@@ -51,7 +51,7 @@ export function formatLiveSpeedBadge(cfg: LiveConfig): string {
   return `${modelTag} · ${actionTag}`;
 }
 
-export const LiveSpeedSheet: React.FC<LiveSpeedSheetProps> = ({
+export const LiveSpeedSheet: React.FC<LiveSpeedSheetProps> = React.memo(({
   open,
   onClose,
   liveConfig,
@@ -281,4 +281,5 @@ export const LiveSpeedSheet: React.FC<LiveSpeedSheetProps> = ({
       </div>
     </BottomSheet>
   );
-};
+});
+LiveSpeedSheet.displayName = 'LiveSpeedSheet';

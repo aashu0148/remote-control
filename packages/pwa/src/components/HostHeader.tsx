@@ -59,7 +59,7 @@ interface Props {
   liveActivity?: LiveActivitySummary | null;
 }
 
-export const HostHeader: React.FC<Props> = ({
+export const HostHeader: React.FC<Props> = React.memo(({
   health,
   control,
   keepAwake,
@@ -473,4 +473,5 @@ export const HostHeader: React.FC<Props> = ({
       </BottomSheet>
     </>
   );
-};
+});
+HostHeader.displayName = 'HostHeader';

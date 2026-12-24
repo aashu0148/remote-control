@@ -178,7 +178,7 @@ const GlanceWindowRow = React.memo<{
   );
 });
 
-export const GlanceView: React.FC<Props> = ({
+export const GlanceView: React.FC<Props> = React.memo(({
   windows,
   confirmations,
   tasks,
@@ -737,4 +737,5 @@ export const GlanceView: React.FC<Props> = ({
       />
     </div>
   );
-};
+});
+GlanceView.displayName = 'GlanceView';

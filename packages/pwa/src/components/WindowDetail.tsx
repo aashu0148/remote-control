@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { api, relativeTimeAgo } from '../api';
 import { type VsCodePanelOption, useAppRoute, useRouter } from '../router';
+import { reconcileStructuredOutput } from '../stateSync';
 import type {
   AgentTask,
   ChatMessage,
@@ -105,7 +106,7 @@ function statusDotColor(status: WindowEntry['status']): string {
   }
 }
 
-export const WindowDetail: React.FC<Props> = ({
+export const WindowDetail: React.FC<Props> = React.memo(({
   windowEntry,
   windows,
   messages,
@@ -203,6 +204,8 @@ export const WindowDetail: React.FC<Props> = ({
   const historyAutoLoadedForRef = useRef<string | null>(null);
 
   const activeWindowIdRef = useRef<string>(windowEntry.id);
+  const windowEntryRef = useRef<WindowEntry>(windowEntry);
+  windowEntryRef.current = windowEntry;
   const requestSeqRef = useRef<number>(0);
   const lastLoadAtRef = useRef<number>(0);
   const prevPausedRef = useRef<boolean>(false);
@@ -222,7 +225,7 @@ export const WindowDetail: React.FC<Props> = ({
     try {
       const res = await api.windowOutput(winId);
       if (!isStillCurrent(winId, seq)) return;
-      setOutput(res);
+      setOutput((prev) => reconcileStructuredOutput(prev, res));
     } catch (err) {
       if (!isStillCurrent(winId, seq)) return;
       setActionError(err instanceof Error ? err.message : 'Could not read window output');
@@ -273,7 +276,7 @@ export const WindowDetail: React.FC<Props> = ({
             setActionError(res.screenshotError);
           }
           if (res.output) {
-            setOutput(res.output);
+            setOutput((prev) => reconcileStructuredOutput(prev, res.output!));
             setLoading(false);
           } else {
             await loadOutput(win.id, seq, true);
@@ -314,10 +317,10 @@ export const WindowDetail: React.FC<Props> = ({
   useEffect(() => {
     if (prevPausedRef.current && !isPaused) {
       const seq = ++requestSeqRef.current;
-      void switchAndCaptureWindow(windowEntry, seq);
+      void switchAndCaptureWindow(windowEntryRef.current, seq);
     }
     prevPausedRef.current = isPaused;
-  }, [isPaused, switchAndCaptureWindow, windowEntry]);
+  }, [isPaused, switchAndCaptureWindow]);
 
   useEffect(() => {
     if (messages.length > 0 && !switching) {
@@ -336,7 +339,7 @@ export const WindowDetail: React.FC<Props> = ({
       try {
         const out = await api.windowOutput(winId);
         if (!isStillCurrent(winId, seq)) return;
-        setOutput(out);
+        setOutput((prev) => reconcileStructuredOutput(prev, out));
         if (ticks % 2 === 0 && !isPaused) {
           const shot = await api.screenshotWindow(winId).catch(() => null);
           if (shot && isStillCurrent(winId, seq)) {
@@ -368,7 +371,7 @@ export const WindowDetail: React.FC<Props> = ({
       setScreenshotCapturedAt(new Date().toISOString());
     }
     if (res.output) {
-      setOutput(res.output);
+      setOutput((prev) => reconcileStructuredOutput(prev, res.output!));
       setLoading(false);
     }
     if (res.selectedChat) {
@@ -1390,4 +1393,5 @@ export const WindowDetail: React.FC<Props> = ({
       />
     </div>
   );
-};
+});
+WindowDetail.displayName = 'WindowDetail';

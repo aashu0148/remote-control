@@ -72,16 +72,16 @@ const MarkdownLink: React.FC<React.AnchorHTMLAttributes<HTMLAnchorElement>> = ({
   </a>
 );
 
+const REMARK_PLUGINS = [remarkGfm];
+const MARKDOWN_COMPONENTS = {
+  pre: CodePre,
+  a: MarkdownLink,
+};
+
 export const MarkdownView: React.FC<Props> = React.memo(({ content, variant = 'default' }) => {
   return (
     <div className={`steward-md${variant === 'user' ? ' steward-md-user' : ''}`}>
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          pre: CodePre,
-          a: MarkdownLink,
-        }}
-      >
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
         {content}
       </ReactMarkdown>
     </div>
