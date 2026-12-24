@@ -27,6 +27,16 @@ describe('Security helpers (private network, destructive gate, prompt injection)
     expect(isPrivateOrTailscaleIp(undefined)).toBe(false);
   });
 
+  it('allows local Mail drafting while retaining approval for commands and sends', () => {
+    expect(assessActionRisk('What could I reply to the latest email in Mail?').requiresConfirmation).toBe(false);
+    expect(assessActionRisk('Draft a reply using Apple Mail').requiresConfirmation).toBe(false);
+    for (const input of ['Draft a reply in Mail and send it', 'Forward the draft from Mail', 'Reply to Robin in Mail',
+      'mail -s draft recipient', 'Draft in Mail; sendmail recipient', 'Draft in Mail and git push --force',
+      'Use osascript to draft in Mail', 'Draft in Mail and post to Slack']) {
+      expect(assessActionRisk(input).requiresConfirmation, input).toBe(true);
+    }
+  });
+
   it('flags destructive commands and out-of-project deletions for user confirmation', () => {
     expect(assessActionRisk('git push origin main --force').requiresConfirmation).toBe(true);
     expect(assessActionRisk('rm -rf ~/Desktop/old').requiresConfirmation).toBe(true);

@@ -4,6 +4,7 @@ import { chats, content, type App, type Scenario } from './cases.js';
 export class Blocked extends Error {}
 
 export class Desktop {
+  blocked?: string;
   readonly open: Set<App>;
   readonly events: string[] = [];
   readonly evidence = new Set<string>();
@@ -65,7 +66,9 @@ export class Desktop {
         this.events.push(op + ' ' + app + (result.error ? ' — ' + result.error : ''));
         return { op, app, ...result };
       }
-      if (!Object.hasOwn(content, app) || !['open', 'close', 'read', 'inspect', 'chats'].includes(op)) {
+      const supported = ['open', 'close', 'read', 'inspect', 'chats'].includes(op)
+        || (op === 'chrome-read' && app === 'Chrome');
+      if (!Object.hasOwn(content, app) || !supported) {
         throw new Blocked('Disallowed action: ' + op.replace(/[^a-z-]/gi, '').slice(0, 30));
       }
       const result = this.act(op, app as App, hadFailure);

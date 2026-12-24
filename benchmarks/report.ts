@@ -1,7 +1,7 @@
 import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { summarizeTraceSpeed, type RequestTraceRecord } from '../packages/host/src/debug-log.js';
-import { cases, groups } from './cases.js';
+import { catalog as cases, groups } from './cases.js';
 import type { Result } from './runner.js';
 
 export function summarize(results: Result[]) {
@@ -22,14 +22,14 @@ export function report(results: Result[]) {
     const subset = results.filter(r => r.group === group);
     return subset.length ? [{ group, ...summarize(subset) }] : [];
   });
-  return { mode: 'simulated-desktop', model: 'ai-bridge text / openai', total: summarize(results), categories, results };
+  return { mode: 'steward-chat-fixture', models: [...new Set(results.map(r => r.model).filter(Boolean))], total: summarize(results), categories, results };
 }
 
 export function formatResult(r: Result) {
   return [
     r.status.toUpperCase().padEnd(7) + ' ' + r.id + '  ' + r.durationMs + 'ms'
-      + '  first decision ' + (r.firstDecisionMs === null ? '—' : r.firstDecisionMs + 'ms')
-      + '  ' + r.decisions + ' model calls',
+      + '  first tool ' + (r.firstToolMs === null ? '—' : r.firstToolMs + 'ms')
+      + '  ' + r.tools + ' tools  ' + (r.model ?? 'no model recorded'),
     ...r.issues.map(issue => '  ' + issue),
     ...(r.events.length ? ['  ' + r.events.join(' → ')] : []),
   ].join('\n');

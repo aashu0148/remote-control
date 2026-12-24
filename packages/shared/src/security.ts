@@ -36,8 +36,15 @@ export function assessActionRisk(
   const reasons: string[] = [];
   let category: 'safe' | 'destructive_action' | 'system_change' = 'safe';
 
+  // In a drafting request "in Mail" names a source app. Keep command lines,
+  // other risk signals and any instruction to dispatch the draft subject to approval.
+  const localDraft = /\b(?:draft|compose|wording|suggest|(?:write|word) (?:me )?(?:an? |the )?(?:reply|response|draft)|(?:what|how) (?:can|could|should|would) (?:i|we) (?:reply|respond))\b/i.test(commandOrDescription)
+    && !/\b(?:send|forward|deliver|post|submit|publish|run|execute|osascript)\b|[\n\r|;&`$<>@]/i.test(commandOrDescription);
+  const riskText = localDraft
+    ? commandOrDescription.replace(/\b(?:in|from|using|via)\s+(?:apple\s+)?mail\b/gi, '')
+    : commandOrDescription;
   for (const rule of DESTRUCTIVE_PATTERNS) {
-    if (rule.regex.test(commandOrDescription)) {
+    if (rule.regex.test(riskText)) {
       reasons.push(rule.reason);
       if (category === 'safe' || rule.category === 'destructive_action') {
         category = rule.category;
