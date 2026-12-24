@@ -1,35 +1,19 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ArrowLeft,
-  ChevronDown,
-  Loader2,
-  Maximize2,
-  Mic,
-  Minimize2,
-  Monitor,
-  RotateCcw,
-  Send,
-  Sparkles,
-  Square,
-  Terminal,
-  Zap,
-  ZoomIn,
-  ZoomOut,
+  ChevronDown, Ellipsis, Laptop, Loader2, Maximize, Mic, Minimize, Minus, Monitor,
+  Plus, Send, Terminal,
 } from 'lucide-react';
 import { api } from '../api';
 import { type LiveTransportOption, useAppRoute, useRouter } from '../router';
 import { reconcileStreamStats } from '../stateSync';
 import { AdaptiveStreamClient, type StreamQualityPref, type StreamStats } from '../streamClient';
-import { DEFAULT_LIVE_CONFIG, type ChatRunState, type LiveConfig, type OverlayAnnotation, type WindowEntry } from '../types';
-import { HandsFreeVoiceDock, useHandsFreeVoice } from './HandsFreeVoiceDock';
+import { DEFAULT_LIVE_CONFIG, type LiveConfig, type OverlayAnnotation, type WindowEntry } from '../types';
+import { BottomSheet } from './BottomSheet';
 import { ClearOverlaysPill, LiveOverlayLayer } from './LiveOverlayLayer';
 import { LiveViewSheets } from './LiveViewSheets';
-import {
-  isVoiceStopCommand,
-  useVoiceInput,
-  VoiceMicButton,
-  VoiceRecordingPill,
-} from './VoiceInputButton';
+
+const EMPTY_OVERLAYS: OverlayAnnotation[] = [];
+const toolButton = 'flex size-11 shrink-0 items-center justify-center rounded-full active:scale-95 active:bg-slate-500/10';
 
 interface Props {
   targetWindow: WindowEntry | null;
@@ -39,22 +23,10 @@ interface Props {
   overlays?: OverlayAnnotation[];
   onClearOverlays?: () => void;
   liveConfig?: LiveConfig;
-  activeRun?: ChatRunState | null;
-  onStopRun?: () => Promise<void> | void;
-  voiceEnabled?: boolean;
-  isPaused?: boolean;
-  handsFreeMuted?: boolean;
-  onHandsFreeMutedChange?: (muted: boolean) => void;
-  onOpenVoiceSetup?: () => void;
-  onBack?: () => void;
-}
-
-type TransportMode = LiveTransportOption;
-
-function formatBitrate(kbps: number): string {
-  if (kbps <= 0) return 'Idle';
-  if (kbps >= 1000) return `${(kbps / 1000).toFixed(1)}M`;
-  return `${kbps}k`;
+  hostname?: string;
+  running: boolean;
+  paused: boolean;
+  onNotify: (title: string, body: string) => void;
 }
 
 export const LiveView: React.FC<Props> = React.memo(({
@@ -62,20 +34,15 @@ export const LiveView: React.FC<Props> = React.memo(({
   windows,
   onSelectWindow,
   screenBounds,
-  overlays = [],
+  overlays = EMPTY_OVERLAYS,
   onClearOverlays,
   liveConfig = DEFAULT_LIVE_CONFIG,
-  activeRun = null,
-  onStopRun,
-  voiceEnabled = false,
-  isPaused = false,
-  handsFreeMuted,
-  onHandsFreeMutedChange,
-  onOpenVoiceSetup,
-  onBack,
+  hostname,
+  running,
+  paused,
+  onNotify,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const commandTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamClientRef = useRef<AdaptiveStreamClient | null>(null);
@@ -90,22 +57,16 @@ export const LiveView: React.FC<Props> = React.memo(({
   const liveRoute = route.page.kind === 'live' ? route.page : null;
   const mode: 'window' | 'desktop' =
     targetWindow && liveRoute?.modeOverride !== 'desktop' ? 'window' : 'desktop';
-  const transport: TransportMode = liveRoute?.transport ?? 'adaptive';
+  const transport: LiveTransportOption = liveRoute?.transport ?? 'adaptive';
   const streaming = transport === 'adaptive' || transport === 'ws';
   const qualityPref: StreamQualityPref = liveRoute?.quality ?? 'auto';
   const showPickerSheet = route.sheet?.kind === 'live-target';
   const showQualitySheet = route.sheet?.kind === 'live-quality';
   const showVncPasswordSheet = route.sheet?.kind === 'vnc-password';
 
-  const setTransport = (next: TransportMode) => {
+  const setTransport = (next: LiveTransportOption) => {
     router.updatePageMinor((page) => (page.kind === 'live' ? { ...page, transport: next } : page));
   };
-  const setModeOverride = (next: 'window' | 'desktop') => {
-    router.updatePageMinor((page) =>
-      page.kind === 'live' ? { ...page, modeOverride: next === 'desktop' && page.windowId ? 'desktop' : null } : page,
-    );
-  };
-
   const [vncConnected, setVncConnected] = useState(false);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
@@ -127,22 +88,17 @@ export const LiveView: React.FC<Props> = React.memo(({
 
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [expanded, setExpanded] = useState(false);
+  const [relayTarget, setRelayTarget] = useState<string | null>(null);
   const [command, setCommand] = useState('');
-  const [commandTarget, setCommandTarget] = useState<'steward' | 'direct'>('steward');
   const [sending, setSending] = useState(false);
-  const [stoppingRun, setStoppingRun] = useState(false);
-  const [statusNote, setStatusNote] = useState<string | null>(null);
+  const setStatusNote = useCallback((note: string) => onNotify(note, ''), [onNotify]);
   const [displayFrameUrl, setDisplayFrameUrl] = useState<string>('');
   const [vncPasswordInput, setVncPasswordInput] = useState('');
 
-  const isStewardRunning = Boolean(activeRun && activeRun.status === 'running');
+  const canRelay = mode === 'window' && !running && !paused && !liveConfig.handsFreeVoice;
 
-  useEffect(() => {
-    if (!isStewardRunning) {
-      setStoppingRun(false);
-    }
-  }, [isStewardRunning]);
-
+  const suppressTap = useRef(false);
   const touchState = useRef<{
     lastDist: number | null;
     dragging: boolean;
@@ -156,12 +112,10 @@ export const LiveView: React.FC<Props> = React.memo(({
   const screenBoundsRef = useRef(screenBounds);
   screenBoundsRef.current = screenBounds;
 
-  // Auto-dismiss transient status pill
   useEffect(() => {
-    if (!statusNote) return;
-    const t = window.setTimeout(() => setStatusNote(null), 3200);
-    return () => window.clearTimeout(t);
-  }, [statusNote]);
+    setRelayTarget(null);
+    setCommand('');
+  }, [activeWindowId]);
 
   // Both delivery paths share the control socket and the same gesture surface.
   useEffect(() => {
@@ -372,10 +326,13 @@ export const LiveView: React.FC<Props> = React.memo(({
   }, [transport, activeWindowId, qualityPref]);
 
   const clampPan = (x: number, y: number, currentScale: number) => {
-    const maxOffset = Math.max(0, (currentScale - 1) * 240 + 60);
+    const width = containerRef.current?.clientWidth ?? 0;
+    const height = containerRef.current?.clientHeight ?? 0;
+    const maxX = (currentScale - 1) * width / 2;
+    const maxY = (currentScale - 1) * height / 2;
     return {
-      x: Math.max(-maxOffset, Math.min(maxOffset, x)),
-      y: Math.max(-maxOffset, Math.min(maxOffset, y)),
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
     };
   };
 
@@ -385,6 +342,7 @@ export const LiveView: React.FC<Props> = React.memo(({
   };
 
   const onTouchStart = (e: React.TouchEvent) => {
+    suppressTap.current = e.touches.length > 1;
     if (e.touches.length === 2) {
       const dx = e.touches[0].clientX - e.touches[1].clientX;
       const dy = e.touches[0].clientY - e.touches[1].clientY;
@@ -392,7 +350,7 @@ export const LiveView: React.FC<Props> = React.memo(({
       touchState.current.dragging = false;
     } else if (e.touches.length === 1) {
       const now = Date.now();
-      if (now - touchState.current.lastTap < 280) {
+      if (expanded && now - touchState.current.lastTap < 280) {
         if (scale > 1.15) {
           resetZoom();
         } else {
@@ -408,13 +366,16 @@ export const LiveView: React.FC<Props> = React.memo(({
   };
 
   const onTouchMove = (e: React.TouchEvent) => {
+    suppressTap.current = true;
     if (e.touches.length === 2 && touchState.current.lastDist) {
       const dx = e.touches[0].clientX - e.touches[1].clientX;
       const dy = e.touches[0].clientY - e.touches[1].clientY;
       const dist = Math.hypot(dx, dy);
       const ratio = dist / touchState.current.lastDist;
       touchState.current.lastDist = dist;
-      setScale((s) => Math.min(4, Math.max(1, Number((s * ratio).toFixed(2)))));
+      const next = Math.min(4, Math.max(1, Number((scale * ratio).toFixed(2))));
+      setScale(next);
+      setPan((prev) => clampPan(prev.x, prev.y, next));
     } else if (e.touches.length === 1 && touchState.current.dragging && touchState.current.lastSingle) {
       const dx = e.touches[0].clientX - touchState.current.lastSingle.x;
       const dy = e.touches[0].clientY - touchState.current.lastSingle.y;
@@ -429,135 +390,21 @@ export const LiveView: React.FC<Props> = React.memo(({
     touchState.current.lastSingle = null;
   };
 
-  const dispatchLiveText = async (
-    rawText: string,
-    opts?: { forceSteward?: boolean; skipBusyGuard?: boolean },
-  ) => {
-    const trimmed = rawText.trim();
-    if (!trimmed || (!opts?.skipBusyGuard && sending)) return;
-    if (isStewardRunning && isVoiceStopCommand(trimmed) && onStopRun) {
-      setStoppingRun(true);
-      try {
-        await onStopRun();
-        setStatusNote('Stopped Steward');
-      } finally {
-        setStoppingRun(false);
-      }
-      return;
-    }
-
+  const sendDirect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canRelay || !targetWindow || targetWindow.id !== relayTarget || !command.trim() || sending) return;
     setSending(true);
-    setStatusNote(null);
     try {
-      const useDirectRelay = Boolean(
-        !opts?.forceSteward &&
-          targetWindow &&
-          mode === 'window' &&
-          commandTarget === 'direct' &&
-          !isStewardRunning,
-      );
-      if (useDirectRelay && targetWindow) {
-        await api.relayToWindow(targetWindow.id, trimmed, true);
-        setStatusNote(`Typed into ${targetWindow.app}`);
-      } else {
-        const res = await api.sendChat(trimmed, 'general', true, true, {
-          clientContext: {
-            activeTab: 'now',
-            route: '/live',
-            liveViewWindowId: targetWindow?.id,
-            lastViewedWindowId: targetWindow?.id,
-          },
-        });
-        if (
-          opts?.forceSteward &&
-          'queued' in res &&
-          res.queued &&
-          res.queueItem?.id &&
-          Array.isArray(res.queue) &&
-          res.queue.length === 1
-        ) {
-          await api.sendQueuedChatNow(res.queueItem.id, 'general').catch(() => null);
-        }
-        setStatusNote(isStewardRunning ? 'Steering Steward live…' : 'Steward acting on screen…');
-      }
-      if (!opts?.forceSteward) {
-        setCommand('');
-        if (commandTextareaRef.current) {
-          commandTextareaRef.current.style.height = 'auto';
-        }
-      }
-    } catch (err) {
-      setStatusNote(err instanceof Error ? err.message : 'Action failed');
+      await api.relayToWindow(targetWindow.id, command.trim(), true);
+      setStatusNote(`Typed into ${targetWindow.app}`);
+      setCommand('');
+      setRelayTarget(null);
+    } catch (error) {
+      onNotify('Typing failed', error instanceof Error ? error.message : targetWindow.app);
     } finally {
       setSending(false);
     }
   };
-
-  const handleLiveCommand = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await dispatchLiveText(command);
-  };
-
-  const handleStopSteward = async () => {
-    if (!onStopRun || stoppingRun) return;
-    setStoppingRun(true);
-    try {
-      await onStopRun();
-      setStatusNote('Stopping Steward…');
-    } catch (err) {
-      setStoppingRun(false);
-      setStatusNote(err instanceof Error ? err.message : 'Could not stop Steward');
-    }
-  };
-
-  const isHandsFree = Boolean(liveConfig.handsFreeVoice);
-  const [localHandsFreeMuted, setLocalHandsFreeMuted] = useState(false);
-  const effectiveHandsFreeMuted = handsFreeMuted ?? localHandsFreeMuted;
-  const setEffectiveHandsFreeMuted = onHandsFreeMutedChange ?? setLocalHandsFreeMuted;
-  const handsFreeChainRef = useRef<Promise<void>>(Promise.resolve());
-  const liveVoiceRef = useRef<(t: string) => Promise<void>>(async () => undefined);
-  liveVoiceRef.current = async (text: string) => {
-    if (isStewardRunning && isVoiceStopCommand(text)) {
-      await handleStopSteward();
-      return;
-    }
-    await dispatchLiveText(text, { forceSteward: true, skipBusyGuard: true });
-  };
-
-  const voice = useVoiceInput({
-    enabled: voiceEnabled && !isHandsFree,
-    autoFinishOnSilence: false,
-    onTranscript: (text) => {
-      if (isStewardRunning && isVoiceStopCommand(text)) {
-        void handleStopSteward();
-        return;
-      }
-      setCommand((prev) => {
-        const trimmed = prev.trimEnd();
-        return trimmed ? `${trimmed} ${text}` : text;
-      });
-      window.requestAnimationFrame(() => {
-        const el = commandTextareaRef.current;
-        if (!el) return;
-        el.style.height = 'auto';
-        el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
-        el.focus();
-      });
-    },
-    onError: (msg) => setStatusNote(msg),
-  });
-
-  const handsFree = useHandsFreeVoice({
-    active: isHandsFree && voiceEnabled && !isPaused,
-    muted: effectiveHandsFreeMuted,
-    onMutedChange: setEffectiveHandsFreeMuted,
-    onUtterance: (text) => {
-      handsFreeChainRef.current = handsFreeChainRef.current
-        .then(() => liveVoiceRef.current(text))
-        .catch(() => undefined);
-    },
-    onError: (msg) => setStatusNote(msg),
-  });
 
   const handleSubmitVncPassword = (e: React.FormEvent) => {
     e.preventDefault();
@@ -572,150 +419,67 @@ export const LiveView: React.FC<Props> = React.memo(({
     }
   };
 
-  const activeTitle = mode === 'window' && targetWindow ? targetWindow.app : 'Full Desktop';
-
-  const healthDotClass =
-    transport === 'vnc'
-      ? vncConnected
-        ? 'bg-emerald-400 animate-pulse'
-        : 'bg-amber-400 animate-pulse'
-      : transport === 'snapshot'
-        ? 'bg-sky-400 animate-pulse'
-        : !stats.connected
-          ? 'bg-amber-400 animate-pulse'
-          : stats.health === 'poor'
-            ? 'bg-rose-400 animate-pulse'
-            : stats.health === 'fair'
-              ? 'bg-amber-400 animate-pulse'
-              : 'bg-emerald-400 animate-pulse';
-
-  const codecLabel =
-    stats.codec === 'hevc' ? 'HEVC' : stats.codec === 'h264' ? 'H.264' : 'JPEG';
-
-  const pillLabel =
-    transport === 'vnc'
-      ? vncConnected
-        ? 'VNC'
-        : 'VNC…'
-      : transport === 'snapshot'
-        ? 'JPEG'
-        : !stats.connected
-          ? 'Connecting'
-          : `${stats.delivery === 'webrtc' ? 'UDP' : 'WS'} · ${codecLabel} · ${formatBitrate(stats.txKbps)}`;
-
-  const speedShortLabel =
-    liveConfig.modelSpeed === 'fast'
-      ? 'Fast'
-      : liveConfig.modelSpeed === 'deep'
-        ? 'Deep'
-        : 'Auto';
+  const ready = streaming ? stats.connected && hasFirstFrame && !stats.paused
+    : transport === 'vnc' ? vncConnected : Boolean(displayFrameUrl);
+  const label = !ready ? (hasFirstFrame && streaming ? 'Reconnecting' : 'Connecting')
+    : transport === 'snapshot' ? 'Snapshots' : 'Live';
+  const activeTitle = mode === 'window' && targetWindow ? targetWindow.app : 'Desktop';
+  const showPicker = () => router.openSheet({ kind: 'live-target' });
+  const toggleExpanded = () => {
+    if (!expanded && scale === 1) setScale(1.7);
+    if (expanded) setPan((prev) => clampPan(prev.x, prev.y, scale));
+    setExpanded((prev) => !prev);
+  };
+  const changeZoom = (step: number) => {
+    const next = Math.min(4, Math.max(1, Number((scale + step).toFixed(2))));
+    if (next === 1) return resetZoom();
+    setPan((prev) => clampPan(prev.x, prev.y, next));
+    setScale(next);
+  };
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col bg-slate-950 dark:bg-black">
-      {/* Live Voice Recording Pill (only during manual single-shot recording) */}
-      {!isHandsFree && <VoiceRecordingPill voice={voice} />}
-
-      {/* Clean Mobile Top Toolbar */}
-      <div className="safe-top shrink-0 px-3 pb-2 bg-white border-b border-slate-200/70 dark:bg-[#0b0d12] dark:border-white/[0.06] flex items-center justify-between gap-1.5">
-        <div className="flex items-center gap-1 min-w-0 flex-1">
-          {onBack && (
-            <button
-              type="button"
-              onClick={onBack}
-              aria-label="Back to Glance"
-              className="w-11 h-11 -ml-1 rounded-xl active:bg-slate-100 text-slate-700 dark:active:bg-white/[0.08] dark:text-slate-200 active:scale-95 flex items-center justify-center shrink-0 transition"
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
+    <section
+      aria-label="Live view"
+      className={`flex flex-col border-b border-slate-950/8 bg-(--surface-canvas) text-slate-950 dark:border-white/10 dark:text-white ${
+        expanded ? 'fixed inset-0 z-40 mx-auto max-w-[430px] safe-bottom' : 'shrink-0 px-3'
+      }`}
+    >
+      <header className="safe-top flex shrink-0 items-center gap-1 px-1 pb-1 group-data-[toast]/shell:invisible">
+        <button type="button" onClick={showPicker}
+          className="mr-auto flex h-11 min-w-0 items-center gap-2 rounded-xl text-[17px] font-semibold tracking-tight active:opacity-60">
+          <Laptop className="size-[22px] shrink-0" />
+          <span className="truncate">{hostname?.replace(/\.local$/i, '') || 'Live view'}</span>
+          <ChevronDown className="size-4 shrink-0 opacity-60" />
+        </button>
+        {expanded && liveConfig.handsFreeVoice && <Mic aria-label="Hands-free mode" className="size-4 text-emerald-500" />}
+        <button type="button" onClick={() => router.openSheet({ kind: 'live-quality' })}
+          aria-label="Stream quality and network stats"
+          className="flex h-11 shrink-0 items-center gap-2 rounded-xl text-[13px] font-medium active:opacity-60">
+          <span className={`flex items-center gap-1.5 ${ready ? 'text-emerald-700 dark:text-[#57e5b2]' : 'text-amber-700 dark:text-amber-300'}`}>
+            <span className="size-2 rounded-full bg-current" />
+            {label}
+          </span>
+          {ready && streaming && stats.rttMs > 0 && (
+            <span className="border-l border-slate-950/10 pl-2 tabular-nums text-slate-600 dark:border-white/15 dark:text-slate-400">
+              {Math.round(stats.rttMs)} ms
+            </span>
           )}
+        </button>
+        <button type="button" onClick={() => router.openSheet({ kind: 'live-speed' })}
+          aria-label="Co-pilot speed and live controls" className={toolButton}>
+          <Ellipsis className="size-5" />
+        </button>
+      </header>
 
-          <button
-            type="button"
-            onClick={() => router.openSheet({ kind: 'live-target' })}
-            className="h-11 px-2.5 rounded-xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 dark:bg-[#161b24] dark:border-white/[0.09] dark:active:bg-[#1e2532] active:scale-[0.98] flex items-center gap-1.5 min-w-0 max-w-full transition"
-          >
-            <Monitor className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            <span className="text-[13.5px] font-semibold text-slate-950 dark:text-white truncate">{activeTitle}</span>
-            <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          {/* Co-Pilot Speed & Live Controls Pill (44px tap target) */}
-          <button
-            type="button"
-            onClick={() => router.openSheet({ kind: 'live-speed' })}
-            aria-label="Co-pilot speed and live controls"
-            className={`h-11 px-2.5 rounded-xl border active:scale-95 flex items-center gap-1 shrink-0 transition ${
-              isHandsFree
-                ? 'bg-emerald-50 border-emerald-400/80 active:bg-emerald-100 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:active:bg-emerald-500/25'
-                : 'bg-slate-100 border-slate-200/90 active:bg-slate-200 dark:bg-white/[0.05] dark:border-white/[0.09] dark:active:bg-white/[0.12]'
-            }`}
-          >
-            {isHandsFree ? (
-              <Mic className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-            ) : (
-              <Zap className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400 shrink-0" />
-            )}
-            <span
-              className={`text-[12px] font-semibold whitespace-nowrap ${
-                isHandsFree ? 'text-emerald-900 dark:text-emerald-200' : 'text-slate-800 dark:text-slate-200'
-              }`}
-            >
-              {speedShortLabel}
-            </span>
-          </button>
-
-          {/* Tappable Live Stream Quality & Network Stats Pill (44px tap target) */}
-          <button
-            type="button"
-            onClick={() => router.openSheet({ kind: 'live-quality' })}
-            aria-label="Stream quality and network stats"
-            className="h-11 px-2.5 rounded-xl bg-slate-100 border border-slate-200/90 active:bg-slate-200 dark:bg-white/[0.05] dark:border-white/[0.09] dark:active:bg-white/[0.12] active:scale-95 flex items-center gap-1.5 shrink-0 transition"
-          >
-            <span className={`w-2 h-2 rounded-full shrink-0 ${healthDotClass}`} />
-            <span className="text-[12px] font-semibold text-slate-800 dark:text-slate-200 tabular-nums whitespace-nowrap">
-              {pillLabel}
-            </span>
-          </button>
-        </div>
-      </div>
-
-      {/* Live Steward Run Banner with 1-Tap Stop (44px hit target) */}
-      {isStewardRunning && activeRun && (
-        <div className="shrink-0 px-3 py-1.5 bg-emerald-950/90 border-b border-emerald-500/25 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-            <span className="text-[13px] font-medium text-emerald-100 truncate">
-              {activeRun.statusText || 'Steward is acting on screen…'}
-            </span>
-          </div>
-          {onStopRun && (
-            <button
-              type="button"
-              onClick={() => void handleStopSteward()}
-              disabled={stoppingRun}
-              aria-label="Stop Steward"
-              className="h-11 px-3.5 rounded-xl bg-rose-600 active:bg-rose-700 text-white text-[13px] font-semibold flex items-center gap-1.5 shrink-0 active:scale-95 disabled:opacity-50 transition"
-            >
-              {stoppingRun ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Square className="w-3 h-3 fill-current" />
-              )}
-              <span>Stop</span>
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Pinch-to-zoom Live Canvas */}
       <div
         ref={containerRef}
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
-        className="flex-1 min-h-0 relative overflow-hidden bg-black flex items-center justify-center touch-none"
+        onTouchCancel={onTouchEnd}
+        className={`relative flex min-h-0 touch-none items-center justify-center overflow-hidden bg-black ${
+          expanded ? 'flex-1' : 'w-full aspect-[8/5] max-h-[34dvh] rounded-[min(3.5vw,15px)] group-data-[compact]/shell:max-h-[min(28dvh,140px)]'
+        }`}
       >
         <div
           style={{
@@ -784,156 +548,63 @@ export const LiveView: React.FC<Props> = React.memo(({
           )}
         </div>
 
-        {/* Clear Annotations Pill (44px touch target) */}
+        {!expanded && (
+          <button type="button" aria-label="Enlarge live screen" onClick={(e) => { if (!e.detail || !suppressTap.current) toggleExpanded(); }}
+            className="absolute inset-0 min-h-11 min-w-11 active:bg-white/5" />
+        )}
         {liveConfig.annotationsEnabled && (
           <ClearOverlaysPill annotations={overlays} onClear={onClearOverlays} />
         )}
-
-        {/* Status Feedback Pill */}
-        {statusNote && (
-          <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-[#11151e]/95 border border-emerald-500/35 text-[13px] font-medium text-emerald-200 shadow-xl whitespace-nowrap max-w-[90%] truncate">
-            {statusNote}
-          </div>
-        )}
-
-        {/* Floating Thumb-Friendly Zoom & Crop Controls (44px hit targets) */}
-        <div className="absolute bottom-3 right-3 flex items-center gap-1 p-1 rounded-2xl bg-[#0b0f16]/88 backdrop-blur-md border border-white/[0.12] shadow-xl">
-          {targetWindow && (
-            <button
-              type="button"
-              onClick={() => setModeOverride(mode === 'window' ? 'desktop' : 'window')}
-              aria-label={mode === 'window' ? 'Show full desktop' : 'Crop to window'}
-              className="h-11 px-2.5 rounded-xl active:bg-white/10 active:scale-95 text-slate-200 text-[12px] font-semibold flex items-center gap-1 transition"
-            >
-              {mode === 'window' ? <Maximize2 className="w-4 h-4" /> : <Minimize2 className="w-4 h-4" />}
-              <span>{mode === 'window' ? 'Full' : 'Win'}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => setScale((s) => Math.max(1, Number((s - 0.4).toFixed(2))))}
-            aria-label="Zoom out"
-            className="w-11 h-11 rounded-xl active:bg-white/10 active:scale-95 flex items-center justify-center text-slate-200 transition"
-          >
-            <ZoomOut className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={resetZoom}
-            aria-label="Reset zoom"
-            className="h-11 px-2 rounded-xl active:bg-white/10 active:scale-95 text-[12px] font-semibold text-slate-200 tabular-nums flex items-center gap-1 transition"
-          >
-            {scale > 1.05 ? <RotateCcw className="w-3.5 h-3.5 text-emerald-400" /> : null}
-            <span>{scale.toFixed(1)}×</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setScale((s) => Math.min(4, Number((s + 0.4).toFixed(2))))}
-            aria-label="Zoom in"
-            className="w-11 h-11 rounded-xl active:bg-white/10 active:scale-95 flex items-center justify-center text-slate-200 transition"
-          >
-            <ZoomIn className="w-4 h-4" />
-          </button>
-        </div>
       </div>
 
-      {/* Bottom Thumb-Zone Live Co-Pilot Bar */}
-      <div className="shrink-0 safe-bottom px-3.5 pt-2 pb-2.5 bg-white/95 border-t border-slate-200/70 dark:bg-[#0b0d12]/95 dark:border-white/[0.06] backdrop-blur-xl space-y-2">
-        {isHandsFree ? (
-          <HandsFreeVoiceDock
-            handsFree={handsFree}
-            voiceEnabled={voiceEnabled}
-            isRunning={isStewardRunning}
-            stopping={stoppingRun}
-            onStop={onStopRun ? () => void handleStopSteward() : undefined}
-            isPaused={isPaused}
-            onOpenVoiceSetup={onOpenVoiceSetup}
-          />
-        ) : (
-          <>
-            {targetWindow && mode === 'window' && !isStewardRunning && (
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setCommandTarget('steward')}
-                  className={`min-h-[44px] px-3 rounded-xl border text-[13px] font-semibold flex items-center justify-center gap-1.5 transition active:scale-95 ${
-                    commandTarget === 'steward'
-                      ? 'bg-emerald-50 border-emerald-400 text-emerald-900 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
-                      : 'bg-slate-100 border-slate-200/80 text-slate-600 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
-                  }`}
-                >
-                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Steward Co-Pilot</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCommandTarget('direct')}
-                  className={`min-h-[44px] px-3 rounded-xl border text-[13px] font-semibold flex items-center justify-center gap-1.5 transition active:scale-95 ${
-                    commandTarget === 'direct'
-                      ? 'bg-emerald-50 border-emerald-400 text-emerald-900 dark:bg-emerald-500/15 dark:border-emerald-500/40 dark:text-emerald-200'
-                      : 'bg-slate-100 border-slate-200/80 text-slate-600 dark:bg-[#161b24] dark:border-white/[0.08] dark:text-slate-300'
-                  }`}
-                >
-                  <Terminal className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">Type in {targetWindow.app}</span>
-                </button>
-              </div>
-            )}
-
-            <form onSubmit={handleLiveCommand} className="flex items-end gap-1.5">
-              <textarea
-                ref={commandTextareaRef}
-                rows={1}
-                value={command}
-                onChange={(e) => {
-                  setCommand(e.target.value);
-                  e.currentTarget.style.height = 'auto';
-                  e.currentTarget.style.height = `${Math.min(e.currentTarget.scrollHeight, 120)}px`;
-                }}
-                enterKeyHint="enter"
-                placeholder={
-                  isStewardRunning
-                    ? 'Steer Steward mid-task…'
-                    : targetWindow && mode === 'window' && commandTarget === 'direct'
-                      ? `Type directly into ${targetWindow.app}…`
-                      : targetWindow && mode === 'window'
-                        ? `Ask Steward to act in ${targetWindow.app}…`
-                        : 'Tell Steward to act or show on screen…'
-                }
-                className="flex-1 min-h-[44px] max-h-[120px] rounded-2xl bg-slate-100 border border-slate-300/90 px-4 py-2.5 text-[16px] leading-snug text-slate-950 placeholder:text-slate-500 focus:outline-none focus:border-emerald-600 dark:bg-[#161b24] dark:border-white/[0.1] dark:text-white dark:placeholder:text-slate-500 dark:focus:border-emerald-500 resize-none"
-              />
-
-              <VoiceMicButton
-                voice={voice}
-                enabled={voiceEnabled}
-                variant="bordered"
-                disabled={sending}
-              />
-
-              {isStewardRunning && !command.trim() && onStopRun ? (
-                <button
-                  type="button"
-                  onClick={() => void handleStopSteward()}
-                  disabled={stoppingRun}
-                  aria-label="Stop Steward"
-                  className="w-11 h-11 rounded-2xl bg-rose-600 active:bg-rose-700 text-white active:scale-95 disabled:opacity-40 flex items-center justify-center shrink-0 transition"
-                >
-                  {stoppingRun ? <Loader2 className="w-4 h-4 animate-spin" /> : <Square className="w-4 h-4 fill-current" />}
-                </button>
-              ) : (
-                <button
-                  type="submit"
-                  disabled={sending || voice.state === 'transcribing' || !command.trim()}
-                  aria-label={isStewardRunning ? 'Steer Steward' : 'Send live command'}
-                  className="w-11 h-11 rounded-2xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-35 flex items-center justify-center shrink-0 transition"
-                >
-                  {sending ? <Loader2 className="w-5 h-5 animate-spin" /> : <Send className="w-5 h-5" />}
-                </button>
-              )}
-            </form>
-          </>
+      <div className="flex h-12 shrink-0 items-center text-sm font-medium text-slate-600 dark:text-[#a2a9b5]">
+        <button type="button" onClick={showPicker} aria-label="Choose live view target"
+          className="mr-auto flex h-11 min-w-11 items-center gap-1.5 rounded-xl px-1 active:bg-slate-500/10">
+          <Monitor className="size-[18px] shrink-0" />
+          <span className="truncate">{activeTitle}</span>
+          <ChevronDown className="size-4 shrink-0" />
+        </button>
+        {canRelay && targetWindow && (
+          <button type="button" aria-label={`Type directly into ${targetWindow.app}`}
+            onClick={() => setRelayTarget(targetWindow.id)} className={toolButton}>
+            <Terminal className="size-[18px]" />
+          </button>
         )}
+        <button type="button" aria-label="Zoom out" onClick={() => changeZoom(-0.5)} className={toolButton}>
+          <Minus className="size-[18px]" />
+        </button>
+        <button type="button" aria-label="Reset zoom" onClick={resetZoom}
+          className={`${toolButton} tabular-nums text-slate-950 dark:text-white`}>
+          {Number(scale.toFixed(1))}×
+        </button>
+        <button type="button" aria-label="Zoom in" onClick={() => changeZoom(0.5)} className={toolButton}>
+          <Plus className="size-[18px]" />
+        </button>
+        <button type="button" aria-label={expanded ? 'Exit full screen' : 'Open full screen'}
+          onClick={toggleExpanded} className={`${toolButton} text-slate-950 dark:text-white`}>
+          {expanded ? <Minimize className="size-5" /> : <Maximize className="size-5" />}
+        </button>
       </div>
+
+      <BottomSheet open={Boolean(targetWindow && relayTarget === targetWindow.id)}
+        onClose={() => setRelayTarget(null)} title={`Type into ${targetWindow?.app}`}
+        subtitle="Send text directly to this window and press Return.">
+        <form onSubmit={sendDirect} className="flex items-end gap-2">
+          <textarea name="relay" rows={1} inputMode="text" autoComplete="off" enterKeyHint="enter"
+            aria-label="Text to type directly" placeholder="Type directly…" value={command}
+            disabled={sending}
+            onChange={(e) => {
+              setCommand(e.target.value);
+              e.target.style.height = 'auto';
+              e.target.style.height = `${e.target.scrollHeight}px`;
+            }}
+            className="max-h-32 min-h-11 min-w-0 flex-1 resize-none rounded-2xl bg-(--surface-2) px-4 py-2.5 text-base text-slate-950 dark:text-white" />
+          <button type="submit" aria-label="Send to window" disabled={!canRelay || sending || !command.trim()}
+            className={`${toolButton} bg-emerald-700 text-white disabled:opacity-40 dark:bg-[#57e5b2] dark:text-slate-950`}>
+            {sending ? <Loader2 className="size-5 animate-spin" /> : <Send className="size-5" />}
+          </button>
+        </form>
+      </BottomSheet>
 
       <LiveViewSheets
         showPickerSheet={showPickerSheet}
@@ -952,7 +623,7 @@ export const LiveView: React.FC<Props> = React.memo(({
         onChangeVncPassword={setVncPasswordInput}
         onSubmitVncPassword={handleSubmitVncPassword}
       />
-    </div>
+    </section>
   );
 });
 LiveView.displayName = 'LiveView';

@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowUp,
   AudioLines,
   Camera,
@@ -102,6 +103,17 @@ interface Props {
   onResetSession?: () => void;
 }
 
+interface PromptOptions {
+  taskContextId?: string;
+  replyToMessageId?: string;
+  selectedOptionIds?: string[];
+  customAnswer?: string;
+  useComposerAttachments?: boolean;
+  recoveryAction?: 'continue' | 'retry';
+  skipBusyGuard?: boolean;
+  autoSteerIfQueued?: boolean;
+}
+
 const STARTER_PROMPTS = [
   {
     icon: ListChecks,
@@ -156,6 +168,7 @@ export const GeneralChat: React.FC<Props> = React.memo(({
 }) => {
   const router = useRouter();
   const route = useAppRoute();
+  const live = route.page.kind === 'live';
   const showComposerMenu = route.sheet?.kind === 'composer-menu';
   const showTaskPicker = route.sheet?.kind === 'task-picker';
   const attachSheetOpen = route.sheet?.kind === 'attach';
@@ -223,10 +236,17 @@ export const GeneralChat: React.FC<Props> = React.memo(({
   });
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const threadRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const stickToBottomRef = useRef(true);
-  const hasInitialScrolledRef = useRef(false);
+  const [showLatest, setShowLatest] = useState(false);
+  const jumpToLatest = () => {
+    const scroller = scrollContainerRef.current;
+    if (!scroller) return;
+    stickToBottomRef.current = true;
+    setShowLatest(false);
+    scroller.scrollTop = scroller.scrollHeight;
+  };
 
   const isRunning = Boolean(activeRun && activeRun.status === 'running');
   const busy = submitting || isRunning || awaitingReplySince !== null;
@@ -245,10 +265,12 @@ export const GeneralChat: React.FC<Props> = React.memo(({
     return `${promptIds}|${confIds}`;
   }, [messages, confirmations]);
 
+  const recheckRef = useRef(onRecheckPending);
+  recheckRef.current = onRecheckPending;
   useEffect(() => {
-    if (!onRecheckPending || pendingChatKey === '|') return;
-    onRecheckPending({ scope: 'all', channels: ['general'] });
-  }, [onRecheckPending, pendingChatKey]);
+    if (!recheckRef.current || pendingChatKey === '|') return;
+    recheckRef.current({ scope: 'all', channels: ['general'] });
+  }, [pendingChatKey]);
 
   useEffect(() => {
     if (isRunning && awaitingReplySince !== null) {
@@ -311,31 +333,26 @@ export const GeneralChat: React.FC<Props> = React.memo(({
     if (!isRunning) setStopping(false);
   }, [isRunning]);
 
+  // Apply route layout changes before the browser fires scroll events for the old viewport.
   useLayoutEffect(() => {
-    if (!stickToBottomRef.current) return;
-    if (!hasInitialScrolledRef.current) {
-      if (messages.length > 0 || isRunning) {
-        const el = scrollContainerRef.current;
-        if (el) {
-          el.scrollTop = el.scrollHeight;
-        } else {
-          bottomRef.current?.scrollIntoView({ behavior: 'auto' });
-        }
-        hasInitialScrolledRef.current = true;
-      }
-      return;
-    }
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [
-    messages.length,
-    isRunning,
-    activeRun?.trace.length,
-    activeRun?.streamingMarkdown.length,
-    awaitingReplySince,
-    pendingUserText,
-    isHandsFree,
-    Boolean(handsFree.partialText),
-  ]);
+    const el = scrollContainerRef.current;
+    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [live, isHandsFree, messages.length, busy]);
+
+  // Follow the last reply as it streams or the keyboard changes height. Never move a reader up-thread.
+  useLayoutEffect(() => {
+    const scroller = scrollContainerRef.current;
+    const thread = threadRef.current;
+    if (!scroller || !thread) return;
+    const follow = () => {
+      if (stickToBottomRef.current) scroller.scrollTop = scroller.scrollHeight;
+    };
+    follow();
+    const observer = new ResizeObserver(follow);
+    observer.observe(scroller);
+    observer.observe(thread);
+    return () => observer.disconnect();
+  }, []);
 
   const liveInspectedItem = useMemo(() => {
     if (!traceSheetId) return null;
@@ -352,7 +369,9 @@ export const GeneralChat: React.FC<Props> = React.memo(({
     const el = scrollContainerRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stickToBottomRef.current = distanceFromBottom < 120;
+    stickToBottomRef.current = distanceFromBottom < 32;
+    el.toggleAttribute('data-earlier', el.scrollTop > 8);
+    setShowLatest(!stickToBottomRef.current);
   };
 
   useLayoutEffect(() => {
@@ -364,16 +383,7 @@ export const GeneralChat: React.FC<Props> = React.memo(({
 
   const submitPrompt = async (
     text: string,
-    extra?: {
-      taskContextId?: string;
-      replyToMessageId?: string;
-      selectedOptionIds?: string[];
-      customAnswer?: string;
-      useComposerAttachments?: boolean;
-      recoveryAction?: 'continue' | 'retry';
-      skipBusyGuard?: boolean;
-      autoSteerIfQueued?: boolean;
-    },
+    extra?: PromptOptions,
   ) => {
     const trimmed = text.trim();
     const attachNow = extra?.useComposerAttachments !== false && !extra?.replyToMessageId;
@@ -398,18 +408,17 @@ export const GeneralChat: React.FC<Props> = React.memo(({
     const willQueue = isRunning || awaitingReplySince !== null;
     setSubmitting(true);
     setSendError(null);
+    jumpToLatest();
     if (!willQueue) {
       setPendingUserText(messagePayload);
       setPendingUserAttachments(attached);
-      hasInitialScrolledRef.current = true;
-      stickToBottomRef.current = true;
     }
     if (attachNow) setDraft('');
     if (attachNow && attached.length > 0) media.clearAll();
 
     const sentAt = Date.now();
     try {
-      const res = await api.sendChat(messagePayload, 'general', false, true, {
+      const res = await api.sendChat(messagePayload, 'general', live, true, {
         taskContextId: effectiveTaskId,
         replyToMessageId: extra?.replyToMessageId,
         selectedOptionIds: extra?.selectedOptionIds,
@@ -483,7 +492,7 @@ export const GeneralChat: React.FC<Props> = React.memo(({
       if (res.action === 'started') {
         setAwaitingReplySince(Date.now());
       }
-      stickToBottomRef.current = true;
+      jumpToLatest();
     } catch (err) {
       setSendError(err instanceof Error ? err.message : 'Could not send queued message now');
     } finally {
@@ -605,6 +614,9 @@ export const GeneralChat: React.FC<Props> = React.memo(({
     submitHandsFree: handleHandsFreeUtterance,
   };
 
+  const rowActions = useRef({ submitPrompt, handleSuggestedAction });
+  rowActions.current = { submitPrompt, handleSuggestedAction };
+
   const hasPendingTurn = pendingUserText !== null || pendingUserAttachments.length > 0;
   const showPendingBubble =
     hasPendingTurn &&
@@ -617,327 +629,199 @@ export const GeneralChat: React.FC<Props> = React.memo(({
     );
 
   const empty = messages.length === 0 && !showPendingBubble && !busy && !sendError;
-  const showLiveButton =
+  const showHandsFreeButton =
     onToggleHandsFree && !hasComposerContent && !busy && media.items.length === 0 && voice.state === 'idle';
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-(--surface-canvas) antialiased">
       {!isHandsFree && <VoiceRecordingPill voice={voice} />}
 
-      <div className="flex shrink-0 items-center justify-between px-2 text-[0.8125rem] font-medium text-slate-600 dark:text-slate-300">
-        <button
-          type="button"
-          onClick={() => router.openSheet({ kind: 'live-speed' })}
-          aria-label="Co-pilot speed and live controls"
-          className="flex h-11 items-center gap-2 rounded-full px-3 active:bg-slate-900/5 dark:active:bg-white/10"
-        >
-          <SlidersHorizontal className="size-4 shrink-0" />
-          {formatLiveSpeedBadge(liveConfig)}
-          <ChevronDown className="size-4 shrink-0 opacity-65" />
-        </button>
-        {onResetSession && (
+      {!live && (
+        <div className="flex shrink-0 items-center justify-between px-2 text-[0.8125rem] font-medium text-slate-600 dark:text-slate-300">
           <button
             type="button"
-            onClick={() => setConfirmReset(true)}
-            disabled={busy || !chatLoaded}
-            aria-label="Start new clean session"
-            className="flex h-11 items-center gap-2 rounded-full px-3 active:bg-slate-900/5 disabled:opacity-40 dark:active:bg-white/10"
+            onClick={() => router.openSheet({ kind: 'live-speed' })}
+            aria-label="Co-pilot speed and live controls"
+            className="flex h-11 items-center gap-2 rounded-full px-3 active:bg-slate-900/5 dark:active:bg-white/10"
           >
-            <SquarePen className="size-4 shrink-0" />
-            New session
+            <SlidersHorizontal className="size-4 shrink-0" />
+            {formatLiveSpeedBadge(liveConfig)}
+            <ChevronDown className="size-4 shrink-0 opacity-65" />
           </button>
-        )}
-      </div>
+          {onResetSession && (
+            <button
+              type="button"
+              onClick={() => setConfirmReset(true)}
+              disabled={busy || !chatLoaded}
+              aria-label="Start new clean session"
+              className="flex h-11 items-center gap-2 rounded-full px-3 active:bg-slate-900/5 disabled:opacity-40 dark:active:bg-white/10"
+            >
+              <SquarePen className="size-4 shrink-0" />
+              New session
+            </button>
+          )}
+        </div>
+      )}
 
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
-        className={`scroll-y-touch min-h-0 flex-1 px-5 py-3 ${empty ? '' : 'space-y-6'}`}
+        role="log"
+        aria-label="Conversation with Steward"
+        className="scroll-y-touch min-h-0 flex-1 [overflow-anchor:none] data-[earlier]:[mask-image:linear-gradient(transparent,black_22px)]"
       >
-        {empty && !chatLoaded && (
-          <div role="status" aria-label="Loading conversation" className="space-y-6 pt-6 motion-safe:animate-pulse">
-            <div className="ml-auto h-11 w-3/5 rounded-3xl bg-slate-500/10" />
-            <div className="h-3 w-5/6 rounded-full bg-slate-500/10" />
-            <div className="h-3 w-1/2 rounded-full bg-slate-500/10" />
-          </div>
-        )}
-
-        {empty && chatLoaded && (showStarters || isHandsFree) && (
-          <div className="flex min-h-full flex-col items-center justify-center gap-6 py-4">
-            <div
-              aria-hidden="true"
-              className={`steward-orb ${isHandsFree ? 'size-[min(36vw,20dvh)]' : 'size-16'}`}
-              data-muted={isHandsFree && !handsFree.isListening}
-              style={{ '--level': isHandsFree ? handsFree.audioLevel : 0 } as React.CSSProperties}
-            />
-            <div className="space-y-2 text-center">
-              <h2 className="text-balance text-lg font-semibold text-slate-950 dark:text-white">
-                {isHandsFree ? 'Hands-free voice' : 'How can I help?'}
-              </h2>
-              {isHandsFree && (
-                <p className="max-w-[28ch] text-pretty text-sm text-slate-600 dark:text-slate-400">
-                  {!voiceEnabled ? 'Enable Voice-to-Text on your Mac to get started.'
-                    : isPaused ? 'Resume Steward to use voice.'
-                    : handsFree.muted ? 'Tap the mic to start listening.'
-                    : 'Speak naturally. Steward sends your message when you pause.'}
-                </p>
-              )}
+        <div
+          ref={threadRef}
+          className={`flex min-h-full flex-col px-4 py-3 [&>*]:shrink-0 ${live ? 'justify-end gap-4' : 'gap-6'}`}
+        >
+          {empty && chatLoaded && live && (
+            <div className="my-auto flex flex-col items-center gap-2 text-center">
+              <img src="/icon.svg" alt="" className="size-9" />
+              <h2 className="text-base font-semibold text-slate-950 dark:text-white">Steward</h2>
+              <p className="max-w-[30ch] text-sm text-slate-600 dark:text-slate-400">
+                {isHandsFree && handsFree.isListening
+                  ? 'Speak naturally. I’ll send your message when you pause.'
+                  : 'Ask me to do something on your Mac. My replies will appear here.'}
+              </p>
             </div>
-            {!isHandsFree && (
-              <div className="w-full max-w-xs divide-y divide-slate-950/7 dark:divide-white/8">
-                {STARTER_PROMPTS.map(({ icon: Icon, label, prompt }) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    onClick={() => void submitPrompt(prompt)}
-                    className="flex min-h-13 w-full items-center gap-3 px-2 text-left text-[0.9375rem] font-medium text-slate-800 active:bg-slate-900/5 dark:text-slate-100 dark:active:bg-white/5"
-                  >
-                    <Icon className="size-4 shrink-0 stroke-emerald-700 dark:stroke-emerald-400" />
-                    <span className="min-w-0 flex-1">{label}</span>
-                    <ChevronRight className="size-4 shrink-0 stroke-slate-400 dark:stroke-slate-500" />
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {messages.map((m) => {
-          const linkedConf = m.confirmationId
-            ? confirmations.find((c) => c.id === m.confirmationId)
-            : undefined;
-          const isUser = m.role === 'user';
-
-          if (isUser) {
-            return (
-              <div key={m.id} className="flex flex-col items-end">
-                <div className="max-w-[85%] space-y-2">
-                  {m.attachments && m.attachments.length > 0 && (
-                    <MessageAttachmentsGrid
-                      attachments={m.attachments}
-                      isUser
-                      onPreviewImage={onPreviewImage}
-                    />
-                  )}
-                  {m.markdown.trim() && (
-                    <div className="rounded-3xl rounded-br-lg bg-emerald-600/9 px-4 py-2.5 dark:bg-emerald-400/12">
-                      <MarkdownView content={m.markdown} variant="user" />
-                    </div>
-                  )}
-                </div>
-                <span className="text-xs text-slate-500 dark:text-slate-400 mt-1 px-1 tabular-nums">
-                  {relativeTimeAgo(m.timestamp)}
-                </span>
-              </div>
-            );
-          }
-
-          return (
-            <div key={m.id} className="flex flex-col items-start">
-              <div className="w-full min-w-0">
-                <MessageTraceDrawer
-                  trace={m.trace}
-                  steps={m.steps}
-                  durationMs={m.durationMs}
-                  model={m.model}
-                  onInspectItem={(item) =>
-                    router.openSheet({ kind: 'trace', traceId: item.id, traceMsgId: m.id })
-                  }
-                />
-
-                <MarkdownView content={m.markdown} />
-
-                {m.attachments && m.attachments.length > 0 && (
-                  <div className="mt-3">
-                    <MessageAttachmentsGrid attachments={m.attachments} onPreviewImage={onPreviewImage} />
-                  </div>
-                )}
-
-                {m.proactiveAlerts && m.proactiveAlerts.length > 0 && (
-                  <ProactiveAlertsBlock
-                    alerts={m.proactiveAlerts}
-                    onTriggerPrompt={(p, tid) => void submitPrompt(p, { taskContextId: tid })}
-                    onOpenTask={onOpenTask}
-                  />
-                )}
-
-                {m.taskUpdates && m.taskUpdates.length > 0 && (
-                  <TaskUpdatesBlock updates={m.taskUpdates} liveTasks={tasks} onOpenTask={onOpenTask} />
-                )}
-
-                {m.interactivePrompt && (
-                  <InteractiveQuestionCard
-                    prompt={m.interactivePrompt}
-                    disabled={busy}
-                    onSubmitAnswer={(ans) =>
-                      void submitPrompt(ans.displayText, {
-                        replyToMessageId: m.id,
-                        taskContextId: m.interactivePrompt?.taskId,
-                        selectedOptionIds: ans.selectedOptionIds,
-                        customAnswer: ans.customAnswer,
-                      })
-                    }
-                  />
-                )}
-
-                {m.suggestedActions &&
-                  m.suggestedActions.length > 0 &&
-                  m.id === messages[messages.length - 1]?.id && (
-                    <SuggestedActionsBar
-                      actions={m.suggestedActions}
-                      disabled={busy}
-                      onSelect={handleSuggestedAction}
-                    />
-                  )}
-
-                {m.screenshotUrl && (
-                  <button
-                    type="button"
-                    onClick={() => onPreviewImage(m.screenshotUrl!, 'Host Screenshot')}
-                    className="mt-3 block w-full overflow-hidden rounded-2xl border border-slate-200/80 dark:border-white/[0.08] text-left active:opacity-90"
-                  >
-                    <img
-                      src={m.screenshotUrl}
-                      alt="Host screenshot"
-                      loading="lazy"
-                      decoding="async"
-                      className="w-full block"
-                    />
-                    <div className="px-3 py-1.5 bg-white text-slate-500 dark:bg-[#12151c] dark:text-[#9ba3b4] text-[12px]">
-                      Tap to zoom
-                    </div>
-                  </button>
-                )}
-
-                {m.screenshots && (m.screenshots.beforeUrl || m.screenshots.afterUrl) && (
-                  <div
-                    className={`grid gap-2 mt-3 ${
-                      m.screenshots.beforeUrl && m.screenshots.afterUrl ? 'grid-cols-2' : 'grid-cols-1'
-                    }`}
-                  >
-                    {m.screenshots.beforeUrl && (
-                      <button
-                        type="button"
-                        onClick={() => onPreviewImage(m.screenshots!.beforeUrl!, 'Before Action')}
-                        className="text-left active:opacity-90"
-                      >
-                        <div className="text-[12px] text-slate-500 dark:text-[#9ba3b4] mb-1 font-medium">Before</div>
-                        <img
-                          src={m.screenshots.beforeUrl}
-                          alt="Before"
-                          loading="lazy"
-                          decoding="async"
-                          className="rounded-xl border border-slate-200/80 dark:border-white/[0.08] w-full"
-                        />
-                      </button>
-                    )}
-                    {m.screenshots.afterUrl && (
-                      <button
-                        type="button"
-                        onClick={() => onPreviewImage(m.screenshots!.afterUrl!, 'After Action')}
-                        className="text-left active:opacity-90"
-                      >
-                        <div className="text-[12px] text-slate-500 dark:text-[#9ba3b4] mb-1 font-medium">After</div>
-                        <img
-                          src={m.screenshots.afterUrl}
-                          alt="After"
-                          loading="lazy"
-                          decoding="async"
-                          className="rounded-xl border border-slate-200/80 dark:border-white/[0.08] w-full"
-                        />
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {linkedConf && linkedConf.status === 'pending' && (
-                  <div className="mt-3 grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onResolveConfirmation(linkedConf.id, false)}
-                      className="h-11 rounded-xl bg-white border border-slate-200/80 active:bg-slate-100 text-slate-800 dark:bg-[#181c26] dark:border-white/[0.08] dark:text-slate-100 font-semibold text-[14px] flex items-center justify-center gap-1.5"
-                    >
-                      <X className="w-4 h-4" />
-                      <span>Deny</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onResolveConfirmation(linkedConf.id, true)}
-                      className="h-11 rounded-xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[14px] flex items-center justify-center gap-1.5"
-                    >
-                      <Check className="w-4 h-4" />
-                      <span>Approve</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <span className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 px-0.5 tabular-nums">
-                {relativeTimeAgo(m.timestamp)}
-              </span>
+          )}
+          {empty && !chatLoaded && (
+            <div role="status" aria-label="Loading conversation" className="space-y-6 pt-6 motion-safe:animate-pulse">
+              <div className="ml-auto h-11 w-3/5 rounded-3xl bg-slate-500/10" />
+              <div className="h-3 w-5/6 rounded-full bg-slate-500/10" />
+              <div className="h-3 w-1/2 rounded-full bg-slate-500/10" />
             </div>
-          );
-        })}
+          )}
 
-        {showPendingBubble && (
-          <div className="flex flex-col items-end">
-            <div className="max-w-[85%] space-y-2 opacity-80">
-              {pendingUserAttachments.length > 0 && (
-                <MessageAttachmentsGrid
-                  attachments={pendingUserAttachments}
-                  isUser
-                  onPreviewImage={onPreviewImage}
-                />
-              )}
-              {pendingUserText && (
-                <div className="rounded-3xl rounded-br-lg bg-emerald-600/9 px-4 py-2.5 text-[0.90625rem] text-emerald-900 [overflow-wrap:anywhere] dark:bg-emerald-400/12 dark:text-emerald-50">
-                  {pendingUserText}
+          {empty && chatLoaded && !live && (showStarters || isHandsFree) && (
+            <div className="my-auto flex flex-col items-center justify-center gap-6 py-4">
+              <div
+                aria-hidden="true"
+                className={`steward-orb ${isHandsFree ? 'size-[min(36vw,20dvh)]' : 'size-16'}`}
+                data-muted={isHandsFree && !handsFree.isListening}
+                style={{ '--level': isHandsFree ? handsFree.audioLevel : 0 } as React.CSSProperties}
+              />
+              <div className="space-y-2 text-center">
+                <h2 className="text-balance text-lg font-semibold text-slate-950 dark:text-white">
+                  {isHandsFree ? 'Hands-free voice' : 'How can I help?'}
+                </h2>
+                {isHandsFree && (
+                  <p className="max-w-[28ch] text-pretty text-sm text-slate-600 dark:text-slate-400">
+                    {!voiceEnabled ? 'Enable Voice-to-Text on your Mac to get started.'
+                      : isPaused ? 'Resume Steward to use voice.'
+                      : handsFree.muted ? 'Tap the mic to start listening.'
+                      : 'Speak naturally. Steward sends your message when you pause.'}
+                  </p>
+                )}
+              </div>
+              {!isHandsFree && (
+                <div className="w-full max-w-xs divide-y divide-slate-950/7 dark:divide-white/8">
+                  {STARTER_PROMPTS.map(({ icon: Icon, label, prompt }) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => void submitPrompt(prompt)}
+                      className="flex min-h-13 w-full items-center gap-3 px-2 text-left text-[0.9375rem] font-medium text-slate-800 active:bg-slate-900/5 dark:text-slate-100 dark:active:bg-white/5"
+                    >
+                      <Icon className="size-4 shrink-0 stroke-emerald-700 dark:stroke-emerald-400" />
+                      <span className="min-w-0 flex-1">{label}</span>
+                      <ChevronRight className="size-4 shrink-0 stroke-slate-400 dark:stroke-slate-500" />
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
-          </div>
-        )}
+          )}
 
-        {/* Compact Live Run Status + Immediate Streaming Text */}
-        {isRunning && activeRun && (
-          <LiveActivityCard
-            run={activeRun}
-            onStop={isHandsFree || showStopInComposer ? undefined : handleStop}
-            stopping={stopping}
-            onInspectItem={(item) =>
-              router.openSheet({ kind: 'trace', traceId: item.id, traceMsgId: 'live' })
-            }
+          <ConversationRows
+            messages={messages}
+            confirmations={confirmations}
+            tasks={tasks}
+            live={live}
+            busy={busy}
+            actions={rowActions}
+            onOpenTask={onOpenTask}
+            onResolveConfirmation={onResolveConfirmation}
+            onPreviewImage={onPreviewImage}
           />
-        )}
 
-        {!isRunning && (submitting || awaitingReplySince !== null) && (
-          <div role="status" className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
-            <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
-            <span>Thinking…</span>
-          </div>
-        )}
-
-        {sendError && (
-          <div className="rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 dark:bg-rose-500/12 dark:border-rose-500/30 dark:text-rose-200 px-3.5 py-3 flex items-start justify-between gap-2 text-[13px]">
-            <div className="flex items-start gap-2 min-w-0">
-              <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-              <span>{sendError}</span>
+          {showPendingBubble && (
+            <div className="flex flex-col items-end">
+              <div className="max-w-[85%] space-y-2 opacity-80">
+                {pendingUserAttachments.length > 0 && (
+                  <MessageAttachmentsGrid
+                    attachments={pendingUserAttachments}
+                    isUser
+                    onPreviewImage={onPreviewImage}
+                  />
+                )}
+                {pendingUserText && (
+                  <div className="rounded-[20px] rounded-br-md bg-(--surface-2) px-3.5 py-2.5 text-[0.90625rem] text-slate-900 [overflow-wrap:anywhere] dark:text-slate-100">
+                    {pendingUserText}
+                  </div>
+                )}
+              </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setSendError(null)}
-              aria-label="Dismiss error"
-              className="w-11 h-11 -mr-2 -my-2 rounded-xl flex items-center justify-center shrink-0"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        )}
+          )}
 
-        <div ref={bottomRef} />
+          {/* Compact Live Run Status + Immediate Streaming Text */}
+          {live && isRunning && activeRun && (
+            <div className="space-y-2">
+              <div className="flex min-h-6 items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
+                <Loader2 className="size-4 shrink-0 animate-spin text-emerald-500" />
+                <span className="min-w-0 flex-1 truncate">{activeRun.statusText || 'Working on your Mac…'}</span>
+                {!isHandsFree && !showStopInComposer && (
+                  <button type="button" disabled={stopping} onClick={handleStop}
+                    className="min-h-11 min-w-11 rounded-xl px-2 active:bg-slate-500/10">Stop</button>
+                )}
+              </div>
+              {activeRun.streamingMarkdown && <MarkdownView content={activeRun.streamingMarkdown} />}
+            </div>
+          )}
+          {!live && isRunning && activeRun && (
+            <LiveActivityCard
+              run={activeRun}
+              onStop={isHandsFree || showStopInComposer ? undefined : handleStop}
+              stopping={stopping}
+              onInspectItem={(item) =>
+                router.openSheet({ kind: 'trace', traceId: item.id, traceMsgId: 'live' })
+              }
+            />
+          )}
+
+          {!isRunning && (submitting || awaitingReplySince !== null) && (
+            <div role="status" className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300">
+              <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
+              <span>Thinking…</span>
+            </div>
+          )}
+
+          {sendError && (
+            <div className="rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 dark:bg-rose-500/12 dark:border-rose-500/30 dark:text-rose-200 px-3.5 py-3 flex items-start justify-between gap-2 text-[13px]">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <span>{sendError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSendError(null)}
+                aria-label="Dismiss error"
+                className="w-11 h-11 -mr-2 -my-2 rounded-xl flex items-center justify-center shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </div>
       </div>
 
-      <div className="shrink-0 space-y-2 px-3.5 pt-2 pb-3">
+      <div className="relative shrink-0 space-y-2 px-3.5 pt-2 pb-3">
+        {showLatest && (
+          <button type="button" aria-label="Jump to latest message" onClick={jumpToLatest}
+            className="absolute right-4 bottom-full flex size-11 items-center justify-center rounded-full bg-(--surface-1) text-slate-800 ring-1 ring-slate-900/10 active:scale-95 dark:text-white dark:ring-white/15">
+            <ArrowDown className="size-5" />
+          </button>
+        )}
         {isPaused && (
           <div className="px-3.5 py-2 rounded-2xl bg-amber-50 border border-amber-200/90 dark:bg-amber-500/10 dark:border-amber-500/25 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-[12.5px] text-amber-900 dark:text-amber-200 min-w-0">
@@ -1054,38 +938,45 @@ export const GeneralChat: React.FC<Props> = React.memo(({
                   e.preventDefault();
                   if (hasComposerContent) {
                     if (showComposerMenu) router.closeSheet();
-                    void submitPrompt(draft);
+                    if (live && isRunning && isVoiceStopCommand(draft.trim())) {
+                      setDraft('');
+                      void handleStop();
+                    } else {
+                      void submitPrompt(draft);
+                    }
                   }
                 }}
-                className="flex items-end rounded-[1.75rem] bg-(--surface-1) p-1.5 shadow-[0_3px_16px_rgba(15,23,42,0.06)] ring-1 ring-slate-950/8 focus-within:ring-emerald-600/45 dark:shadow-none dark:ring-white/12 dark:focus-within:ring-emerald-400/50"
+                className="flex items-end rounded-[1.75rem] bg-white p-1.5 ring-1 ring-slate-950/10 focus-within:ring-emerald-600/45 dark:bg-[#1a1e25] dark:ring-white/10 dark:focus-within:ring-emerald-400/50"
               >
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (tasks.length > 0) {
-                      if (showComposerMenu) {
-                        router.closeSheet();
+                {!live && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (tasks.length > 0) {
+                        if (showComposerMenu) {
+                          router.closeSheet();
+                        } else {
+                          router.openSheet({ kind: 'composer-menu' });
+                        }
                       } else {
-                        router.openSheet({ kind: 'composer-menu' });
+                        router.openSheet({ kind: 'attach' });
                       }
-                    } else {
-                      router.openSheet({ kind: 'attach' });
-                    }
-                  }}
-                  disabled={submitting && tasks.length === 0}
-                  aria-label={tasks.length > 0 ? 'Add to message' : 'Attach media'}
-                  aria-haspopup="dialog"
-                  aria-expanded={tasks.length > 0 ? showComposerMenu : undefined}
-                  className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-40 ${
-                    showComposerMenu
-                      ? 'bg-slate-100 text-slate-900 dark:bg-white/[0.1] dark:text-white'
-                      : media.items.length > 0 || activeTaskContext
-                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
-                        : 'text-slate-500 active:bg-slate-100 dark:text-[#687182] dark:active:bg-white/[0.06]'
-                  }`}
-                >
-                  <Plus className={`w-[18px] h-[18px] transition-transform duration-150 ${showComposerMenu ? 'rotate-45' : ''}`} />
-                </button>
+                    }}
+                    disabled={submitting && tasks.length === 0}
+                    aria-label={tasks.length > 0 ? 'Add to message' : 'Attach media'}
+                    aria-haspopup="dialog"
+                    aria-expanded={tasks.length > 0 ? showComposerMenu : undefined}
+                    className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 transition active:scale-95 disabled:opacity-40 ${
+                      showComposerMenu
+                        ? 'bg-slate-100 text-slate-900 dark:bg-white/[0.1] dark:text-white'
+                        : media.items.length > 0 || activeTaskContext
+                          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
+                          : 'text-slate-500 active:bg-slate-100 dark:text-[#687182] dark:active:bg-white/[0.06]'
+                    }`}
+                  >
+                    <Plus className={`w-[18px] h-[18px] transition-transform duration-150 ${showComposerMenu ? 'rotate-45' : ''}`} />
+                  </button>
+                )}
 
                 <textarea
                   ref={textareaRef}
@@ -1099,7 +990,7 @@ export const GeneralChat: React.FC<Props> = React.memo(({
                   onFocus={() => {
                     if (showComposerMenu) router.closeSheet();
                   }}
-                  onPaste={media.handlePaste}
+                  onPaste={live ? undefined : media.handlePaste}
                   enterKeyHint="enter"
                   placeholder={
                     isRunning
@@ -1108,9 +999,9 @@ export const GeneralChat: React.FC<Props> = React.memo(({
                         ? 'Add a note…'
                         : activeTaskContext
                           ? `Message #${activeTaskContext.shortId}…`
-                          : 'Ask Steward…'
+                          : live ? 'Message Steward' : 'Ask Steward'
                   }
-                  className="flex-1 min-w-0 min-h-[44px] max-h-[120px] bg-transparent px-1 py-2.5 text-base text-slate-950 placeholder:text-slate-500 focus:outline-none dark:text-[#f4f6fa] dark:placeholder:text-slate-400 resize-none"
+                  className={`min-h-11 max-h-[120px] min-w-0 flex-1 resize-none bg-transparent py-2.5 text-base text-slate-950 placeholder:text-slate-500 focus:outline-none dark:text-[#f4f6fa] dark:placeholder:text-slate-400 ${live ? 'px-3' : 'px-1'}`}
                 />
 
                 <VoiceMicButton voice={voice} enabled={voiceEnabled} disabled={media.isUploading} />
@@ -1125,7 +1016,7 @@ export const GeneralChat: React.FC<Props> = React.memo(({
                   >
                     {stopping ? <Loader2 className="w-4 h-4 animate-spin" /> : <Square className="w-3.5 h-3.5 fill-current" />}
                   </button>
-                ) : showLiveButton ? (
+                ) : showHandsFreeButton ? (
                   <button
                     type="button"
                     aria-label={voiceEnabled ? 'Enable Hands-Free mode' : 'Set up hands-free voice'}
@@ -1134,17 +1025,17 @@ export const GeneralChat: React.FC<Props> = React.memo(({
                       if (!isPaused && !effectiveHandsFreeMuted) unlockHandsFreeAudioGesture();
                       onToggleHandsFree();
                     }}
-                    className="flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-slate-950 pl-3 pr-3.5 text-sm font-medium text-white active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 dark:bg-slate-100 dark:text-slate-950"
+                    className="flex h-11 shrink-0 items-center gap-1.5 rounded-full bg-emerald-700 pl-2.5 pr-3 text-sm font-semibold text-white active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 dark:bg-[#57e5b2] dark:text-[#0d251c]"
                   >
                     <AudioLines className="size-4 shrink-0" />
-                    Live
+                    Hands-free
                   </button>
                 ) : (
                   <button
                     type="submit"
                     disabled={submitting || media.isUploading || voice.state === 'transcribing' || !hasComposerContent}
                     aria-label={isRunning ? 'Queue message' : 'Send message'}
-                    className="w-11 h-11 rounded-full bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 active:scale-95 disabled:opacity-30 flex items-center justify-center shrink-0 transition"
+                    className="w-11 h-11 rounded-full bg-emerald-700 text-white dark:bg-[#57e5b2] dark:text-slate-950 active:scale-95 disabled:opacity-30 flex items-center justify-center shrink-0 transition"
                   >
                     {submitting || media.isUploading ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowUp className="w-5 h-5" />}
                   </button>
@@ -1229,3 +1120,209 @@ export const GeneralChat: React.FC<Props> = React.memo(({
   );
 });
 GeneralChat.displayName = 'GeneralChat';
+
+type RowProps = Pick<Props, 'messages' | 'confirmations' | 'tasks' | 'onOpenTask' | 'onResolveConfirmation' | 'onPreviewImage'> & {
+  live: boolean;
+  busy: boolean;
+  actions: React.RefObject<{
+    submitPrompt: (text: string, extra?: PromptOptions) => Promise<void>;
+    handleSuggestedAction: (action: SuggestedAction) => void;
+  }>;
+};
+
+// Keep recording ticks, draft edits and streaming updates out of the message history.
+const ConversationRows = React.memo(function ConversationRows({
+  messages, confirmations, tasks, onOpenTask, onResolveConfirmation, onPreviewImage, live, busy, actions,
+}: RowProps) {
+  const router = useRouter();
+  return (
+    <>
+      {messages.map((m) => {
+        const linkedConf = m.confirmationId
+          ? confirmations.find((c) => c.id === m.confirmationId)
+          : undefined;
+        const isUser = m.role === 'user';
+
+        if (isUser) {
+          return (
+            <div key={m.id} className="flex flex-col items-end">
+              <div className="max-w-[85%] space-y-2">
+                {m.attachments && m.attachments.length > 0 && (
+                  <MessageAttachmentsGrid
+                    attachments={m.attachments}
+                    isUser
+                    onPreviewImage={onPreviewImage}
+                  />
+                )}
+                {m.markdown.trim() && (
+                  <div className="rounded-[20px] rounded-br-md bg-(--surface-2) px-3.5 py-2.5">
+                    <MarkdownView content={m.markdown} variant={live ? 'default' : 'user'} />
+                  </div>
+                )}
+              </div>
+              {!live && <span className="text-xs text-slate-500 dark:text-slate-400 mt-1 px-1 tabular-nums">
+                {relativeTimeAgo(m.timestamp)}
+              </span>}
+            </div>
+          );
+        }
+
+        return (
+          <div key={m.id} className="flex flex-col items-start">
+            <div className="w-full min-w-0">
+              {live ? (
+                <div className="mb-1.5 flex items-center gap-2 text-sm font-semibold text-slate-950 dark:text-white">
+                  <img src="/icon.svg" alt="" className="size-5" />
+                  Steward
+                  <time dateTime={m.timestamp} className="text-xs font-normal tabular-nums text-slate-500 dark:text-slate-400">
+                    {relativeTimeAgo(m.timestamp)}
+                  </time>
+                </div>
+              ) : (
+                <MessageTraceDrawer
+                  trace={m.trace}
+                  steps={m.steps}
+                  durationMs={m.durationMs}
+                  model={m.model}
+                  onInspectItem={(item) =>
+                    router.openSheet({ kind: 'trace', traceId: item.id, traceMsgId: m.id })
+                  }
+                />
+              )}
+
+              <MarkdownView content={m.markdown} />
+
+              {m.attachments && m.attachments.length > 0 && (
+                <div className="mt-3">
+                  <MessageAttachmentsGrid attachments={m.attachments} onPreviewImage={onPreviewImage} />
+                </div>
+              )}
+
+              {m.proactiveAlerts && m.proactiveAlerts.length > 0 && (
+                <ProactiveAlertsBlock
+                  alerts={m.proactiveAlerts}
+                  onTriggerPrompt={(p, tid) => void actions.current.submitPrompt(p, { taskContextId: tid })}
+                  onOpenTask={onOpenTask}
+                />
+              )}
+
+              {m.taskUpdates && m.taskUpdates.length > 0 && (
+                <TaskUpdatesBlock updates={m.taskUpdates} liveTasks={tasks} onOpenTask={onOpenTask} />
+              )}
+
+              {m.interactivePrompt && (
+                <InteractiveQuestionCard
+                  prompt={m.interactivePrompt}
+                  disabled={busy}
+                  onSubmitAnswer={(ans) =>
+                    void actions.current.submitPrompt(ans.displayText, {
+                      replyToMessageId: m.id,
+                      taskContextId: m.interactivePrompt?.taskId,
+                      selectedOptionIds: ans.selectedOptionIds,
+                      customAnswer: ans.customAnswer,
+                    })
+                  }
+                />
+              )}
+
+              {m.suggestedActions &&
+                m.suggestedActions.length > 0 &&
+                m.id === messages[messages.length - 1]?.id && (
+                  <SuggestedActionsBar
+                    actions={m.suggestedActions}
+                    disabled={busy}
+                    onSelect={(action) => actions.current.handleSuggestedAction(action)}
+                  />
+                )}
+
+              {m.screenshotUrl && (
+                <button
+                  type="button"
+                  onClick={() => onPreviewImage(m.screenshotUrl!, 'Host Screenshot')}
+                  className="mt-3 block w-full overflow-hidden rounded-2xl border border-slate-200/80 dark:border-white/[0.08] text-left active:opacity-90"
+                >
+                  <img
+                    src={m.screenshotUrl}
+                    alt="Host screenshot"
+                    loading="lazy"
+                    decoding="async"
+                    className="w-full block"
+                  />
+                  <div className="px-3 py-1.5 bg-white text-slate-500 dark:bg-[#12151c] dark:text-[#9ba3b4] text-[12px]">
+                    Tap to zoom
+                  </div>
+                </button>
+              )}
+
+              {m.screenshots && (m.screenshots.beforeUrl || m.screenshots.afterUrl) && (
+                <div
+                  className={`grid gap-2 mt-3 ${
+                    m.screenshots.beforeUrl && m.screenshots.afterUrl ? 'grid-cols-2' : 'grid-cols-1'
+                  }`}
+                >
+                  {m.screenshots.beforeUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onPreviewImage(m.screenshots!.beforeUrl!, 'Before Action')}
+                      className="text-left active:opacity-90"
+                    >
+                      <div className="text-[12px] text-slate-500 dark:text-[#9ba3b4] mb-1 font-medium">Before</div>
+                      <img
+                        src={m.screenshots.beforeUrl}
+                        alt="Before"
+                        loading="lazy"
+                        decoding="async"
+                        className="rounded-xl border border-slate-200/80 dark:border-white/[0.08] w-full"
+                      />
+                    </button>
+                  )}
+                  {m.screenshots.afterUrl && (
+                    <button
+                      type="button"
+                      onClick={() => onPreviewImage(m.screenshots!.afterUrl!, 'After Action')}
+                      className="text-left active:opacity-90"
+                    >
+                      <div className="text-[12px] text-slate-500 dark:text-[#9ba3b4] mb-1 font-medium">After</div>
+                      <img
+                        src={m.screenshots.afterUrl}
+                        alt="After"
+                        loading="lazy"
+                        decoding="async"
+                        className="rounded-xl border border-slate-200/80 dark:border-white/[0.08] w-full"
+                      />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {linkedConf && linkedConf.status === 'pending' && (
+                <div className="mt-3 grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onResolveConfirmation(linkedConf.id, false)}
+                    className="h-11 rounded-xl bg-white border border-slate-200/80 active:bg-slate-100 text-slate-800 dark:bg-[#181c26] dark:border-white/[0.08] dark:text-slate-100 font-semibold text-[14px] flex items-center justify-center gap-1.5"
+                  >
+                    <X className="w-4 h-4" />
+                    <span>Deny</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onResolveConfirmation(linkedConf.id, true)}
+                    className="h-11 rounded-xl bg-emerald-600 active:bg-emerald-700 text-white dark:bg-emerald-500 dark:active:bg-emerald-400 dark:text-slate-950 font-semibold text-[14px] flex items-center justify-center gap-1.5"
+                  >
+                    <Check className="w-4 h-4" />
+                    <span>Approve</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {!live && <span className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 px-0.5 tabular-nums">
+              {relativeTimeAgo(m.timestamp)}
+            </span>}
+          </div>
+        );
+      })}
+    </>
+  );
+});

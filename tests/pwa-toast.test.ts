@@ -3,7 +3,27 @@ import {
   DEFAULT_TOAST_DURATION_MS,
   computeSwipeOpacity,
   shouldDismissSwipe,
+  toastMessage,
 } from '../packages/pwa/src/components/Toast';
+
+describe('Compact toast text', () => {
+  it('uses a single short acknowledgement for routine actions', () => {
+    expect(toastMessage({ title: 'Approved', body: 'Action approved for Steward.' })).toBe('Approved');
+    expect(toastMessage({ title: 'App Launched', body: 'Opened Notes on your Mac' })).toBe('Opened Notes on your Mac');
+  });
+
+  it('keeps the specific error and context even for longer messages', () => {
+    const body = 'Could not reconnect to the host. Check that your Mac is awake and connected.';
+    expect(toastMessage({ title: 'Error', body })).toBe(body);
+    expect(toastMessage({ title: 'Resume Failed', body })).toBe(`Resume Failed · ${body}`);
+  });
+
+  it('handles blank or repeated notification fields without extra separators', () => {
+    expect(toastMessage({ title: 'Mic muted', body: ' ' })).toBe('Mic muted');
+    expect(toastMessage({ title: '', body: 'Connected' })).toBe('Connected');
+    expect(toastMessage({ title: 'Connected', body: ' Connected ' })).toBe('Connected');
+  });
+});
 
 describe('PWA Toast swipe-to-dismiss helpers', () => {
   it('preserves the 4200ms auto-dismiss timing', () => {

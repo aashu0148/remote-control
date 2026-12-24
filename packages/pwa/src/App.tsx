@@ -7,6 +7,7 @@ import {
   ListChecks,
   Loader2,
   MessageSquare,
+  Radio,
   RefreshCw,
   WifiOff,
 } from 'lucide-react';
@@ -58,6 +59,7 @@ import {
   type AuthStatus,
   type ChatMessage,
   type ChatRunState,
+  type ClientViewportContext,
   type ConfirmationRequest,
   type ControlStatus,
   type HostHealth,
@@ -141,6 +143,27 @@ export const App: React.FC = () => {
   const selectedWindowId: string | null = page.kind === 'window' ? page.windowId : null;
   const selectedTaskId: string | null = page.kind === 'task' ? page.taskId : null;
   const activeTaskContextId: string | null = page.kind === 'chat' ? page.contextTaskId : null;
+  // iOS can resize only the visual viewport when its keyboard opens.
+  const shellRef = useRef<HTMLDivElement>(null);
+  const conversationOpen = tab === 'chat' || tab === 'live';
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const shell = shellRef.current;
+    if (!viewport || !shell || !conversationOpen) return;
+    const resize = () => {
+      if (viewport.scale !== 1) return;
+      shell.style.height = `${viewport.height}px`;
+      shell.toggleAttribute('data-compact', viewport.height < 575);
+    };
+    resize();
+    viewport.addEventListener('resize', resize);
+    return () => {
+      shell.style.removeProperty('height');
+      shell.removeAttribute('data-compact');
+      viewport.removeEventListener('resize', resize);
+    };
+  }, [conversationOpen, authStatus?.authenticated]);
+
   const liveViewOpen = page.kind === 'live';
   const liveWindowId: string | null = page.kind === 'live' ? page.windowId : null;
 
@@ -773,10 +796,6 @@ export const App: React.FC = () => {
     })();
   }, [showToast]);
 
-  const handleStopGeneralRun = useCallback(async () => {
-    await api.cancelChat('general');
-  }, []);
-
   const handleRefreshAudit = useCallback(() => {
     void api
       .getAudit(150)
@@ -1074,15 +1093,17 @@ export const App: React.FC = () => {
     void checkAuth();
   }, [router, checkAuth]);
 
-  const chatClientContext = useMemo(
+  const chatClientContext = useMemo<ClientViewportContext>(
     () => ({
-      activeTab: tab,
+      // The host identifies Live by route + liveViewActive and expects the legacy tab enum.
+      activeTab: tab === 'live' ? 'now' : tab,
+      liveViewWindowId: liveWindowId ?? undefined,
       route: typeof window !== 'undefined' ? window.location.pathname + window.location.search : undefined,
       lastViewedWindowId: lastViewedWindowIdRef.current,
       lastViewedTaskId: activeTaskContextId ?? lastViewedTaskIdRef.current,
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [tab, page, activeTaskContextId],
+    [tab, page, activeTaskContextId, liveWindowId],
   );
 
   const liveActivity: LiveActivitySummary | null = useMemo(() => {
@@ -1174,10 +1195,10 @@ export const App: React.FC = () => {
     page.kind === 'task' ||
     (page.kind === 'host' && hostDrilldown !== null);
   const showTopHeader = !isDetailScreen;
-  const showBottomNav = !liveViewOpen && page.kind !== 'window' && page.kind !== 'task';
+  const showBottomNav = page.kind !== 'window' && page.kind !== 'task';
 
   return (
-    <div className="h-[100dvh] w-full max-w-[430px] mx-auto flex flex-col overflow-hidden bg-[#f5f6f8] dark:bg-[#090b0f] relative">
+    <div ref={shellRef} data-toast={toast ? true : undefined} className="group/shell relative mx-auto flex h-[100dvh] w-full max-w-[430px] flex-col overflow-hidden bg-[#f5f6f8] dark:bg-[#090b0f]">
       {showTopHeader && (
         <HostHeader
           health={health}
@@ -1198,7 +1219,7 @@ export const App: React.FC = () => {
 
       {/* Main Flex Viewport */}
       <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
-        {liveViewOpen ? (
+        {liveViewOpen && (
           <LiveView
             targetWindow={liveWindow}
             windows={windows}
@@ -1207,15 +1228,13 @@ export const App: React.FC = () => {
             overlays={overlays}
             onClearOverlays={handleClearOverlays}
             liveConfig={liveConfig}
-            activeRun={generalActiveRun}
-            handsFreeMuted={handsFreeMuted}
-            onHandsFreeMutedChange={setHandsFreeMuted}
-            onOpenVoiceSetup={openVoiceSetup}
-            onStopRun={handleStopGeneralRun}
-            voiceEnabled={Boolean(stt?.active)}
-            onBack={handleBackToNow}
+            hostname={health?.hostname}
+            running={generalActiveRun !== null}
+            paused={Boolean(control && control.state !== 'active')}
+            onNotify={showToast}
           />
-        ) : page.kind === 'window' ? (
+        )}
+        {page.kind === 'window' ? (
           selectedWindow ? (
             <WindowDetail
               windowEntry={selectedWindow}
@@ -1400,7 +1419,7 @@ export const App: React.FC = () => {
             onRecheckPending={recheckPendingItems}
             onNotify={showToast}
           />
-        ) : tab === 'chat' ? (
+        ) : conversationOpen ? (
           <GeneralChat
             key={generalChatAfterId}
             messages={generalMessages}
@@ -1451,15 +1470,15 @@ export const App: React.FC = () => {
         )}
       </main>
 
-      {/* Clean 4-Tab Mobile Navigation */}
       {showBottomNav && (
         <nav
           aria-label="Primary navigation"
-          className="shrink-0 safe-bottom bg-white/90 dark:bg-[#0b0d12]/90 backdrop-blur-xl border-t border-slate-200/70 dark:border-white/[0.06] grid grid-cols-4 px-2 pt-1"
+          className="shrink-0 safe-bottom group-data-[compact]/shell:hidden bg-white/90 dark:bg-[#0b0d12]/90 backdrop-blur-xl border-t border-slate-200/70 dark:border-white/[0.06] grid grid-cols-5 px-2 pt-1"
         >
           {[
             { id: 'now' as Tab, label: 'Now', icon: Compass, amberDot: nowAttention, liveDot: false },
             { id: 'tasks' as Tab, label: 'Tasks', icon: ListChecks, amberDot: taskAttention, liveDot: anyTaskChecking },
+            { id: 'live' as Tab, label: 'Live', icon: Radio, amberDot: false, liveDot: false },
             { id: 'chat' as Tab, label: 'Chat', icon: MessageSquare, amberDot: false, liveDot: Boolean(generalActiveRun) },
             {
               id: 'host' as Tab,
@@ -1480,26 +1499,29 @@ export const App: React.FC = () => {
             return (
               <button
                 key={item.id}
+                aria-current={active ? 'page' : undefined}
                 type="button"
                 onClick={() => {
                   if (item.id === 'now') {
                     router.navigatePage({ kind: 'now', showBackground: false });
                   } else if (item.id === 'tasks') {
                     router.navigatePage({ kind: 'tasks', segment: 'active' });
+                  } else if (item.id === 'live') {
+                    if (!liveViewOpen) openLiveView(null);
                   } else if (item.id === 'chat') {
                     router.navigatePage({ kind: 'chat', contextTaskId: null });
                   } else {
                     openHostOverview();
                   }
                 }}
-                className={`min-h-[52px] py-1.5 flex flex-col items-center justify-center gap-1 rounded-2xl transition active:scale-95 ${
+                className={`relative flex min-h-[52px] flex-col items-center justify-center gap-1 rounded-2xl py-1.5 active:scale-95 ${
                   active
-                    ? 'text-slate-950 dark:text-[#f4f6fa]'
-                    : 'text-slate-400 dark:text-[#687182]'
+                    ? 'text-emerald-700 before:absolute before:-top-1 before:h-0.5 before:w-9 before:rounded-full before:bg-current dark:text-[#57e5b2]'
+                    : 'text-slate-500 dark:text-[#a2a9b5]'
                 }`}
               >
                 <div className="relative flex items-center justify-center">
-                  <Icon className="w-[21px] h-[21px]" strokeWidth={active ? 2.2 : 1.8} />
+                  <Icon className={item.id === 'live' ? 'size-[25px] -my-0.5' : 'size-[21px]'} strokeWidth={active ? 2.2 : 1.8} />
                   {item.amberDot && (
                     <span className="absolute -top-0.5 -right-1.5 w-2 h-2 rounded-full bg-amber-500 ring-2 ring-white dark:ring-[#0b0d12]" />
                   )}
@@ -1507,7 +1529,7 @@ export const App: React.FC = () => {
                     <span className="absolute -top-0.5 -right-1.5 w-2 h-2 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-[#0b0d12] animate-pulse" />
                   )}
                 </div>
-                <span className={`text-[12px] tracking-tight ${active ? 'font-semibold' : 'font-medium'}`}>
+                <span className="text-xs font-medium tracking-tight">
                   {item.label}
                 </span>
               </button>

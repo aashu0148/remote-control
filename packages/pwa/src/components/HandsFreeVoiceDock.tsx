@@ -979,8 +979,18 @@ export const HandsFreeVoiceDock: React.FC<HandsFreeVoiceDockProps> = ({
         </div>
       )}
 
-      <div className="flex items-center gap-1 rounded-full bg-(--surface-1) p-1.5 pl-4 shadow-[0_3px_16px_rgba(15,23,42,0.06)] ring-1 ring-slate-950/8 dark:shadow-none dark:ring-white/12">
-        <div className="flex min-w-0 flex-1 items-center gap-3">
+      <div className="flex items-center gap-1 rounded-full bg-white p-1.5 ring-1 ring-slate-950/10 dark:bg-[#1a1e25] dark:ring-white/10">
+        {onExit && (
+          <button
+            type="button"
+            onClick={onExit}
+            aria-label="Exit Hands-Free mode and return to keyboard"
+            className="flex size-11 shrink-0 items-center justify-center rounded-full text-slate-600 active:bg-slate-100 dark:text-slate-300 dark:active:bg-white/10"
+          >
+            <Keyboard className="size-5 shrink-0" />
+          </button>
+        )}
+        <div className="flex min-w-0 flex-1 items-center justify-center gap-3">
           <div
             aria-hidden="true"
             className={`flex h-8 shrink-0 items-center gap-0.5 ${listening ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}
@@ -996,7 +1006,7 @@ export const HandsFreeVoiceDock: React.FC<HandsFreeVoiceDockProps> = ({
               />
             ))}
           </div>
-          <div role="status" className="min-w-0 text-sm font-medium text-slate-800 dark:text-slate-100">
+          <div role="status" className={`min-w-0 text-sm font-medium ${listening ? 'text-emerald-700 dark:text-[#57e5b2]' : 'text-slate-700 dark:text-slate-200'}`}>
             {status}
           </div>
         </div>
@@ -1012,16 +1022,6 @@ export const HandsFreeVoiceDock: React.FC<HandsFreeVoiceDockProps> = ({
             {stopping ? <Loader2 className="size-4 animate-spin" /> : <Square className="size-4 fill-current" />}
           </button>
         )}
-        {onExit && (
-          <button
-            type="button"
-            onClick={onExit}
-            aria-label="Exit Hands-Free mode and return to keyboard"
-            className="flex size-11 shrink-0 items-center justify-center rounded-full text-slate-600 active:bg-slate-100 dark:text-slate-300 dark:active:bg-white/10"
-          >
-            <Keyboard className="size-5 shrink-0" />
-          </button>
-        )}
         <button
           type="button"
           data-testid="hands-free-mic-button"
@@ -1029,9 +1029,9 @@ export const HandsFreeVoiceDock: React.FC<HandsFreeVoiceDockProps> = ({
           onClick={voiceEnabled ? handsFree.toggleMute : onOpenVoiceSetup}
           aria-label={!voiceEnabled ? 'Set up Voice-to-Text' : handsFree.muted ? 'Unmute microphone' : 'Mute microphone'}
           aria-pressed={listening}
-          className={`flex size-12 shrink-0 items-center justify-center rounded-full active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 disabled:opacity-50 ${
+          className={`flex size-11 shrink-0 items-center justify-center rounded-full active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500 disabled:opacity-50 ${
             listening
-              ? 'bg-emerald-700 text-white dark:bg-emerald-400 dark:text-slate-950'
+              ? 'bg-emerald-700 text-white dark:bg-[#57e5b2] dark:text-[#0d251c]'
               : 'bg-slate-100 text-slate-700 dark:bg-white/10 dark:text-slate-200'
           }`}
         >

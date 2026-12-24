@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useSyncExternalStore } from 'react';
 import type { HostDrilldown } from './components/SystemPanel';
 
-export type PrimaryTab = 'now' | 'tasks' | 'chat' | 'host';
+export type PrimaryTab = 'now' | 'tasks' | 'live' | 'chat' | 'host';
 export type TasksSegment = 'active' | 'stale' | 'schedule' | 'done';
 export type TaskWorkspaceTab = 'thread' | 'plan';
 export type AuditActorFilter = 'all' | 'agent' | 'phone';
@@ -383,8 +383,9 @@ export function getActiveTabForPage(page: PageRoute): PrimaryTab {
   switch (page.kind) {
     case 'now':
     case 'window':
-    case 'live':
       return 'now';
+    case 'live':
+      return 'live';
     case 'tasks':
     case 'task':
       return 'tasks';

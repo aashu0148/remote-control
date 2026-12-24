@@ -3,6 +3,7 @@ import {
   type RouterWindowLike,
   buildColdLoadChain,
   createAppRouter,
+  getActiveTabForPage,
   parseRoute,
   serializeRoute,
 } from '../packages/pwa/src/router';
@@ -353,5 +354,12 @@ describe('PWA AppRouter history navigation and Back trapping', () => {
     expect(router.getEphemeralLightboxUrl()).toBeNull();
 
     router.dispose();
+  });
+});
+
+describe('Live tab', () => {
+  it.each(['/live', '/live/win_42'])('selects Live on %s and keeps it selected under controls', (path) => {
+    expect(getActiveTabForPage(parseRoute(path).page)).toBe('live');
+    expect(getActiveTabForPage(parseRoute(path, '?sheet=live-quality').page)).toBe('live');
   });
 });

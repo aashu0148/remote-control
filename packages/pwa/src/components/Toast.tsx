@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { CircleAlert, CircleCheck } from 'lucide-react';
 
 export interface ToastData {
   id: number;
@@ -11,6 +11,17 @@ export const DEFAULT_TOAST_DURATION_MS = 4200;
 export const SWIPE_DRAG_START_PX = 6;
 export const SWIPE_DISMISS_VELOCITY_PX_MS = 0.45;
 export const SWIPE_FLICK_MIN_DISTANCE_PX = 24;
+
+export function toastMessage(toast: Pick<ToastData, 'title' | 'body'>): string {
+  const title = toast.title.trim();
+  const body = toast.body.trim();
+  if (!body || body === title) return title;
+  if (!title || /^(error|app launched|task updated|task completed|task deleted|reminder added)$/i.test(title)) {
+    return body;
+  }
+  if (/^(approved|denied|settings saved|steward active|steward paused)$/i.test(title)) return title;
+  return `${title} · ${body}`;
+}
 
 export function shouldDismissSwipe(
   offsetX: number,
@@ -50,6 +61,8 @@ export const Toast: React.FC<ToastProps> = ({
   const [exitMode, setExitMode] = useState<'none' | 'fade' | 'slide'>('none');
 
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
   const dismissingRef = useRef(false);
   const autoTimerRef = useRef<number | undefined>(undefined);
   const exitTimerRef = useRef<number | undefined>(undefined);
@@ -99,10 +112,10 @@ export const Toast: React.FC<ToastProps> = ({
 
       const exitMs = mode === 'slide' ? 180 : 140;
       exitTimerRef.current = window.setTimeout(() => {
-        onDismiss(toast.id);
+        onDismissRef.current(toast.id);
       }, exitMs);
     },
-    [clearAutoTimer, onDismiss, toast.id],
+    [clearAutoTimer, toast.id],
   );
 
   const startAutoTimer = useCallback(
@@ -213,7 +226,7 @@ export const Toast: React.FC<ToastProps> = ({
     const finalOffset = state.offsetX;
     const finalVelocity = state.velocityX;
     state.pointerId = null;
-    state.axis = null;
+    // Keep the axis until the next pointerdown so a short swipe can't also dismiss by tap.
 
     if (!wasHorizontal || dismissingRef.current) return;
 
@@ -229,7 +242,8 @@ export const Toast: React.FC<ToastProps> = ({
     resumeAutoTimer();
   };
 
-  const isErr = /error|failed|unavailable/i.test(toast.title);
+  const isErr = /error|failed|unavailable|warning|blocked|safety/i.test(toast.title);
+  const Icon = isErr ? CircleAlert : CircleCheck;
   const opacity = exitMode !== 'none' ? 0 : isDragging ? computeSwipeOpacity(offsetX) : 1;
   const transition = isDragging
     ? 'none'
@@ -245,8 +259,8 @@ export const Toast: React.FC<ToastProps> = ({
       : `translate3d(${offsetX}px, 0, 0)`;
 
   return (
-    <div className="pointer-events-none absolute top-[calc(env(safe-area-inset-top)+64px)] inset-x-4 z-50 flex justify-center">
-      <div className="w-full animate-toast-in">
+    <div className="pointer-events-none absolute inset-x-4 top-[calc(env(safe-area-inset-top)+4px)] z-50 flex justify-center">
+      <div className="min-w-0 max-w-full animate-toast-in motion-reduce:animate-none!">
         <div
           ref={cardRef}
           role={isErr ? 'alert' : 'status'}
@@ -262,53 +276,22 @@ export const Toast: React.FC<ToastProps> = ({
             opacity,
             transition,
           }}
-          className={`${
-            exitMode === 'none' ? 'pointer-events-auto' : 'pointer-events-none'
-          } w-full rounded-2xl bg-white/96 dark:bg-[#111622]/96 backdrop-blur-xl border px-4 py-3 shadow-lg dark:shadow-2xl text-left select-none cursor-grab active:cursor-grabbing ${
-            isErr
-              ? 'border-rose-300 dark:border-rose-500/45'
-              : 'border-emerald-300 dark:border-emerald-500/35'
-          }`}
+          className={exitMode === 'none' ? 'pointer-events-auto' : 'pointer-events-none'}
         >
-          <div className="flex items-start gap-2">
-            <div className="flex-1 min-w-0">
-              <div
-                className={`text-[13px] font-semibold ${
-                  isErr ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'
-                }`}
-              >
-                {toast.title}
-              </div>
-              <div className="text-[13px] text-slate-700 dark:text-slate-200 mt-0.5 line-clamp-2 leading-snug">
-                {toast.body}
-              </div>
-            </div>
-            <button
-              type="button"
-              aria-label="Dismiss notification"
-              data-testid="steward-toast-close"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                e.stopPropagation();
-                dismiss('fade');
-              }}
-              className={`shrink-0 -mr-2.5 -mt-1.5 -mb-1.5 min-w-[44px] min-h-[44px] flex items-center justify-center rounded-xl transition active:scale-90 cursor-pointer ${
-                isErr
-                  ? 'text-rose-600/80 active:text-rose-800 dark:text-rose-300/80 dark:active:text-rose-100'
-                  : 'text-slate-500 active:text-slate-800 dark:text-slate-400 dark:active:text-slate-100'
-              }`}
-            >
-              <span
-                className={`w-6 h-6 rounded-full flex items-center justify-center transition-colors ${
-                  isErr
-                    ? 'bg-rose-500/10 active:bg-rose-500/20 dark:bg-rose-400/12 dark:active:bg-rose-400/25'
-                    : 'bg-slate-900/[0.06] active:bg-slate-900/15 dark:bg-white/[0.08] dark:active:bg-white/15'
-                }`}
-              >
-                <X className="w-3.5 h-3.5" strokeWidth={2.25} />
-              </span>
-            </button>
-          </div>
+          <button
+            type="button"
+            data-testid="steward-toast-close"
+            onClick={(e) => {
+              if (e.detail === 0 || dragRef.current.axis === null) dismiss('fade');
+            }}
+            className="flex min-h-12 max-w-full cursor-pointer items-center rounded-3xl py-1 select-none active:scale-[0.98]"
+          >
+            <span className="flex min-w-0 items-center gap-2 rounded-3xl bg-[#242930]/97 px-4 py-2.5 text-left text-sm font-medium text-white shadow-md ring-1 ring-black/5 dark:shadow-none dark:ring-white/12">
+              <Icon aria-hidden="true" className={`size-[17px] shrink-0 ${isErr ? 'text-[#ffb36c]' : 'text-[#57e5b2]'}`} />
+              <span className="min-w-0 [overflow-wrap:anywhere]">{toastMessage(toast)}</span>
+            </span>
+            <span className="sr-only">Dismiss notification</span>
+          </button>
         </div>
       </div>
     </div>
