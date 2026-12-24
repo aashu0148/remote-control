@@ -78,105 +78,140 @@ def read_atspi(target_pid: int):
     print(json.dumps(result))
 
 
-def focus_chat_input(target_pid: int):
+def visible_at(window, x, y):
+    """Conservative X11 overlap check. Never raise a window to find a target."""
+    import subprocess
+    fields = subprocess.check_output(["wmctrl", "-lpG"], text=True, timeout=1)
+    windows = [row.split(maxsplit=7) for row in fields.splitlines() if row.strip()]
+    target = int(window[4:], 16)
+    desktop = next(row[1] for row in windows if int(row[0], 16) == target)
+    inside = False
+    for row in windows:
+        if desktop != "-1" and row[1] not in ("-1", desktop):
+            continue
+        left, top, w, h = map(int, row[3:7])
+        if left <= x < left + w and top <= y < top + h:
+            if int(row[0], 16) != target:
+                return False
+            inside = True
+    return inside
+
+
+def find_control(app, at, kind, point, labels):
+    active = [w for w in app if w and w.getState().contains(at.STATE_ACTIVE)]
+    if len(active) != 1:
+        return None
+    candidates = []
+    pending = [active[0]]
+    # A partial search cannot establish uniqueness.
+    for _ in range(1000):
+        if not pending:
+            break
+        node = pending.pop()
+        if node is None:
+            continue
+        state = node.getState()
+        if not state.contains(at.STATE_SHOWING) or not state.contains(at.STATE_VISIBLE):
+            continue
+        pending.extend(node.getChildAtIndex(i) for i in range(node.childCount))
+        role = node.getRoleName()
+        if not state.contains(at.STATE_ENABLED):
+            continue
+        if kind == "focus":
+            if role not in ("entry", "text", "document web") or not state.contains(at.STATE_EDITABLE):
+                continue
+        elif labels is not None:
+            if role != "push button" or (node.name or "").strip().lower() not in labels:
+                continue
+        elif role not in ("push button", "menu item", "link", "check box", "toggle button", "radio button"):
+            continue
+        rect = node.queryComponent().getExtents(at.DESKTOP_COORDS)
+        if rect.width <= 0 or rect.height <= 0:
+            continue
+        if kind == "focus" and (rect.width < 120 or rect.height < 20):
+            continue
+        if point and not (rect.x <= point[0] < rect.x + rect.width and rect.y <= point[1] < rect.y + rect.height):
+            continue
+        candidates.append((node, (rect.x, rect.y, rect.width, rect.height)))
+    if pending or len(candidates) != 1:
+        return None
+    return candidates[0]
+
+
+def action_index(node, kind):
+    if kind == "focus":
+        return None
+    action = node.queryAction()
+    names = {"show menu", "context menu", "show context menu"} if kind == "menu" else {
+        "click", "press", "activate", "toggle"}
+    indices = [i for i in range(action.nActions) if action.getName(i).lower() in names]
+    return indices[0] if len(indices) == 1 else None
+
+
+def perform(pid, window, kind, point=None, labels=None):
+    from steward_cursor import active_window, dispatch, refuse
+
+    if not pid or (point and not window):
+        refuse(kind, "requires_system_pointer")
     try:
-        import pyatspi
-        target_app = _find_app(target_pid)
+        import pyatspi as at
+        target = active_window(pid, window)
+        if not target:
+            refuse(kind, "focus_unverified")
+        app = _find_app(pid)
+        result = find_control(app, at, kind, point, labels) if app else None
+        if not result:
+            refuse(kind, "requires_system_pointer" if point else "target_unverified")
+        node, rect = result
+        label = (node.name or "").strip().lower() if labels else None
+        x, y = point or (rect[0] + rect[2] // 2, rect[1] + rect[3] // 2)
+        visible = visible_at(target, x, y)
+        if point and not visible:
+            refuse(kind, "target_obscured")
+        index = action_index(node, kind)
+        if kind != "focus" and index is None:
+            refuse(kind, "requires_system_pointer")
+    except NotImplementedError:
+        refuse(kind, "requires_system_pointer")
     except Exception:
-        print(json.dumps({"focused": False, "reason": "atspi_unavailable"}))
-        return
+        refuse(kind, "atspi_unavailable")
 
-    if target_app is None:
-        print(json.dumps({"focused": False, "reason": "app_not_found"}))
-        return
+    def invoke(cancelled):
+        if (find_control(app, at, kind, point, labels) != result or
+                action_index(node, kind) != index or (point and not visible_at(target, x, y))
+                or active_window(pid, target) != target or cancelled.is_set()):
+            return False
+        if kind == "focus":
+            return (node.queryComponent().grabFocus() and node.getState().contains(at.STATE_FOCUSED)
+                    and active_window(pid, target) == target)
+        return node.queryAction().doAction(index)
 
-    best_node = None
-    best_score = -1.0
-    visited = 0
-
-    def walk(node, depth=0):
-        nonlocal visited, best_node, best_score
-        if node is None or depth > 18 or visited > 900:
-            return
-        visited += 1
-        try:
-            role = node.getRoleName()
-            state = node.getState()
-            if role in ("entry", "text", "document web") and state.contains(pyatspi.STATE_EDITABLE):
-                comp = node.queryComponent()
-                ext = comp.getExtents(pyatspi.DESKTOP_COORDS)
-                if ext.width >= 120 and ext.height >= 20:
-                    score = float(ext.y) + float(ext.width) * 0.25
-                    if score > best_score:
-                        best_score = score
-                        best_node = node
-            for i in range(node.childCount):
-                walk(node.getChildAtIndex(i), depth + 1)
-        except Exception:
-            return
-
-    walk(target_app)
-    if best_node is not None:
-        try:
-            best_node.queryComponent().grabFocus()
-            print(json.dumps({"focused": True}))
-            return
-        except Exception:
-            pass
-    print(json.dumps({"focused": False, "reason": "no_editable_input_found"}))
-
-
-def click_button(target_pid: int, labels_csv: str):
-    wanted = {lbl.strip().lower() for lbl in labels_csv.split(",") if lbl.strip()}
-    try:
-        target_app = _find_app(target_pid)
-    except Exception:
-        print(json.dumps({"clicked": False, "reason": "atspi_unavailable"}))
-        return
-
-    if target_app is None:
-        print(json.dumps({"clicked": False, "reason": "app_not_found"}))
-        return
-
-    visited = 0
-    clicked_label = None
-
-    def walk(node, depth=0):
-        nonlocal visited, clicked_label
-        if clicked_label is not None or node is None or depth > 16 or visited > 700:
-            return
-        visited += 1
-        try:
-            role = node.getRoleName()
-            name = (node.name or "").strip().lower()
-            if role == "push button" and name in wanted:
-                try:
-                    action = node.queryAction()
-                    if action.nActions > 0:
-                        action.doAction(0)
-                        clicked_label = name
-                        return
-                except Exception:
-                    pass
-            for i in range(node.childCount):
-                walk(node.getChildAtIndex(i), depth + 1)
-        except Exception:
-            return
-
-    walk(target_app)
-    if clicked_label:
-        print(json.dumps({"clicked": True, "label": clicked_label}))
-    else:
-        print(json.dumps({"clicked": False}))
+    method = "atspi_focus" if kind == "focus" else "atspi_action"
+    dispatch(kind, method, invoke, windowId=target, **({"x": x, "y": y} if visible else {}))
+    status = {"focused": True} if kind == "focus" else {"clicked": True}
+    if labels:
+        status["label"] = label
+    print(json.dumps(dict(ok=True, method=method, **status)))
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.stderr.write("Usage: steward_atspi.py [--focus-input|--click-button] <pid> [labels]\n")
-        sys.exit(1)
-    if sys.argv[1] == "--focus-input" and len(sys.argv) >= 3:
-        focus_chat_input(int(sys.argv[2]))
-    elif sys.argv[1] == "--click-button" and len(sys.argv) >= 4:
-        click_button(int(sys.argv[2]), sys.argv[3])
+    if sys.argv[1] in ("--click", "--menu"):
+        import argparse
+        from steward_cursor import refuse
+        parser = argparse.ArgumentParser()
+        parser.add_argument("x", type=int)
+        parser.add_argument("y", type=int)
+        parser.add_argument("mode", nargs="?", default="single")
+        parser.add_argument("--pid", "--target-pid", type=int)
+        parser.add_argument("--window", "--target-window")
+        args = parser.parse_args(sys.argv[2:])
+        if args.mode != "single":
+            refuse("click", "requires_system_pointer")
+        perform(args.pid, args.window, sys.argv[1][2:], point=(args.x, args.y))
+    elif sys.argv[1] == "--focus-input":
+        perform(int(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else "", "focus")
+    elif sys.argv[1] == "--click-button":
+        wanted = {label.strip().lower() for label in sys.argv[3].split(",") if label.strip()}
+        perform(int(sys.argv[2]), sys.argv[4] if len(sys.argv) > 4 else "", "click", labels=wanted)
     else:
         read_atspi(int(sys.argv[1]))

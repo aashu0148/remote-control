@@ -9,6 +9,10 @@ import type { StewardPaths } from './config.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_UNIX_SOCKET_PATH_LEN = 96;
+// An old helper will reject these verbs before it can post global input.
+const DIRECT_ACTIONS = new Set([
+  'click', 'right-click', 'move', 'drag', 'scroll', 'click-element', 'click-button', 'focus-chat-input', 'menu-click',
+]);
 const SAFE_TO_REPEAT = new Set([
   'list-windows', 'inspect-ui', 'screen-bounds', 'idle-time', 'read-ax', 'verify-focus',
 ]);
@@ -58,6 +62,7 @@ export function computeSafeSocketPath(homeDir: string): string {
 export class HelperDaemonClient {
   private readonly paths: StewardPaths;
   private readonly socketPath: string;
+  private readonly getLocalUrl?: () => string;
   private readonly getDefaultSpeed?: () => ActionSpeedMode;
   private readonly getVerifyDelta?: () => boolean;
   private daemonProc: ChildProcess | null = null;
@@ -72,12 +77,14 @@ export class HelperDaemonClient {
     paths: StewardPaths,
     options: {
       socketPath?: string;
+      getLocalUrl?: () => string;
       autoStart?: boolean;
       getDefaultSpeed?: () => ActionSpeedMode;
       getVerifyDelta?: () => boolean;
     } = {},
   ) {
     this.paths = paths;
+    this.getLocalUrl = options.getLocalUrl;
     const extSock = process.env.STEWARD_EXTERNAL_HELPER_SOCK?.trim();
     this.externalSocket = Boolean(extSock);
     this.socketPath = extSock || options.socketPath || computeSafeSocketPath(paths.homeDir);
@@ -146,6 +153,7 @@ export class HelperDaemonClient {
         env: {
           ...process.env,
           STEWARD_HOME: this.paths.homeDir,
+          ...(this.getLocalUrl ? { STEWARD_LOCAL_URL: this.getLocalUrl() } : {}),
           STEWARD_HELPER_SOCK: this.socketPath,
         },
       });
@@ -292,6 +300,7 @@ export class HelperDaemonClient {
   }
 
   public async request(args: string[], options: HelperRpcCallOptions = {}): Promise<HelperRpcCallResult> {
+    if (DIRECT_ACTIONS.has(args[0])) args = ['safe-' + args[0], ...args.slice(1)];
     const started = Date.now();
     const timeoutMs = Math.max(100, options.timeoutMs ?? 10_000);
     const speed = options.speed ?? this.getDefaultSpeed?.() ?? 'balanced';
@@ -337,6 +346,7 @@ export class HelperDaemonClient {
         env: {
           ...process.env,
           STEWARD_HOME: this.paths.homeDir,
+          ...(this.getLocalUrl ? { STEWARD_LOCAL_URL: this.getLocalUrl() } : {}),
           STEWARD_HELPER_NO_SOCKET: '1',
           STEWARD_ACTION_SPEED: speed,
           STEWARD_VERIFY_UI_DELTA: verifyDelta ? '1' : '0',

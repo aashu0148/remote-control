@@ -12,7 +12,8 @@ import {
 } from '@steward/shared';
 import type { StewardPaths } from './config.js';
 import type { HelperDaemonClient } from './helper-daemon.js';
-import type { OverlayManager } from './overlay.js';
+import { randomUUID } from 'node:crypto';
+import type { CursorChannel } from './cursor.js';
 
 export interface AnthropicImageContentBlock {
   type: 'image';
@@ -44,13 +45,9 @@ function normalizeAxSpec(raw: unknown): Record<string, unknown> | null {
 }
 
 function stepNeedsForegroundFocus(step: BatchActionStep): boolean {
-  if (step.focus === true) return true;
-  if (step.mark !== undefined || step.click !== undefined) return true;
-  if (typeof step.type === 'string' && step.type.length > 0) return true;
-  if (step.enter || step.hotkey) return true;
-  const spec = normalizeAxSpec(step.clickElement ?? step.ax);
-  if (spec && (spec.forceMouseClick === true || spec.doubleClick === true)) return true;
-  return false;
+  // A point or element must stand on its own. Never steal focus to make it work.
+  if (step.mark !== undefined || step.click || step.ax || step.clickElement || step.sequence || step.menu) return false;
+  return Boolean(step.focus || step.type || step.enter || step.hotkey);
 }
 
 function parseLastJsonLine<T>(raw: string): T {
@@ -70,14 +67,12 @@ function parseLastJsonLine<T>(raw: string): T {
 export class LivePerceptionEngine {
   private readonly paths: StewardPaths;
   private readonly helper: HelperDaemonClient;
-  private readonly overlay?: OverlayManager;
   private lastSnapshot: PerceptionSnapshot | null = null;
   private readonly marksById = new Map<number, PerceptionMark>();
 
-  constructor(paths: StewardPaths, helper: HelperDaemonClient, overlay?: OverlayManager) {
+  constructor(paths: StewardPaths, helper: HelperDaemonClient, private readonly cursor?: CursorChannel) {
     this.paths = paths;
     this.helper = helper;
-    this.overlay = overlay;
   }
 
   public getLastSnapshot(): PerceptionSnapshot | null {
@@ -173,7 +168,8 @@ export class LivePerceptionEngine {
         return { ok: false, clicked: false, error: rpc.stderr || 'click_element_failed' } as Record<string, unknown>;
       }
       try {
-        return parseLastJsonLine<Record<string, unknown>>(rpc.stdout);
+        const data = parseLastJsonLine<Record<string, unknown>>(rpc.stdout);
+        return rpc.exitCode ? { ...data, ok: false, clicked: false } : data;
       } catch {
         return { ok: false, clicked: false, error: rpc.stderr || rpc.stdout } as Record<string, unknown>;
       }
@@ -195,7 +191,7 @@ export class LivePerceptionEngine {
       return {
         ok: false,
         label: fallbackLabel,
-        abortedReason: String(res.error ?? res.reason ?? 'click_element_not_matched'),
+        abortedReason: String(res.skipped ? res.reason : res.error ?? res.reason ?? 'click_element_not_matched'),
       };
     }
     return {
@@ -223,19 +219,35 @@ export class LivePerceptionEngine {
     const windowId = step.windowId ?? context?.baseWin ?? snap?.windowId;
     const focusState = context?.focusState ?? { focused: false };
 
+    const refuse = (kind: 'click' | 'drag' | 'move' | 'scroll', reason: string) => {
+      this.cursor?.publish({ actionId: randomUUID(), kind, method: 'preflight', reason,
+        phase: reason === 'requires_system_pointer' ? 'skipped' : 'failed' });
+      return { stepIndex: index, ok: false, action: kind, abortedReason: reason };
+    };
+    const unsupported = (['drag', 'move', 'hover', 'scroll'] as const).find(key => Object.hasOwn(step, key));
+    if (unsupported) return refuse(unsupported === 'hover' ? 'move' : unsupported, 'requires_system_pointer');
+    if (step.click && step.mark === undefined && (!Number.isFinite(step.click.x) || !Number.isFinite(step.click.y))) {
+      return refuse('click', 'invalid_target');
+    }
+
     let clickX = step.click?.x;
     let clickY = step.click?.y;
+    const expected: string[] = [];
     let markLabel = '';
 
     if (step.mark !== undefined) {
       const mark = this.marksById.get(step.mark);
-      if (!mark) {
-        return {
-          stepIndex: index,
-          ok: false,
-          action: `mark:${step.mark}`,
-          abortedReason: `Mark #${step.mark} not found in active perception snapshot`,
-        };
+      if (!mark) return refuse('click', 'stale_target');
+      const age = Date.now() - Date.parse(snap?.capturedAt ?? '');
+      if (!snap?.ok || snap.pid !== pid || snap.windowId !== windowId ||
+          !Number.isFinite(age) || age < 0 || age > 30000 || !mark.enabled || !mark.label) {
+        return refuse('click', 'stale_target');
+      }
+      // OCR text alone cannot authorize activation. The live AX hit must match too.
+      expected.push('--expected-label', mark.label);
+      if (mark.source === 'ax') {
+        const { x, y, width, height } = mark.bounds;
+        expected.push('--expected-role', mark.role, '--expected-frame', [x, y, width, height].join(','));
       }
       clickX = mark.x;
       clickY = mark.y;
@@ -333,26 +345,25 @@ export class LivePerceptionEngine {
     }
 
     if (clickX !== undefined && clickY !== undefined) {
-      this.overlay?.pulsePoint(clickX, clickY, {
-        label: markLabel || undefined,
-        windowId,
-      });
-
       const cmd = step.click?.right ? 'right-click' : 'click';
       const args = [cmd, String(Math.round(clickX)), String(Math.round(clickY))];
       if (!step.click?.right && step.click?.double) {
         args.push('double');
       }
       args.push('--pid', String(pid), '--window', windowId);
+      args.push(...expected);
       const clickRes = await this.helper.request(args, { timeoutMs: 6000 });
-      if (clickRes.exitCode !== 0) {
+      const receipt = clickRes.exitCode === 0 && clickRes.stdout
+        ? parseLastJsonLine<{ ok?: boolean; clicked?: boolean; method?: string }>(clickRes.stdout) : null;
+      if (!receipt?.ok || !receipt.clicked || (step.type && receipt.method !== 'ax_focus')) {
         return {
           stepIndex: index,
           ok: false,
           action: step.mark !== undefined ? `act-mark:${step.mark}` : cmd,
-          abortedReason: clickRes.stderr || clickRes.stdout || 'click_failed',
+          abortedReason: clickRes.exitCode === 0 ? 'unverified' : clickRes.stdout || clickRes.stderr || 'click_failed',
         };
       }
+      focusState.focused = true;
       actions.push(step.mark !== undefined ? `act-mark:${step.mark}${markLabel ? ` (${markLabel})` : ''}` : cmd);
       detail = `(${Math.round(clickX)}, ${Math.round(clickY)})`;
     }

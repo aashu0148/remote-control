@@ -1,11 +1,6 @@
 #!/usr/bin/env bash
-# Usage: type-text.sh <text> [--enter]
+# Usage: type-text.sh <text> [--enter] [--pid <pid> --window <window-id>]
 set -euo pipefail
 export DISPLAY="${DISPLAY:-:0}"
-TEXT="${1:?text required}"
-ENTER="${2:-}"
-
-xdotool type --clearmodifiers --delay 12 "$TEXT"
-if [[ "$ENTER" == "--enter" ]]; then
-  xdotool key --clearmodifiers Return
-fi
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+exec python3 "$ROOT/native/linux/steward_cursor.py" type-text "${1:?text required}" "${@:2}"

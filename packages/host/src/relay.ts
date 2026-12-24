@@ -802,31 +802,21 @@ export class RelayEngine {
 
     const targetWin = systemModalWin ?? this.inventory.getWindow(windowId);
     if (targetWin) {
-      await this.runner.runOsScript('focus-window', [String(targetWin.pid), targetWin.app, targetWin.id]).catch(() => undefined);
-      // 1. Try precise Accessibility button press first (OK / Allow / Continue / Not Now / Later / Dismiss)
+      // Never follow a missing or uncertain button receipt with Escape or a guessed click.
       const btnRaw = await this.runner
         .runOsScript('click-button', [String(targetWin.pid), 'OK,Allow,Continue,Not Now,Later,Dismiss,Close', targetWin.id], 4000)
-        .catch(() => '');
-      let clickedMethod = '';
-      try {
-        const parsed = btnRaw ? (JSON.parse(btnRaw) as { clicked?: boolean; label?: string }) : {};
-        if (parsed.clicked) clickedMethod = `clicked AX button "${parsed.label}"`;
-      } catch {
-        // ignore
+        .catch((error) => String(error.stdout || ''));
+      let result: { clicked?: boolean; label?: string; reason?: string } = {};
+      try { result = JSON.parse(btnRaw); } catch { /* unverified */ }
+      if (result.clicked !== true) {
+        const reason = result.reason || 'unverified';
+        await this.store.logAudit({
+          actor: 'agent', action: 'modal_action_blocked', target: targetWin.id,
+          summary: 'Dialog action stopped (' + reason + ')', outcome: 'blocked', controlState: this.control.getState(),
+        });
+        return { note: 'Dialog action stopped (' + reason + '). No follow-up input was sent.' };
       }
-      // 2. Fallback to Escape hotkey + coordinate click if AX button wasn't exposed (target-guarded!)
-      if (!clickedMethod) {
-        await this.runner
-          .runOsScript('hotkey', ['escape', '--pid', String(targetWin.pid), '--window', targetWin.id])
-          .catch(() => undefined);
-        await new Promise((r) => setTimeout(r, 150));
-        const clickX = Math.round(targetWin.bounds.x + targetWin.bounds.width * 0.5);
-        const clickY = Math.round(targetWin.bounds.y + targetWin.bounds.height * 0.55);
-        await this.runner
-          .runOsScript('mouse-click', [String(clickX), String(clickY), '--pid', String(targetWin.pid), '--window', targetWin.id])
-          .catch(() => undefined);
-        clickedMethod = `Escape/click at (${clickX}, ${clickY})`;
-      }
+      const clickedMethod = 'activated accessibility button ' + (result.label || '');
       const afterShot = await this.takeScreenshot(targetWin.id).catch(() => null);
       const screenshots =
         modalShot || afterShot

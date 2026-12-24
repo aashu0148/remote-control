@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { runToolGuardCheck } from './codex-speed.js';
 import type { OsScriptAction, ScriptRunner } from './scripts-runner.js';
+import type { FieldSubmission } from './field-submission.js';
 
 // Only named dispatcher actions, never a shell command, executable path or environment.
 const actions = [
@@ -15,9 +16,9 @@ const actions = [
 
 export const desktopTool = {
   type: 'function', name: 'steward_desktop',
-  description: 'Run a Steward desktop action on the host. Use instead of shell for all steward-os.sh actions. Pass literal argv strings, no pipes or shell quoting. hand-task [windowId, message, "--repo", folder] accepts --chat, --panel or --new-chat. batch-act takes one JSON array string. screenshot takes a window ID or fullscreen and returns a host path.',
+  description: 'Run a Steward desktop action on the host. Use instead of shell for all steward-os.sh actions. Pass literal argv strings, no pipes or shell quoting. hand-task [windowId, message, "--repo", folder] accepts --chat, --panel or --new-chat. batch-act takes one JSON array string. For forms use submit-field [windowId, fieldLabel, exactFinalText] only. screenshot takes a window ID or fullscreen and returns a host path.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['action', 'args'],
-    properties: { action: { type: 'string', enum: actions }, args: { type: 'array', items: { type: 'string' } } } },
+    properties: { action: { type: 'string', enum: [...actions, 'submit-field'] }, args: { type: 'array', items: { type: 'string' } } } },
 };
 
 export interface HostResult {
@@ -35,6 +36,7 @@ function guardArg(arg: string): string {
 }
 
 export async function runDesktopTool(input: Record<string, unknown>, options: {
+  submission?: FieldSubmission;
   runner: Pick<ScriptRunner, 'runOsScript'>;
   guardScriptPath: string;
   guardEnv: NodeJS.ProcessEnv;
@@ -45,9 +47,19 @@ export async function runDesktopTool(input: Record<string, unknown>, options: {
 }): Promise<HostResult> {
   const action = actions.find(a => a === input.action);
   const args = input.args;
-  if (!action || Object.keys(input).length !== 2 || !Array.isArray(args) || args.length > 128 ||
+  if (Object.keys(input).length !== 2 || !Array.isArray(args) || args.length > 128 ||
       args.some(a => typeof a !== 'string' || a.includes('\0')) || args.join('').length > 100_000) {
     return failure('Invalid desktop action or arguments');
+  }
+  if (input.action === 'submit-field') {
+    if (!options.submission || !options.isActing || options.signal.aborted) return failure('No active submission request.');
+    options.onCommand?.('steward-os.sh submit-field ' + guardArg(args[0] ?? ''));
+    return options.submission.run(args, (action, args) =>
+      runDesktopTool({ action, args }, { ...options, submission: undefined, onCommand: undefined }));
+  }
+  if (!action) return failure('Invalid desktop action or arguments');
+  if (options.submission && !['list-windows', 'inspect-ui', 'read-window', 'window-context', 'screenshot'].includes(action)) {
+    return failure('Use submit-field [windowId, fieldLabel, exactFinalText]. Do not use raw input or batch actions for form submission.');
   }
   if (action === 'hand-task' && args.some(a => /^--(?:allow|force)-project-mismatch$/.test(a))) {
     return failure('Choose a window matching the requested project');

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createStewardHost, type ScriptRunner, type StewardHostRuntime, parseSwitchWindowIntent } from '../packages/host/src/index.js';
 import { executePlaybookLifecycleStep } from '../scripts/lib/live-playbook-steps.mjs';
-import { selectCases } from '../benchmarks/cases.js';
+import { cases } from '../benchmarks/cases.js';
 
 const spoken = 'Can you make the VS code for blue moon in front right now?';
 let host: StewardHostRuntime;
@@ -161,7 +161,7 @@ describe('Host window benchmark', () => {
   });
   // Run the exact model benchmark prompts through real chat routing as well.
   // Only the OS is simulated. An unexpected model handoff fails the test.
-  it.runIf(process.platform === 'darwin').each(selectCases('focus'))('routes $id through the host', async scenario => {
+  it.runIf(process.platform === 'darwin').each(cases.filter(c => c.group === 'focus'))('routes $id through the host', async scenario => {
     const fixtures = { CodeBlue: windows[0], CodeLake: windows[1], OtherBlue: windows[2],
       Music: { id: 'mac-4', app: 'Music', pid: 1004, title: 'Shoreline' } };
     windows = scenario.initial.map(name => fixtures[name as keyof typeof fixtures]);

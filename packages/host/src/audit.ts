@@ -201,19 +201,17 @@ export class AuditAndJournalStore extends EventEmitter {
   }
 
   public async appendContextMemory(note: string): Promise<void> {
-    const clean = note.replace(/\n+/g, ' ').trim();
-    if (!clean) return;
-    try {
-      await fs.mkdir(this.paths.memoryDir, { recursive: true });
-      const existing = await fs.readFile(this.paths.contextMemoryPath, 'utf8').catch(
-        () => `# Steward Long-Term Context\n\n_Durable facts, active repos/branches, and recurring workflows Steward remembers across sessions._\n`,
-      );
-      if (existing.includes(clean)) return;
-      const line = `- [${new Date().toISOString().slice(0, 10)}] ${clean}\n`;
-      await fs.writeFile(this.paths.contextMemoryPath, existing.trimEnd() + '\n' + line, 'utf8');
-    } catch {
-      // ignore
-    }
+    const clean = note.replace(/[\r\n]+/g, ' ').trim();
+    if (!clean || clean.length > 1600) throw new Error('Invalid memory note');
+    await fs.mkdir(this.paths.memoryDir, { recursive: true });
+    const existing = await fs.readFile(this.paths.contextMemoryPath, 'utf8').catch(err => {
+      if (err.code === 'ENOENT') return '';
+      throw err;
+    });
+    if (existing.split('\n').some(line => line.replace(/^- \[\d{4}-\d{2}-\d{2}\] /, '') === clean)) return;
+    const prefix = existing ? (existing.endsWith('\n') ? '' : '\n') : '# Steward Long-Term Context\n\n';
+    const line = '- [' + new Date().toISOString().slice(0, 10) + '] ' + clean + '\n';
+    await fs.appendFile(this.paths.contextMemoryPath, prefix + line, 'utf8');
   }
 
   /**

@@ -12,9 +12,10 @@ MISSING=()
 for bin in wmctrl xdotool scrot xclip xprintidle x11vnc tesseract python3; do
   command -v "$bin" >/dev/null 2>&1 || MISSING+=("$bin")
 done
+python3 -c 'import gi, cairo, pyatspi; gi.require_foreign("cairo")' 2>/dev/null || MISSING+=("GTK drawing or AT-SPI bindings")
 if [[ ${#MISSING[@]} -gt 0 ]]; then
   echo "Missing recommended X11 packages: ${MISSING[*]}"
-  echo "Install on Debian/Ubuntu: sudo apt install -y wmctrl xdotool scrot xclip xprintidle x11vnc tesseract-ocr python3-pyatspi python3-gi gir1.2-gtk-3.0"
+  echo "Install on Debian/Ubuntu: sudo apt install -y wmctrl xdotool scrot xclip xprintidle x11vnc tesseract-ocr python3-pyatspi python3-gi python3-gi-cairo gir1.2-gtk-3.0"
 fi
 
 echo "==> Building Steward workspace..."

@@ -16,11 +16,10 @@
 #   chrome.sh close <tab-id>             close tab
 #   chrome.sh front <tab-id>             bring Chrome forward on that tab
 #   chrome.sh click <tab-id> <css> [txt] guarded foreground click on matching visible element
-#   chrome.sh scroll <tab-id> <dy>       guarded foreground smooth wheel scroll
+#   chrome.sh scroll <tab-id> <dy>       scroll the verified tab document directly
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 cmd="${1:-}"; shift || true
 
 run_osa() { osascript - "$@" <<'OSA'
@@ -148,33 +147,6 @@ end run
 OSA
 }
 
-guard_tab() {
-  local tid="$1"
-  local r
-  r="$(osascript -e 'tell application "System Events" to set f to name of first process whose frontmost is true' \
-                 -e 'tell application "Google Chrome" to set t to (id of active tab of front window) as text' \
-                 -e 'return f & " " & t' 2>/dev/null)" || { echo "guard: cannot read Chrome state" >&2; exit 1; }
-  [[ "$r" == "Google Chrome $tid" ]] || { echo "guard: expected Chrome on tab $tid, got '$r'" >&2; exit 1; }
-}
-
-resolve_chrome_target() {
-  local wins_json
-  wins_json="$("$HELPER" list-windows 2>/dev/null || echo '[]')"
-  python3 -c '
-import json, sys
-try:
-    wins = json.loads(sys.stdin.read())
-except Exception:
-    wins = []
-chrome = [w for w in wins if "chrome" in str(w.get("app", "")).lower()]
-focused = [w for w in chrome if w.get("focused")]
-pick = (focused[0] if focused else (chrome[0] if chrome else None))
-if not pick or not pick.get("pid") or not pick.get("id"):
-    sys.exit(1)
-print(pick["pid"], pick["id"])
-' <<<"$wins_json"
-}
-
 case "$cmd" in
   open-url)
     url="${1:?url required}"; shift || true
@@ -257,27 +229,8 @@ JXA
   front)
     run_osa front "$1" >/dev/null
     ;;
-  click)
-    tab="$1"; sel="$2"; txt="${3:-}"
-    guard_tab "$tab"
-    sjson="$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$sel")"
-    tjson="$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$txt")"
-    pos="$(run_osa js "$tab" "(function(){var s=$sjson,t=$tjson;var e=[...document.querySelectorAll(s)].find(function(n){var r=n.getBoundingClientRect();return r.width>0&&r.height>0&&r.top>=0&&r.bottom<=innerHeight&&(!t||n.innerText.trim().includes(t))});if(!e)return '';var r=e.getBoundingClientRect();var z=devicePixelRatio/2;return Math.round(screenX+outerWidth-innerWidth*z+(r.left+r.width/2)*z)+' '+Math.round(screenY+outerHeight-innerHeight*z+(r.top+r.height/2)*z)})()")"
-    [[ -n "$pos" ]] || { echo "click: no visible match for $sel $txt" >&2; exit 1; }
-    guard_tab "$tab"
-    read -r cx cy <<< "$pos"
-    read -r cpid cwin <<< "$(resolve_chrome_target)" || { echo "click: cannot resolve frontmost Chrome pid/window" >&2; exit 1; }
-    "$HELPER" click "$cx" "$cy" --pid "$cpid" --window "$cwin"
-    ;;
-  scroll)
-    tab="$1"; dy="$2"
-    guard_tab "$tab"
-    read -r x y <<< "$(run_osa js "$tab" '(Math.round(screenX+innerWidth/2))+" "+(Math.round(screenY+(outerHeight-innerHeight)+innerHeight/2))')"
-    read -r cpid cwin <<< "$(resolve_chrome_target)" || { echo "scroll: cannot resolve frontmost Chrome pid/window" >&2; exit 1; }
-    step=-60; [[ "$dy" -gt 0 ]] && step=60
-    n=$(( ${dy#-} / 60 )); (( n < 1 )) && n=1
-    "$HELPER" move "$x" "$y" --pid "$cpid" --window "$cwin"
-    for ((i = 0; i < n; i++)); do guard_tab "$tab"; "$HELPER" scroll "$step" --pid "$cpid" --window "$cwin"; sleep 0.05; done
+  click|scroll)
+    exec node "$ROOT/scripts/lib/browser-action.mjs" "$cmd" "$@"
     ;;
   *)
     sed -n '2,17p' "$0"; exit 2

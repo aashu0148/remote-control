@@ -7,6 +7,8 @@ description: High-speed closed-loop macOS and Linux X11 desktop control (5-rung 
 
 Use Steward's cross-platform OS dispatcher (`scripts/steward-os.sh`) for all desktop interactions instead of raw ad-hoc commands.
 
+The labeled Steward cursor shows activity only. Use direct app, accessibility or browser actions. Never drive the system pointer, including through another tool or recipe. A `requires_system_pointer` result ends the dependent workflow. Report the skipped step. On an uncertain dispatch, inspect without repeating it.
+
 ## 5-Rung Autonomous Workaround Escalation Protocol (Fastest & Most Reliable First)
 
 Whenever given a goal on the computer, **never give up after one failed method** — escalate immediately down this 5-rung ladder until the goal is verified complete:
@@ -27,7 +29,7 @@ Whenever given a goal on the computer, **never give up after one failed method**
      - `scripts/steward-os.sh menu-click <pid> "Toggle Word Wrap"` (presses the matching enabled menu item directly)
      - `scripts/steward-os.sh hotkey "cmd+shift+p" --pid <pid> --window <window-id>`
 5. **Rung 5 — Set-of-Mark Live Visual Perception & Multi-Step Batch Execution (`perceive` → `act-mark` / `batch-act`)**:
-   - For custom canvases, Electron widgets without AX labels, games, or unfamiliar visual layouts:
+   - For unfamiliar layouts, inspect first. A mark must still resolve to a unique, current, enabled accessibility control before activation.
      - `scripts/steward-os.sh perceive [window-id] [pid]` — fuses Accessibility + Apple Vision OCR into numbered `[1..N]` badges on a live JPEG (`imagePath`) with pre-calibrated logical click coordinates! Inspect `imagePath` (or the returned `marks` list) and act by mark number:
      - `scripts/steward-os.sh act-mark <id> [double|right] [--type "<text>"] [--enter]`
      - `scripts/steward-os.sh batch-act '[{"mark":3},{"type":"quarterly report","enter":true},{"mark":7}]'` — executes multi-step GUI sequences in ~250 ms with per-step focus guards!
@@ -43,5 +45,5 @@ When the user asks *"Where is X?"*, *"Show me how to..."*, or when highlighting 
 - **Inventory & bounds**: `list-windows`, `window-context <pid>`, `screen-bounds`
 - **Window lifecycle**: `open-app "<App>" ["~/code/repo"]`, `switch-window "<query>"`, `focus-window <pid> "<App>" <win-id> ["<bundle-id>"]`, `close-app "<App>" [pid]`
 - **AX inspection**: `inspect-ui <pid> <win-id> [--all]`, `click-element <pid> <win-id> '<spec-json>'`, `click-button <pid> "OK,Allow,Continue" <win-id>`
-- **Target-Guarded Mouse & Keyboard** (require `--pid <pid> --window <win-id>`): `mouse-move`, `mouse-click`, `right-click`, `mouse-drag`, `mouse-scroll`, `type-text`, `hotkey`
+- **Target-guarded controls and keyboard** (require `--pid <pid> --window <win-id>`): `mouse-click` and `right-click` resolve accessible controls only. Use `type-text` and `hotkey` for keyboard actions. Physical moves, drags and wheel events are skipped.
 - **Visual & OCR**: `perceive [win-id] [pid]`, `screenshot /tmp/shot.jpg [win-id]`, `ocr /tmp/shot.png`

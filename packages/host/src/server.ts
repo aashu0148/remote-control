@@ -45,6 +45,7 @@ import { HelperDaemonClient } from './helper-daemon.js';
 import { WindowInventory } from './inventory.js';
 import { LivePerceptionEngine } from './live-perception.js';
 import { OverlayManager } from './overlay.js';
+import { CursorChannel, cursorInput } from './cursor.js';
 import { ActiveProcessScanner } from './process-scanner.js';
 import {
   KeepAwakeManager,
@@ -90,6 +91,7 @@ export interface StewardHostOptions {
   port?: number;
   host?: string;
   disableBackgroundLoops?: boolean;
+  enableWarmDaemons?: boolean;
   onQuit?: () => void;
   streamBackendFactory?: CaptureBackendFactory;
   keepAwakeBackend?: KeepAwakeBackend;
@@ -350,14 +352,31 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
   let serverUseHttps = false;
   let configSaveChain: Promise<void> = Promise.resolve();
   const store = new AuditAndJournalStore(paths);
+  const cursor = new CursorChannel(({ kind, method, phase, reason }) => {
+    void store.logAudit({
+      actor: 'agent',
+      action: 'desktop_action',
+      summary: [kind, phase, method, reason].filter(Boolean).join(' · '),
+      details: { kind, method, phase, reason },
+      outcome: phase === 'accepted' ? 'ok' : phase === 'skipped' ? 'blocked' : 'error',
+      controlState: control.getState(),
+    }).catch(() => console.warn('[steward] could not audit desktop action'));
+  });
   let closing = false;
   const debugLog = new DebugTraceLogger(paths);
+  const getLocalUrl = () => {
+    const address = serverRef?.address();
+    const port = address && typeof address === 'object' ? address.port : config.port;
+    return (serverUseHttps ? 'https' : 'http') + '://127.0.0.1:' + port;
+  };
   const helperDaemon = new HelperDaemonClient(paths, {
+    getLocalUrl,
     autoStart: !options.disableBackgroundLoops,
     getDefaultSpeed: () => config.live.actionSpeed,
     getVerifyDelta: () => config.live.verifyUiDelta,
   });
   const runner = new ScriptRunner(paths, control, {
+    getLocalUrl,
     helperDaemon,
     getActionSpeed: () => config.live.actionSpeed,
     getVerifyDelta: () => config.live.verifyUiDelta,
@@ -393,7 +412,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     },
     isEnabled: () => config.live.annotationsEnabled,
   });
-  const livePerception = new LivePerceptionEngine(paths, helperDaemon, overlay);
+  const livePerception = new LivePerceptionEngine(paths, helperDaemon, cursor);
   const toolApprovalBridge = new ToolApprovalBridge(store, control, {
     onPushNotify: (title, body) => emitNotification('confirmation', title, body),
   });
@@ -624,7 +643,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   agent = new StewardAgent(paths, control, runner, inventory, relay, store, {
     getConfig: () => config,
-    enableWarmDaemons: !options.disableBackgroundLoops,
+    enableWarmDaemons: options.enableWarmDaemons ?? !options.disableBackgroundLoops,
     getHostContext: () => {
       const username = (() => {
         try { return os.userInfo().username; } catch { return process.env.USER || 'unknown'; }
@@ -745,6 +764,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   // Wire live events
   control.on('change', (status) => {
+    if (!status.effectiveActing) cursor.clear();
     console.log(
       `[steward-control] state=${status.state} effectiveActing=${status.effectiveActing} idle=${status.humanIdleSeconds}s by=${status.updatedBy}`,
     );
@@ -1220,6 +1240,25 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid config' });
     }
+  });
+
+  app.get('/internal/cursor', requireInternal, (_req, res) => cursor.subscribe(res));
+  app.post('/internal/cursor', requireInternal, (req, res) => {
+    const event = cursorInput.safeParse(req.body);
+    if (!event.success) {
+      res.sendStatus(400);
+      return;
+    }
+    if (closing || !control.getStatus().effectiveActing || !cursor.publish(event.data)) {
+      res.sendStatus(409);
+      return;
+    }
+    res.json({ ok: true });
+  });
+  app.post('/internal/cursor/hide', requireInternal, (_req, res) => {
+    cursor.hideForCapture();
+    // Give a separate desktop process time to remove its window before capture.
+    setTimeout(() => res.json({ ok: true }), 60);
   });
 
   app.get('/internal/overlay', requireInternal, (_req, res) => {
@@ -2553,6 +2592,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     const ch = channel || 'general';
     chatQueue.markCancelled(ch);
     const cancelled = agent.cancelRun(ch);
+    cursor.clear();
     res.json({ cancelled, channel: ch });
   });
 
@@ -2561,6 +2601,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
     const ch = channel || 'general';
     chatQueue.markCancelled(ch);
     agent.cancelRun(ch);
+    cursor.clear();
     const result = agent.resetChatSession(ch, Boolean(clearHistory));
     res.json({ ok: true, channel: ch, ...result });
   });
@@ -3522,6 +3563,7 @@ export async function createStewardHost(options: StewardHostOptions = {}): Promi
 
   const close = async (closeOptions?: { drainTimeoutMs?: number }): Promise<void> => {
     closing = true;
+    cursor.dispose();
     if (fallbackHealthTimer) {
       clearInterval(fallbackHealthTimer);
       fallbackHealthTimer = null;

@@ -22,9 +22,25 @@ file_size_bytes() {
   stat -f%z "$1" 2>/dev/null || echo 0
 }
 
+# The host suppresses new marker frames until the display has settled. A single
+# window capture already excludes the separate, nonactivating cursor panel.
+hide_cursor_for_capture() {
+  local base="${STEWARD_LOCAL_URL:-http://127.0.0.1:8443}"
+  local auth="${STEWARD_INTERNAL_TOKEN:-}"
+  local token_file="${STEWARD_HOME:-$HOME/.steward}/.internal-token"
+  [[ "$base" =~ ^http://(127\.0\.0\.1|localhost):[0-9]+$ ]] || return 0
+  if [[ -z "$auth" && -r "$token_file" ]]; then
+    auth="$(<"$token_file")"
+  fi
+  [[ -n "$auth" ]] || return 0
+  printf 'x-steward-internal-token: %s\n' "$auth" |
+    curl -fs --max-time 0.5 --noproxy '*' -H @- -X POST "$base/internal/cursor/hide" -o /dev/null || true
+}
+
 capture_raw() {
   local dest="$1"
   if [[ -z "$WIN_ID" || "$WIN_ID" == "fullscreen" ]]; then
+    hide_cursor_for_capture
     screencapture -x "$dest"
     if [[ ! -s "$dest" || "$(file_size_bytes "$dest")" -lt 200 ]]; then
       echo "Full-screen capture produced empty image (check Screen Recording permission)." >&2

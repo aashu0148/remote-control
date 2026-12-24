@@ -34,7 +34,7 @@ describe('Target-guarded input & focus-flip refusal', () => {
       `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
-const cmd = args[0];
+const cmd = args[0].replace(/^safe-/, '');
 fs.appendFileSync(${JSON.stringify(eventLog)}, JSON.stringify(args) + '\\n');
 
 if (cmd === 'focus') {

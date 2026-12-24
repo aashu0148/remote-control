@@ -14,7 +14,7 @@ Steward is an always-on personal agent that lives on my home machine, has full c
 ## Functional Requirements (A1–H1)
 - **A1**: Runs all the time as a background service on the host and restarts itself after a crash or reboot.
 - **A2**: Powered by the local Claude CLI. The model and provider can be swapped through config.
-- **A3**: Has full user-level control: launch, quit and focus apps, move the cursor, click, type, use the shell and files.
+- **A3**: Has full user-level control: launch, quit and focus apps, activate controls without moving the system pointer, skip unsupported mouse gestures, type, use the shell and files.
 - **A4**: Handles general requests outside this spec by working out a plan with its tools, and asks only when it cannot proceed.
 - **A5**: Uses a project scripts folder of small tools, plus global skills such as mac-control.
 - **A6**: Supports reminders and scheduled checks ("check the Codex run at 6 and tell me").

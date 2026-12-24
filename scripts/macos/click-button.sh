@@ -8,6 +8,6 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 
 if [[ -x "$HELPER" ]]; then
-  exec "$HELPER" click-button "$PID" "$LABELS" "$WIN_ID"
+  exec "$HELPER" safe-click-button "$PID" "$LABELS" "$WIN_ID"
 fi
 echo '{"clicked":false,"reason":"helper_missing"}'

@@ -456,6 +456,8 @@ function addReason(reasons, reason) {
   if (!reasons.includes(reason)) reasons.push(reason);
 }
 
+export const POINTER_REFUSAL = 'requires_system_pointer';
+
 function inspectSimpleCommand(rawTokens, projectRoots, heredocs, reasons, depth) {
   if (depth > 8) return;
   let tokens = stripLeadingAssignmentsAndKeywords(rawTokens);
@@ -483,6 +485,17 @@ function inspectSimpleCommand(rawTokens, projectRoots, heredocs, reasons, depth)
   const cmdToken = tokens[0];
   const cmdName = path.basename(cmdToken).toLowerCase();
   const args = tokens.slice(1);
+
+  // This policy is independent of a phone approval. Only inspect executable
+  // arguments, so ordinary chat messages can discuss mouse tools.
+  const rawInput = args.join(' ') + '\n' + heredocs.map(h => h.body).join('\n');
+  if (['cliclick', 'ydotool', 'dotool', 'xte', 'xvkbd'].includes(cmdName) ||
+      (cmdName === 'xdotool' && /\b(?:mousemove(?:_relative)?|mousedown|mouseup|click)\b/i.test(rawInput)) ||
+      (cmdName === 'steward-helper' && /^(?:click(?:-element|-button)?|move|right-click|drag|scroll|focus-chat-input)$/.test(args[0])) ||
+      (/^(?:osascript|swift|python[\d.]*|node|ruby|perl)$/.test(cmdName) &&
+       /click\s+at\s*\{|CGWarpMouseCursorPosition|CGEventCreateMouseEvent|mouseCursorPosition|XTestFake(?:Motion|Button)|(?:pyautogui|mouse|robotjs)\s*\.\s*(?:move|click|drag|scroll|mouse|rightClick|doubleClick)/i.test(rawInput))) {
+    addReason(reasons, POINTER_REFUSAL);
+  }
 
   // Unwrap `xargs [flags] <cmd>`
   if (cmdName === 'xargs' && args.length > 0) {
@@ -1027,6 +1040,10 @@ async function main() {
       process.exit(0);
     }
     const reasons = inspectBashCommand(cmd, projectRoots);
+    if (reasons.includes(POINTER_REFUSAL)) {
+      process.stderr.write('requires_system_pointer: Skipped mouse input. Use a direct control action.\n');
+      process.exit(2);
+    }
     if (reasons.length > 0) {
       const approved = await requestMidTurnPhoneApproval({
         toolName: 'Bash',

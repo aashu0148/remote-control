@@ -4,6 +4,7 @@ import type { LiveConfig } from '@steward/shared';
 import { codexErrorText, unwrapShell } from './agent-cli.js';
 import { desktopTool, runDesktopTool, type HostResult } from './desktop-tool.js';
 import type { ScriptRunner } from './scripts-runner.js';
+import type { FieldSubmission } from './field-submission.js';
 import {
   FAST_MODEL_PREFERENCE,
   pickAvailableModel,
@@ -29,6 +30,14 @@ const focusTool = {
     properties: { windowId: { type: 'string' } } },
 };
 
+const memoryTool = {
+  type: 'function', name: 'steward_save_memory',
+  description: 'Save one factual note to Steward long-term memory only at the user’s explicit request.',
+  inputSchema: { type: 'object', additionalProperties: false, required: ['note'],
+    properties: { note: { type: 'string', minLength: 1, maxLength: 1600 } } },
+};
+const operatorTools = [focusTool, desktopTool, memoryTool];
+
 export interface CodexAppServerTurnOptions {
   binary: string;
   prompt: string;
@@ -48,7 +57,8 @@ export interface CodexAppServerTurnOptions {
   signal?: AbortSignal;
   onStreamJsonChunk: (chunk: string) => void;
   focusWindow?: (windowId: string) => Promise<{ verified: boolean; error?: string }>;
-  desktop?: { runner: Pick<ScriptRunner, 'runOsScript'>; screenshotsDir: string };
+  saveMemory?: (note: string) => Promise<void>;
+  desktop?: { runner: Pick<ScriptRunner, 'runOsScript'>; screenshotsDir: string; submission?: FieldSubmission };
   onOperatorFailure?: (reason: string) => void;
   onSteerReady?: (fn: ((steerPrompt: string, displayDetail: string) => boolean) | null) => void;
 }
@@ -372,7 +382,7 @@ export class CodexAppServerClient {
             approvalPolicy: 'untrusted',
             sandbox: sandboxMode,
             baseInstructions: params.staticSystemPrompt,
-            ...(params.baseEnv.STEWARD_OPERATOR_ONLY === '1' ? { dynamicTools: [focusTool, desktopTool] } : {}),
+            ...(params.baseEnv.STEWARD_OPERATOR_ONLY === '1' ? { dynamicTools: operatorTools } : {}),
             serviceTier: 'fast',
             ephemeral: false,
           },
@@ -475,7 +485,7 @@ export class CodexAppServerClient {
             approvalPolicy: 'untrusted',
             sandbox: sandboxMode,
             baseInstructions: opts.staticSystemPrompt,
-            ...(opts.desktop || opts.focusWindow ? { dynamicTools: [focusTool, desktopTool] } : {}),
+            ...(opts.desktop || opts.focusWindow || opts.saveMemory ? { dynamicTools: operatorTools } : {}),
             ...(useFastTier ? { serviceTier: 'fast' } : {}),
             ephemeral: false,
           },
@@ -660,7 +670,8 @@ export class CodexAppServerClient {
             tool_input: { file_path: firstPath },
           };
         }
-        const verdict = await runToolGuardCheck(opts.guardScriptPath, guardPayload, opts.guardEnv);
+        const verdict = await runToolGuardCheck(opts.guardScriptPath, guardPayload,
+          opts.desktop?.submission ? { ...opts.guardEnv, STEWARD_READ_ONLY_MODE: '1' } : opts.guardEnv);
         bumpIdle();
         this.sendRaw({
           jsonrpc: '2.0',
@@ -671,6 +682,7 @@ export class CodexAppServerClient {
 
       // Serialize host actions and reuse the original receipt if the RPC is retransmitted.
       const calls = new Map<string, Promise<HostResult>>();
+      let memorySaved = false;
       let lastCall: Promise<unknown> = Promise.resolve();
       const handleHostTool = async (params: Record<string, unknown>): Promise<HostResult> => {
         const { tool, callId } = params;
@@ -678,7 +690,7 @@ export class CodexAppServerClient {
         const invalid = { success: false, text: '{"ok":false,"error":"Invalid or inactive host request"}' };
         if (settled || !activeTurnId || params.turnId !== activeTurnId ||
             typeof callId !== 'string' || !callId || !args || typeof args !== 'object' || Array.isArray(args) ||
-            (tool !== focusTool.name && tool !== desktopTool.name)) return invalid;
+            typeof tool !== 'string' || !operatorTools.some(t => t.name === tool)) return invalid;
         const existing = calls.get(callId);
         if (existing) return existing;
         const call = lastCall.then(async (): Promise<HostResult> => {
@@ -700,6 +712,15 @@ export class CodexAppServerClient {
             if (!reported) report(tool, args);
             return result;
           }
+          if (tool === memoryTool.name) {
+            report(tool, {});
+            if (!opts.isActing || !opts.saveMemory || memorySaved ||
+                typeof args.note !== 'string' || !args.note.trim() || args.note.length > 1600 ||
+                Object.keys(args).length !== 1) return invalid;
+            await opts.saveMemory(args.note.trim());
+            memorySaved = true;
+            return { success: true, text: '{"saved":true}' };
+          }
           report(tool, args);
           if (tool === focusTool.name && opts.focusWindow && opts.isActing &&
               typeof args.windowId === 'string' && args.windowId && Object.keys(args).length === 1) {
@@ -711,7 +732,7 @@ export class CodexAppServerClient {
         calls.set(callId, call);
         lastCall = call;
         const result = await call;
-        if (!result.success) opts.onOperatorFailure?.(
+        if (!result.success && tool !== memoryTool.name) opts.onOperatorFailure?.(
           /operation not permitted|permission denied|helper_socket_/i.test(result.text) ? 'permission_or_transport' : 'action_failed');
         emitStreamObj({ type: 'user', session_id: threadId, message: { role: 'user',
           content: [{ type: 'tool_result', tool_use_id: callId, content: result.text, is_error: !result.success }] } });
@@ -768,6 +789,7 @@ export class CodexAppServerClient {
             activeTurnId = turnObj.id;
             opts.onSteerReady?.((steerPrompt: string) => {
               if (settled || !activeTurnId) return false;
+              if (opts.desktop?.submission) opts.desktop.submission.cancelled = true;
               void this.rpc(
                 'turn/steer',
                 {

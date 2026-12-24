@@ -83,8 +83,8 @@ fi
 
 # GUI/Electron apps: locate editable chat composer first, then paste native image/file clipboard payload
 FOCUS_INPUT_STATUS=0
-FOCUS_INPUT_JSON="$("$HELPER" focus-chat-input "$PID" "$WIN_ID" 2>/dev/null)" || FOCUS_INPUT_STATUS=$?
-FOCUS_INPUT_OK="$(node -e 'try{const line=String(process.argv[1]||"").trim().split("\n").filter((l)=>l.trim().startsWith("{")).pop()||""; const d=line?JSON.parse(line):{}; console.log(d.focused===false?"0":"1")}catch{console.log("1")}' "$FOCUS_INPUT_JSON")"
+FOCUS_INPUT_JSON="$("$HELPER" safe-focus-chat-input "$PID" "$WIN_ID" 2>/dev/null)" || FOCUS_INPUT_STATUS=$?
+FOCUS_INPUT_OK="$(node -e 'try{const line=String(process.argv[1]||"").trim().split("\n").filter((l)=>l.trim().startsWith("{")).pop()||""; const d=line?JSON.parse(line):{}; console.log(d.focused===true?"1":"0")}catch{console.log("0")}' "$FOCUS_INPUT_JSON")"
 if [[ "$FOCUS_INPUT_STATUS" -ne 0 || "$FOCUS_INPUT_OK" != "1" ]]; then
   FOCUS_INPUT_REASON="$(node -e 'try{const line=String(process.argv[1]||"").trim().split("\n").filter((l)=>l.trim().startsWith("{")).pop()||""; const d=line?JSON.parse(line):{}; console.log(d.reason||"window_focus_mismatch")}catch{console.log("window_focus_mismatch")}' "$FOCUS_INPUT_JSON")"
   node -e 'console.log(JSON.stringify({pasted:false, refused:true, windowId: process.argv[1], reason: process.argv[2], error:`Target window ${process.argv[1]} could not be focused/matched before pasting media (${process.argv[2]})`}))' "$WIN_ID" "$FOCUS_INPUT_REASON"

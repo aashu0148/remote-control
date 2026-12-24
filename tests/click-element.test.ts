@@ -342,6 +342,20 @@ describe('steward-helper click-element strict matching and frame guards', () => 
     }
   });
 
+  it('refuses tied matches unless the selector disambiguates them', async () => {
+    if (process.platform !== 'darwin' || !await fs.access(HELPER_BIN).then(() => true, () => false)) return;
+    const fixture = {
+      windowFrame: ANTIGRAVITY_WINDOW,
+      elements: [200, 400].map(x => ({
+        role: 'AXButton', title: 'Apply', enabled: true, frame: { x, y: 84, width: 28, height: 28 },
+      })),
+    };
+    const result = await runNativeMatch({ role: 'AXButton', title: 'Apply' }, fixture);
+    expect(result).toMatchObject({ exitCode: 1, result: { clicked: false, reason: 'ambiguous_element' } });
+    const explicit = await runNativeMatch({ role: 'AXButton', title: 'Apply', index: 1 }, fixture);
+    expect(explicit).toMatchObject({ exitCode: 0, result: { x: 414 } });
+  });
+
   it('multiple matches: deterministically picks visible + enabled + tighter match first and reports which one was selected', async () => {
     if (process.platform !== 'darwin') return;
     const exists = await fs.access(HELPER_BIN).then(() => true).catch(() => false);

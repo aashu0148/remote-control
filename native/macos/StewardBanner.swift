@@ -39,6 +39,10 @@ final class BannerController: NSObject, NSApplicationDelegate {
         let url = self.baseUrl
         let tok = self.bannerToken
         overlayController = DesktopOverlayController(baseUrlProvider: { url }, tokenProvider: { tok })
+        overlayController.cursor.onStatusChange = { [weak self] in
+            self?.statusLabel.toolTip = self?.overlayController.cursor.status
+            self?.statusItem.button?.toolTip = self?.overlayController.cursor.status
+        }
         overlayController.startPolling()
         setupStatusItem()
         pollState()
@@ -180,6 +184,7 @@ final class BannerController: NSObject, NSApplicationDelegate {
 
     @objc private func toggleControl() {
         if currentState == "active" {
+            overlayController.cursor.clear()
             postAction("/internal/control/pause")
         } else {
             postAction("/internal/control/resume")
@@ -187,6 +192,7 @@ final class BannerController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quitHost() {
+        overlayController.stop()
         postAction("/internal/control/quit")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             NSApp.terminate(nil)

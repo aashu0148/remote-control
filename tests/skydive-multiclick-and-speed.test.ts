@@ -154,6 +154,11 @@ describe('CodexAppServerClient JSON-RPC & live tool guard approval', () => {
         '    send({jsonrpc:"2.0",id:103,method:"item/tool/call",params:{threadId:"thr_warm_1",turnId:"turn_1",callId:"blocked",tool:"steward_desktop",arguments:{action:"hand-task",args:["mac-42","FORBIDDEN_CMD"]}}});',
         '  } else if (msg.id === 103) {',
         '    if (msg.result.success || !msg.result.contentItems[0].text.includes("Blocked forbidden cmd")) process.exit(14);',
+        '    const params = {threadId:"thr_warm_1",turnId:"turn_1",callId:"note",tool:"steward_save_memory",arguments:{note:"Verify the composer before sending."}};',
+        '    for (const id of [104,105]) send({jsonrpc:"2.0",id,method:"item/tool/call",params});',
+        '  } else if (msg.id === 104 || msg.id === 105) {',
+        '    if (!msg.result.success || !JSON.parse(msg.result.contentItems[0].text).saved) process.exit(15);',
+        '    if (msg.id === 104) return;',
         '    send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_warm_1", delta: "All " } });',
         '    send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_warm_1", delta: "done!" } });',
         '    send({ jsonrpc: "2.0", method: "item/completed", params: { threadId: "thr_warm_1", item: { id: "msg_1", type: "agentMessage", text: "All done!" } } });',
@@ -166,6 +171,7 @@ describe('CodexAppServerClient JSON-RPC & live tool guard approval', () => {
 
     const client = new CodexAppServerClient();
     const focused: string[] = [];
+    const saved: string[] = [];
     const runOsScript = vi.fn(async () => '{"ok":true,"verified":true,"delivered":true}');
     const issues: string[] = [];
     const chunks: string[] = [];
@@ -181,6 +187,7 @@ describe('CodexAppServerClient JSON-RPC & live tool guard approval', () => {
         guardScriptPath: mockGuard,
         guardEnv: { ...process.env, STEWARD_OPERATOR_ONLY: '1' },
         focusWindow: async id => { focused.push(id); return { verified: true }; },
+        saveMemory: async note => { saved.push(note); },
         desktop: { runner: { runOsScript }, screenshotsDir: dir },
         onOperatorFailure: issue => issues.push(issue),
         skipToolGuard: true,
@@ -190,6 +197,7 @@ describe('CodexAppServerClient JSON-RPC & live tool guard approval', () => {
       });
 
       expect(focused).toEqual(['mac-42']);
+      expect(saved).toEqual(['Verify the composer before sending.']);
       expect(runOsScript).toHaveBeenCalledTimes(1);
       expect(runOsScript).toHaveBeenCalledWith('hand-task', ['mac-42', 'Check status', '--repo', '/demo'],
         expect.any(Number), expect.any(Object));
@@ -402,7 +410,7 @@ describe('Operator lifecycle and interruption checks', () => {
     await fs.writeFile(helper, `#!/bin/sh
 echo "$1" >> "$CALLS"
 case "$1" in
-  click-element)
+  safe-click-element)
     if [ "$FIXTURE" = "late" ]; then
       echo '{"ok":true,"clicked":true,"delta":{"uiChanged":false}}'
     else
@@ -440,7 +448,7 @@ esac
   }
   it('recovers an empty read without repeating a multi-click sequence', async () => {
     const { result, calls } = await batch([{ sequence: ['A', 'B'], read: true }], 'empty');
-    expect(calls).toEqual(['click-element', 'click-element', 'read-ax', 'inspect-ui']);
+    expect(calls).toEqual(['safe-click-element', 'safe-click-element', 'read-ax', 'inspect-ui']);
     expect(result).toMatchObject({ ok: true, readings: [{ text: 'Complete', recovery: { used: 'inspect-ui' } }] });
   });
   it('stops on stale window data without reading a sibling', async () => {
@@ -451,7 +459,7 @@ esac
   it('returns evidence after a delayed action and never repeats or continues', async () => {
     const { result, calls } = await batch([{ ax: 'Pin' }, { ax: 'Next' }], 'late');
     expect(result).toMatchObject({ ok: false, outcomes: [{ text: 'Pinned' }] });
-    expect(calls).toEqual(['click-element', 'read-ax']);
+    expect(calls).toEqual(['safe-click-element', 'read-ax']);
   });
   it('stops before typing if another window interrupts the workflow', async () => {
     const { result, calls } = await batch([{ switchWindow: 'mac-8', focus: false }, { type: 'demo' }], 'interrupt');

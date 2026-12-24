@@ -3,10 +3,12 @@
 set -euo pipefail
 
 POSITIONAL=()
+EXPECTED_ROLE=""
 TARGET_PID=""
 TARGET_WIN=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --expected-role) EXPECTED_ROLE="${2:?role required}"; shift 2 ;;
     --pid|--target-pid)
       TARGET_PID="${2:-}"
       shift 2
@@ -64,9 +66,11 @@ HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 
 if [[ -x "$HELPER" ]]; then
   if [[ "$MODE" == "double" ]]; then
-    exec "$HELPER" click "$X" "$Y" double --pid "$TARGET_PID" --window "$TARGET_WIN"
+    exec "$HELPER" safe-click "$X" "$Y" double --pid "$TARGET_PID" --window "$TARGET_WIN"
+  elif [[ -n "$EXPECTED_ROLE" ]]; then
+    exec "$HELPER" safe-click "$X" "$Y" --pid "$TARGET_PID" --window "$TARGET_WIN" --expected-role "$EXPECTED_ROLE"
   else
-    exec "$HELPER" click "$X" "$Y" --pid "$TARGET_PID" --window "$TARGET_WIN"
+    exec "$HELPER" safe-click "$X" "$Y" --pid "$TARGET_PID" --window "$TARGET_WIN"
   fi
 else
   echo '{"ok":false,"refused":true,"reason":"helper_missing","error":"steward-helper binary not compiled; run npm run build:native"}'

@@ -77,6 +77,7 @@ export interface GlobalSkillInfo {
 
 export interface ScriptRunnerOptions {
   helperDaemon?: HelperDaemonClient;
+  getLocalUrl?: () => string;
   getActionSpeed?: () => ActionSpeedMode;
   getVerifyDelta?: () => boolean;
 }
@@ -85,6 +86,7 @@ export class ScriptRunner {
   private readonly paths: StewardPaths;
   private readonly control: ControlManager;
   private readonly helperDaemon?: HelperDaemonClient;
+  private readonly getLocalUrl?: () => string;
   private readonly getActionSpeed?: () => ActionSpeedMode;
   private readonly getVerifyDelta?: () => boolean;
 
@@ -92,6 +94,7 @@ export class ScriptRunner {
     this.paths = paths;
     this.control = control;
     this.helperDaemon = options.helperDaemon;
+    this.getLocalUrl = options.getLocalUrl;
     this.getActionSpeed = options.getActionSpeed;
     this.getVerifyDelta = options.getVerifyDelta;
   }
@@ -175,6 +178,7 @@ export class ScriptRunner {
           ...(turn ? { STEWARD_ENFORCE_LIVE_PAUSE: '1' } : {}),
           ...(turn && (turn.readOnly || this.control.getState() !== 'active') ? { STEWARD_READ_ONLY_MODE: '1' } : {}),
           ...(turn?.channel ? { STEWARD_CHANNEL: turn.channel } : {}),
+          ...(this.getLocalUrl ? { STEWARD_LOCAL_URL: this.getLocalUrl() } : {}),
           ...(turn?.localUrl ? { STEWARD_LOCAL_URL: turn.localUrl } : {}),
           STEWARD_ACTION_SPEED: actionSpeed,
           STEWARD_VERIFY_UI_DELTA: verifyDelta ? '1' : '0',

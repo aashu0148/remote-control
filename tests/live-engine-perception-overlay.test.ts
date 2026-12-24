@@ -139,23 +139,27 @@ describe('HelperDaemonClient & LivePerceptionEngine', () => {
     },
   );
 
-  it('resolves Set-of-Mark targets, pulses overlay, aborts safely on missing target, and encodes inline images', async () => {
+  it('resolves Set-of-Mark targets, leaves dispatch feedback to the executor, aborts safely on missing target, and encodes inline images', async () => {
     const home = await makeTempHome();
     const repoRoot = path.resolve(import.meta.dirname, '..');
     const paths = resolveStewardPaths(home, repoRoot);
 
-    const overlay = new OverlayManager();
     const fakeHelper = {
       request: async (args: string[]) => {
         if (args[0] === 'focus') return { exitCode: 0, stdout: '{"verified":true}', stderr: '', viaDaemon: true, durationMs: 2 };
         if (args[0] === 'verify-focus') return { exitCode: 0, stdout: '{"verified":true}', stderr: '', viaDaemon: true, durationMs: 2 };
-        if (args[0] === 'click') return { exitCode: 0, stdout: '', stderr: '', viaDaemon: true, durationMs: 4 };
+        if (args[0] === 'click') {
+          expect(args).toContain('--expected-label');
+          if (args.includes('Run Query')) return { exitCode: 4, stdout: '', stderr: 'stale_target' };
+          expect(args).toContain('220,124,200,32');
+          return { exitCode: 0, stdout: '{"ok":true,"clicked":true,"method":"ax_focus"}', stderr: '' };
+        }
         if (args[0] === 'type') return { exitCode: 0, stdout: '{"typed":true}', stderr: '', viaDaemon: true, durationMs: 5 };
         return { exitCode: 0, stdout: '{}', stderr: '', viaDaemon: true, durationMs: 1 };
       },
     } as unknown as HelperDaemonClient;
 
-    const engine = new LivePerceptionEngine(paths, fakeHelper, overlay);
+    const engine = new LivePerceptionEngine(paths, fakeHelper);
     engine.ingestSnapshot({
       ok: true,
       capturedAt: new Date().toISOString(),
@@ -195,9 +199,8 @@ describe('HelperDaemonClient & LivePerceptionEngine', () => {
       { mark: 1, type: 'revenue 2026', enter: false },
       { mark: 2 },
     ]);
-    expect(batchRes.ok).toBe(true);
-    expect(batchRes.completedCount).toBe(2);
-    expect(overlay.listActive().length).toBeGreaterThanOrEqual(1);
+    expect(batchRes).toMatchObject({ ok: false, completedCount: 1, abortedReason: 'stale_target' });
+
 
     // Inline image block encoding (tiny 1x1 PNG header/bytes)
     const sampleImg = path.join(home, 'mini.png');
@@ -213,6 +216,6 @@ describe('HelperDaemonClient & LivePerceptionEngine', () => {
     expect(block?.source.media_type).toBe('image/png');
     expect((block?.source.data.length ?? 0) > 10).toBe(true);
 
-    overlay.dispose();
+
   });
 });

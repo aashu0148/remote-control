@@ -314,23 +314,15 @@ export async function executeReadChatsAction(ctx) {
       continue;
     }
 
-    // Click sidebar link directly via AXPress first (fast, keeps sidebar open!), falling back to row click
-    let clicked = false;
-    if (item.role === 'AXLink' || item.title) {
-      const axClick = await deps
-        .clickElement(pid, windowId, {
-          roles: item.role ? [item.role] : ['AXLink', 'AXButton', 'AXRow'],
-          containsLabels: [item.title],
-          forceMouseClick: false,
-        })
-        .catch(() => ({ clicked: false }));
-      clicked = Boolean(axClick?.clicked);
+    const activation = await deps.clickElement(pid, windowId, {
+      roles: item.role ? [item.role] : ['AXLink', 'AXButton', 'AXRow'],
+      containsLabels: [item.title],
+    }).catch(() => ({ reason: 'unverified' }));
+    if (!activation?.clicked) {
+      return { ok: false, verified: false, action: 'read-chats', reason: activation?.reason || 'unverified',
+        count: results.length, chats: results };
     }
-    if (!clicked && typeof item.x === 'number' && typeof item.y === 'number') {
-      const safeX = item.width && item.width > 120 ? Math.round(item.x - item.width * 0.22) : item.x;
-      const mClick = await deps.mouseClick(safeX, item.y, { pid, windowId }).catch(() => ({ clicked: false }));
-      clicked = Boolean(mClick?.clicked);
-    }
+    const clicked = true;
 
     let text = '';
     for (let poll = 0; poll < 7; poll++) {

@@ -8,6 +8,7 @@ import { createStewardHost, type StewardHostRuntime } from '../packages/host/src
 import {
   detectVscodeClaudeTabs,
   extractChatContent,
+  findMatchingElement,
   messageAlreadyInChat,
   runIdeAction,
 } from '../scripts/macos/ide-adapters.mjs';
@@ -122,6 +123,33 @@ function makeVscodeBaseUi(overrides: {
 }
 
 describe('IDE delivery verification, read-reply chrome filtering, and VS Code multi-tab Claude routing', () => {
+  it.each(['auto', 'codex'])('opens the selected Codex New chat control in VS Code (%s)', async panel => {
+    const controls = [
+      { role: 'AXRadioButton', description: 'Claude Code', selected: false },
+      { role: 'AXRadioButton', description: 'Codex', selected: true },
+      { role: 'AXButton', description: 'New chat', x: 1390, y: 110, width: 22, height: 22 },
+      { role: 'AXTextArea', description: 'Ask for follow-up changes', x: 890, y: 760, width: 510, height: 40 },
+    ];
+    const ui = { windowX: 0, windowY: 0, windowWidth: 1440, windowHeight: 900, elements: [
+      ...controls, { role: 'AXButton', title: 'Review changes', x: 900, y: 110, width: 370, height: 20 },
+    ] };
+    const focus = async () => ({ focused: true, verified: true, onCurrentSpace: true });
+    let opened = false;
+    const clickElement = vi.fn(async (_pid, _id, spec) => {
+      const [hit] = findMatchingElement(ui, spec);
+      opened = hit?.description === 'New chat';
+      return { clicked: opened, label: hit?.description };
+    });
+    const result = await runIdeAction(
+      { action: 'new-chat', agentKind: 'vscode', pid: 123, app: 'Code', windowId: 'mac-42', panel },
+      { preferClickElement: true, focusWindow: focus, verifyFocus: focus, sleep: async () => {},
+        inspectUI: async () => opened ? { ...ui, elements: controls } : ui,
+        readText: async () => ({ text: '' }), clickElement },
+    );
+    expect(clickElement).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ verified: true, panel: 'codex', buttonClicked: 'New chat' });
+  });
+
   it('reproduces the false-positive bug: returns delivered:false when composer stays empty and readText only has window chrome', async () => {
     // Exact bug scenario: single Untitled Claude tab (so no tab switch occurs), composer starts empty and
     // stays empty after paste+Enter, readText returns only VS Code sidebar/status-bar chrome (even with a
@@ -1136,7 +1164,7 @@ if (cmd === 'read-ax') {
   console.log(JSON.stringify({ matchedWindow: true, text: 'Earlier chat.' }));
   process.exit(0);
 }
-if (cmd === 'focus-chat-input') {
+if (cmd === 'safe-focus-chat-input') {
   if (mode === 'no_input_exit0') {
     // Regression: old steward-helper returned exit 0 with focused:false!
     console.log(JSON.stringify({ focused: false, reason: 'no_editable_input_found' }));

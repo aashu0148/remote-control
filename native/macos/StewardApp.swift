@@ -3713,8 +3713,9 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
             baseUrlProvider: { [weak self] in self?.store.baseUrl ?? "http://127.0.0.1:8443" },
             tokenProvider: { [weak self] in self?.store.internalToken ?? "" }
         )
-        overlay.startPolling()
         overlayController = overlay
+        overlay.cursor.onStatusChange = { [weak self] in self?.syncStatusAndMenu() }
+        overlay.startPolling()
 
         store.onBannerSync = { [weak self] in
             self?.syncStatusAndMenu()
@@ -3866,8 +3867,9 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
             menuToggleItem.title = isActive ? "Pause Steward (Read-Only)" : "Resume Steward"
         } else if isActive {
             dotColor = NSColor.systemGreen
-            statusItem.button?.toolTip = "Steward — Active"
-            menuStatusItem.title = "● Active · Steward has control"
+            let action = overlayController?.cursor.status
+            statusItem.button?.toolTip = action ?? "Steward — Active"
+            menuStatusItem.title = "● " + (action ?? "Active · Steward has control")
             menuToggleItem.title = "Pause Steward (Read-Only)"
         } else if !store.hostRunning {
             dotColor = NSColor.systemRed
@@ -3929,6 +3931,7 @@ final class StewardAppDelegate: NSObject, NSApplicationDelegate {
             showMainWindow()
             return
         }
+        if store.control?.state == "active" { overlayController?.cursor.clear() }
         store.toggleStewardActive()
     }
 

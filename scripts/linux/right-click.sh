@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export DISPLAY="${DISPLAY:-:0}"
-xdotool mousemove "$1" "$2" click 3
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+exec python3 "$ROOT/native/linux/steward_atspi.py" --menu "$@"

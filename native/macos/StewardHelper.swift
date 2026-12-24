@@ -84,6 +84,7 @@ struct UIElementOut: Codable {
     let description: String
     let help: String
     let value: String
+    let valueReadable: Bool?
     let domId: String
     let identifier: String
     let x: Double
@@ -687,10 +688,10 @@ func listWindows(appFilter: String? = nil, windowFilter: UInt32? = nil) {
     }
 }
 
-func axString(_ elem: AXUIElement, _ attr: String) -> String? {
+func axString(_ elem: AXUIElement, _ attr: String, preserveEmpty: Bool = false) -> String? {
     var value: CFTypeRef?
     let err = AXUIElementCopyAttributeValue(elem, attr as CFString, &value)
-    if err == .success, let s = value as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+    if err == .success, let s = value as? String, preserveEmpty || !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return s
     }
     return nil
@@ -1164,7 +1165,9 @@ func inspectUI(pid: Int32, windowId: String? = nil, includeText: Bool = false) -
         let title = axString(elem, kAXTitleAttribute) ?? ""
         let desc = axString(elem, kAXDescriptionAttribute) ?? ""
         let help = axString(elem, kAXHelpAttribute) ?? ""
-        let value = axString(elem, kAXValueAttribute) ?? ""
+        let editable = role == "AXTextField" || role == "AXTextArea"
+        let fieldValue = axString(elem, kAXValueAttribute, preserveEmpty: editable)
+        let value = fieldValue ?? ""
         let domId = axString(elem, "AXDOMIdentifier") ?? ""
         let identifier = axString(elem, kAXIdentifierAttribute) ?? ""
 
@@ -1204,6 +1207,7 @@ func inspectUI(pid: Int32, windowId: String? = nil, includeText: Bool = false) -
                 description: String(desc.prefix(160)),
                 help: String(help.prefix(160)),
                 value: String(value.prefix(200)),
+                valueReadable: editable ? (fieldValue != nil && value.count <= 200) : nil,
                 domId: String(domId.prefix(80)),
                 identifier: String(identifier.prefix(120)),
                 x: Double(pt.x),
@@ -1842,6 +1846,14 @@ func resolveClickElementMatch(
         let topEnabled = ranked[0].candidate.enabled
         let topTier = ranked.filter { $0.candidate.visible == topVisible && $0.candidate.enabled == topEnabled }
         chosen = topTier.max(by: { $0.treeIndex < $1.treeIndex }) ?? ranked[ranked.count - 1]
+    } else if ranked.count > 1 && ranked[0].candidate.visible == ranked[1].candidate.visible &&
+                ranked[0].candidate.enabled == ranked[1].candidate.enabled && ranked[0].quality == ranked[1].quality {
+        return ResolvedClickMatch(
+            ok: false, chosenIndexInInput: nil, chosenCandidate: nil, chosenLabel: "",
+            matchCount: ranked.count, reason: "ambiguous_element",
+            error: "Multiple equally suitable controls. Supply a more specific label, identifier or index.",
+            candidates: Array(ranked.prefix(8).map { $0.candidate })
+        )
     } else {
         chosen = ranked[0]
     }
@@ -1960,6 +1972,18 @@ func matchClickElementFixture(specJson: String, fixtureJson: String) -> Int32 {
 
 @discardableResult
 func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
+    let spec: NormalizedClickSpec
+    switch parseAndValidateClickSpec(specJson) {
+    case .valid(let parsed):
+        spec = parsed
+    case .invalid(let reason, let error):
+        jsonOut(makeClickFailureOut(reason: reason, error: error, candidates: []))
+        return 1
+    }
+
+    if spec.forceMouseClick || spec.doubleClick {
+        return skipPointerAction("click", windowId: windowId)
+    }
     guard AXIsProcessTrusted() else {
         let msg = "Accessibility permission is required for 'click-element'. Grant Accessibility access to Steward in System Settings -> Privacy & Security -> Accessibility."
         fputs("\(msg)\n", stderr)
@@ -1969,15 +1993,6 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
             candidates: []
         ))
         return 2
-    }
-
-    let spec: NormalizedClickSpec
-    switch parseAndValidateClickSpec(specJson) {
-    case .valid(let parsed):
-        spec = parsed
-    case .invalid(let reason, let error):
-        jsonOut(makeClickFailureOut(reason: reason, error: error, candidates: []))
-        return 1
     }
 
     let cleanWinId = normalizeWindowId(windowId)
@@ -2185,113 +2200,43 @@ func clickElement(pid: Int32, windowId: String?, specJson: String) -> Int32 {
     let chosenElem = hydratedNodes[chosenInputIdx].elem
     let cx = clickPt.x
     let cy = clickPt.y
-    let dbl = spec.doubleClick
-    let target = TargetWindowSpec(pid: pid, windowId: cleanWinId)
-
+    guard chosenCand.enabled else { return refusedActivation("disabled", "The matched control is disabled.") }
     let beforeProbe = captureWindowDeltaProbe(pid: pid, windowId: cleanWinId, rootElem: rootElem)
-
-    if spec.forceMouseClick || dbl {
-        let focusCheck = checkFocusState(pid: pid, windowId: cleanWinId)
-        guard focusCheck.verified else {
-            let reason = focusCheck.reason ?? "focus_unverified"
-            jsonOut(makeClickFailureOut(
-                method: "refused",
-                reason: reason,
-                error: "Refused mouse click on matched element '\(resolution.chosenLabel)': target window is not focused (\(reason)).",
-                matchCount: resolution.matchCount,
-                clickedElement: chosenCand
-            ))
-            return 4
-        }
-        guard clickAt(x: cx, y: cy, doubleClick: dbl, target: target) else { return 4 }
-        let delta = waitForWindowDelta(before: beforeProbe, pid: pid, windowId: cleanWinId, rootElem: rootElem)
-        jsonOut(ClickElementOut(
-            ok: true,
-            clicked: true,
-            method: dbl ? "mouse_double_click" : "mouse_click",
-            role: chosenCand.role,
-            label: resolution.chosenLabel,
-            x: cx,
-            y: cy,
-            width: chosenFrame.width,
-            height: chosenFrame.height,
-            matchCount: resolution.matchCount,
-            clickedElement: chosenCand,
-            reason: nil,
-            error: nil,
-            candidates: nil,
-            delta: delta
-        ))
-        return 0
+    let focus = ["AXTextArea", "AXTextField", "AXComboBox"].contains(chosenCand.role)
+    let code = activateControl(chosenElem, pid: pid, windowId: cleanWinId, kind: focus ? "focus" : "click",
+                               point: CGPoint(x: cx, y: cy)) {
+        guard let frame = elementFrame(chosenElem),
+              frame == CGRect(x: chosenFrame.x, y: chosenFrame.y, width: chosenFrame.width, height: chosenFrame.height),
+              let fresh = readClickIdentity(chosenElem), elementMatchesSpecAttributes(fresh, spec: spec).0,
+              fresh.role == chosenCand.role, fresh.title ?? "" == chosenCand.title,
+              fresh.description ?? "" == chosenCand.description, fresh.identifier ?? "" == chosenCand.identifier,
+              case .matched(let current) = resolveAXWindow(pid: pid, windowId: cleanWinId),
+              CFEqual(current, rootElem), elementWindowId(chosenElem) == elementWindowId(rootElem) else { return false }
+        return !focus || checkFocusState(pid: pid, windowId: cleanWinId).verified
     }
-
-    var actionsRef: CFArray?
-    let supportsPress: Bool
-    if AXUIElementCopyActionNames(chosenElem, &actionsRef) == .success, let actions = actionsRef as? [String] {
-        supportsPress = actions.contains(kAXPressAction as String)
-    } else {
-        supportsPress = false
-    }
-
-    if supportsPress && AXUIElementPerformAction(chosenElem, kAXPressAction as CFString) == .success {
-        // A delayed or invisible effect (e.g. a send) still counts as a dispatch.
-        // Return the observation without pressing the same control twice.
-        let delta = waitForWindowDelta(before: beforeProbe, pid: pid, windowId: cleanWinId, rootElem: rootElem)
-        jsonOut(ClickElementOut(
-            ok: true,
-            clicked: true,
-            method: "ax_press",
-            role: chosenCand.role,
-            label: resolution.chosenLabel,
-            x: cx,
-            y: cy,
-            width: chosenFrame.width,
-            height: chosenFrame.height,
-            matchCount: resolution.matchCount,
-            clickedElement: chosenCand,
-            reason: nil,
-            error: nil,
-            candidates: nil,
-            delta: delta
-        ))
-    } else {
-        let focusCheck = checkFocusState(pid: pid, windowId: cleanWinId)
-        guard focusCheck.verified else {
-            let reason = focusCheck.reason ?? "focus_unverified"
-            jsonOut(makeClickFailureOut(
-                method: "refused",
-                reason: reason,
-                error: "Refused fallback mouse click on matched element '\(resolution.chosenLabel)': target window is not focused (\(reason)).",
-                matchCount: resolution.matchCount,
-                clickedElement: chosenCand
-            ))
-            return 4
-        }
-        guard clickAt(x: cx, y: cy, doubleClick: false, target: target) else { return 4 }
-        let delta = waitForWindowDelta(before: beforeProbe, pid: pid, windowId: cleanWinId, rootElem: rootElem)
-        jsonOut(ClickElementOut(
-            ok: true,
-            clicked: true,
-            method: "mouse_click_fallback",
-            role: chosenCand.role,
-            label: resolution.chosenLabel,
-            x: cx,
-            y: cy,
-            width: chosenFrame.width,
-            height: chosenFrame.height,
-            matchCount: resolution.matchCount,
-            clickedElement: chosenCand,
-            reason: nil,
-            error: nil,
-            candidates: nil,
-            delta: delta
-        ))
-    }
+    guard code == 0 else { return code }
+    // A delayed or invisible effect still counts as a dispatch. Never repeat it.
+    let delta = waitForWindowDelta(before: beforeProbe, pid: pid, windowId: cleanWinId, rootElem: rootElem)
+    jsonOut(ClickElementOut(
+        ok: true, clicked: true, method: focus ? "ax_focus" : "ax_press",
+        role: chosenCand.role, label: resolution.chosenLabel, x: cx, y: cy,
+        width: chosenFrame.width, height: chosenFrame.height, matchCount: resolution.matchCount,
+        clickedElement: chosenCand, reason: nil, error: nil, candidates: nil, delta: delta
+    ))
     return 0
 }
 
+private func readClickIdentity(_ element: AXUIElement) -> ElementSnapshot? {
+    guard let role = axString(element, kAXRoleAttribute) else { return nil }
+    return ElementSnapshot(treeIndex: nil, role: role, subrole: axString(element, kAXSubroleAttribute),
+                           title: axString(element, kAXTitleAttribute), description: axString(element, kAXDescriptionAttribute),
+                           help: axString(element, kAXHelpAttribute), value: axString(element, kAXValueAttribute),
+                           identifier: axString(element, kAXIdentifierAttribute), domId: axString(element, "AXDOMIdentifier"),
+                           enabled: true, hidden: false, focused: nil, selected: nil, frame: nil)
+}
+
 /// Locates the lowest/primary editable text composer (AXTextArea / AXTextField) inside the app's
-/// specific window and focuses it (setting AXFocused + clicking its center if needed) so relay typing
+/// specific window and verifies focus through AX readback so relay typing
 /// lands directly in the chat input even if focus had drifted elsewhere.
 @discardableResult
 func focusChatInput(pid: Int32, windowId: String? = nil) -> Int32 {
@@ -2300,19 +2245,6 @@ func focusChatInput(pid: Int32, windowId: String? = nil) -> Int32 {
         jsonOut(FocusChatInputOut(focused: false, role: nil, label: nil, windowId: cleanWinId, reason: "not_trusted"))
         return 4
     }
-    let focusRes = focusPid(pid, windowId: cleanWinId, bundleId: nil, printResult: false)
-    if !focusRes.verified {
-        jsonOut(FocusChatInputOut(
-            focused: false,
-            role: nil,
-            label: nil,
-            windowId: cleanWinId,
-            reason: focusRes.reason ?? "focus_not_verified"
-        ))
-        return 4
-    }
-    usleep(120_000)
-
     let appElem = AXUIElementCreateApplication(pid)
     enableManualAccessibility(appElem)
 
@@ -2372,22 +2304,13 @@ func focusChatInput(pid: Int32, windowId: String? = nil) -> Int32 {
 
     walk(rootElem, depth: 0)
     if let target = bestElem {
-        // Re-verify target window is still frontmost & on-screen right before focusing/clicking its composer
-        let preClickFocus = checkFocusState(pid: pid, windowId: cleanWinId)
-        guard preClickFocus.verified else {
-            jsonOut(FocusChatInputOut(
-                focused: false,
-                role: bestRole,
-                label: bestLabel,
-                windowId: cleanWinId,
-                reason: preClickFocus.reason ?? "focus_lost_before_click"
-            ))
-            return 4
+        let code = activateControl(target, pid: pid, windowId: cleanWinId, kind: "focus", point: bestCenter) {
+            guard let frame = elementFrame(target),
+                  CGPoint(x: frame.midX, y: frame.midY) == bestCenter,
+                  elementWindowId(target) == elementWindowId(rootElem) else { return false }
+            return checkFocusState(pid: pid, windowId: cleanWinId).verified
         }
-        AXUIElementSetAttributeValue(target, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        if let c = bestCenter {
-            clickAt(x: Double(c.x), y: Double(c.y), doubleClick: false, target: TargetWindowSpec(pid: pid, windowId: cleanWinId))
-        }
+        guard code == 0 else { return code }
         jsonOut(FocusChatInputOut(focused: true, role: bestRole, label: bestLabel, windowId: cleanWinId, reason: nil))
     } else {
         jsonOut(FocusChatInputOut(focused: false, role: nil, label: nil, windowId: cleanWinId, reason: "no_editable_input_found"))
@@ -2402,7 +2325,7 @@ func clickButton(pid: Int32, labelsCsv: String, windowId: String? = nil) -> Int3
     let cleanWinId = normalizeWindowId(windowId)
     guard AXIsProcessTrusted() else {
         jsonOut(ClickButtonOut(clicked: false, label: nil, windowId: cleanWinId, reason: "not_trusted"))
-        return 0
+        return 2
     }
     let wanted = labelsCsv.lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
     let appElem = AXUIElementCreateApplication(pid)
@@ -2420,56 +2343,35 @@ func clickButton(pid: Int32, labelsCsv: String, windowId: String? = nil) -> Int3
         rootElem = appElem
     }
     var visited = 0
-    var clickedLabel: String?
-    var refusedReason: String?
+    var matches: [(AXUIElement, String)] = []
+    func matchedLabel(_ element: AXUIElement) -> String? {
+        guard axString(element, kAXRoleAttribute) == "AXButton",
+              axBoolDefaultTrue(element, kAXEnabledAttribute), !axBool(element, "AXHidden") else { return nil }
+        return [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute]
+            .compactMap { axString(element, $0)?.lowercased() }
+            .first { !$0.isEmpty && wanted.contains($0) }
+    }
 
     func walk(_ elem: AXUIElement, depth: Int) {
-        if clickedLabel != nil || refusedReason != nil || depth > 22 || visited > 2000 { return }
+        if matches.count > 1 || depth > 22 || visited > 2000 { return }
         visited += 1
-        let role = axString(elem, kAXRoleAttribute) ?? ""
-        if role == "AXButton" {
-            let candidates = [
-                axString(elem, kAXTitleAttribute)?.lowercased() ?? "",
-                axString(elem, kAXDescriptionAttribute)?.lowercased() ?? "",
-                axString(elem, kAXHelpAttribute)?.lowercased() ?? ""
-            ].filter { !$0.isEmpty }
-            if let hit = candidates.first(where: { c in wanted.contains(c) }) {
-                if AXUIElementPerformAction(elem, kAXPressAction as CFString) == .success {
-                    clickedLabel = hit
-                    return
-                }
-                if let (pt, sz) = axPointAndSize(elem) {
-                    let preClickFocus = checkFocusState(pid: pid, windowId: cleanWinId)
-                    guard preClickFocus.verified else {
-                        refusedReason = preClickFocus.reason ?? "focus_lost_before_click"
-                        return
-                    }
-                    clickAt(
-                        x: Double(pt.x + sz.width / 2),
-                        y: Double(pt.y + sz.height / 2),
-                        doubleClick: false,
-                        target: TargetWindowSpec(pid: pid, windowId: cleanWinId)
-                    )
-                    clickedLabel = hit
-                    return
-                }
-            }
-        }
-        for child in axChildren(elem) {
-            walk(child, depth: depth + 1)
-        }
+        if let label = matchedLabel(elem) { matches.append((elem, label)) }
+        for child in axChildren(elem) { walk(child, depth: depth + 1) }
     }
 
     walk(rootElem, depth: 0)
-    if let reason = refusedReason {
+    guard matches.count == 1, let (element, label) = matches.first, visited <= 2000 else {
+        let reason = matches.isEmpty ? "no_matching_button" : "ambiguous_button"
         jsonOut(ClickButtonOut(clicked: false, label: nil, windowId: cleanWinId, reason: reason))
         return 4
     }
-    if let lbl = clickedLabel {
-        jsonOut(ClickButtonOut(clicked: true, label: lbl, windowId: cleanWinId, reason: nil))
-    } else {
-        jsonOut(ClickButtonOut(clicked: false, label: nil, windowId: cleanWinId, reason: "no_matching_button"))
+    let frame = elementFrame(element)
+    let point = frame.map { CGPoint(x: $0.midX, y: $0.midY) }
+    let code = activateControl(element, pid: pid, windowId: cleanWinId, point: point) {
+        matchedLabel(element) == label && frame == elementFrame(element) && elementWindowId(element) == elementWindowId(rootElem)
     }
+    guard code == 0 else { return code }
+    jsonOut(ClickButtonOut(clicked: true, label: label, windowId: cleanWinId, reason: nil))
     return 0
 }
 
@@ -2584,6 +2486,11 @@ func assertTargetFocusedOrFail(
     target: TargetWindowSpec,
     beforeExit: (() -> Void)? = nil
 ) -> FocusStatusOut? {
+    if helperCapture.cursor?.canContinue() == false {
+        beforeExit?()
+        helperCapture.lastExitCode = refusedActivation("control_unavailable", "Action cancelled before input.")
+        return nil
+    }
     let status = checkFocusState(pid: target.pid, windowId: target.windowId)
     if !status.verified {
         beforeExit?()
@@ -2606,7 +2513,14 @@ func assertTargetFocusedOrFail(
     return status
 }
 
+struct ExpectedMark {
+    var label: String?
+    var role: String?
+    var bounds: String?
+}
+
 struct ParsedInputArgs {
+    let expected: ExpectedMark
     let positional: [String]
     let pid: Int32?
     let windowId: String?
@@ -2619,6 +2533,7 @@ func parseInputArgs(_ allArgs: [String], startIndex: Int) -> ParsedInputArgs {
     var windowId: String? = nil
     var hasEnter = false
     var stopFlags = false
+    var expected = ExpectedMark()
     var i = startIndex
     while i < allArgs.count {
         let a = allArgs[i]
@@ -2630,6 +2545,16 @@ func parseInputArgs(_ allArgs: [String], startIndex: Int) -> ParsedInputArgs {
         if a == "--" {
             stopFlags = true
             i += 1
+            continue
+        }
+        if ["click", "right-click", "safe-click", "safe-right-click"].contains(allArgs[1]),
+           ["--expected-role", "--expected-label", "--expected-frame"].contains(a), i + 1 < allArgs.count {
+            switch a {
+            case "--expected-label": expected.label = allArgs[i + 1]
+            case "--expected-role": expected.role = allArgs[i + 1]
+            default: expected.bounds = allArgs[i + 1]
+            }
+            i += 2
             continue
         }
         if a == "--pid" || a == "--target-pid" {
@@ -2668,7 +2593,7 @@ func parseInputArgs(_ allArgs: [String], startIndex: Int) -> ParsedInputArgs {
         positional.append(a)
         i += 1
     }
-    return ParsedInputArgs(positional: positional, pid: pid, windowId: windowId, hasEnter: hasEnter)
+    return ParsedInputArgs(expected: expected, positional: positional, pid: pid, windowId: windowId, hasEnter: hasEnter)
 }
 
 func requireTargetWindow(_ parsed: ParsedInputArgs, action: String) -> TargetWindowSpec? {
@@ -2691,109 +2616,141 @@ func requireTargetWindow(_ parsed: ParsedInputArgs, action: String) -> TargetWin
     return TargetWindowSpec(pid: pid, windowId: winId)
 }
 
-@discardableResult
-func moveCursor(x: Double, y: Double, target: TargetWindowSpec? = nil) -> Bool {
-    if let target = target {
-        guard assertTargetFocusedOrFail(action: "move", target: target) != nil else { return false }
-    }
-    let profile = currentActionSpeedProfile()
-    let src = makeSyntheticEventSource()
-    let pt = CGPoint(x: x, y: y)
-    let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)
-    move?.post(tap: .cghidEventTap)
-    usleep(profile.moveSettleUs)
-    return true
+// The semantic target determines dispatch. A marker is optional and has no input capability.
+private func axHit(_ point: CGPoint) -> AXUIElement? {
+    guard point.x.isFinite, point.y.isFinite, activeDisplayBounds().contains(where: { $0.contains(point) }) else { return nil }
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success else { return nil }
+    return hit
 }
 
-@discardableResult
-func clickAt(x: Double, y: Double, doubleClick: Bool, rightClick: Bool = false, target: TargetWindowSpec) -> Bool {
-    let actionName = rightClick ? "right-click" : (doubleClick ? "double-click" : "click")
-    guard let focusStatus = assertTargetFocusedOrFail(action: actionName, target: target) else { return false }
-    if focusStatus.width > 1 && focusStatus.height > 1 {
-        let margin = 16.0
-        let inside = x >= focusStatus.x - margin &&
-                     x <= focusStatus.x + focusStatus.width + margin &&
-                     y >= focusStatus.y - margin &&
-                     y <= focusStatus.y + focusStatus.height + margin
-        if !inside {
-            emitInputRefused(
-                action: actionName,
-                reason: "click_outside_window_bounds",
-                error: "Refused \(actionName): coordinates (\(Int(x)), \(Int(y))) are outside target window bounds (\(Int(focusStatus.x)),\(Int(focusStatus.y)) \(Int(focusStatus.width))x\(Int(focusStatus.height))) — window may have moved or resized",
-                targetPid: target.pid,
-                targetWindowId: focusStatus.targetWindowId ?? target.windowId,
-                frontmostPid: focusStatus.frontmostPid,
-                frontmostApp: focusStatus.frontmostApp,
-                onCurrentSpace: focusStatus.onCurrentSpace
-            )
-            return false
+private func elementWindowId(_ element: AXUIElement) -> CGWindowID? {
+    var wid: CGWindowID = 0
+    return _AXUIElementGetWindow(element, &wid) == .success && wid != 0 ? wid : nil
+}
+
+private func elementFrame(_ element: AXUIElement) -> CGRect? {
+    guard let (origin, size) = axPointAndSize(element), size.width > 0, size.height > 0 else { return nil }
+    return CGRect(origin: origin, size: size)
+}
+
+private func visibleTargetPoint(_ element: AXUIElement, pid: Int32, point: CGPoint?) -> CGPoint? {
+    guard let point = point, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+          let hit = axHit(point), CFEqual(hit, element) else { return nil }
+    return point
+}
+
+private func isFocusedField(_ element: AXUIElement, pid: Int32) -> Bool {
+    var ref: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute as CFString, &ref) == .success,
+          let focused = ref, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return false }
+    return CFEqual(focused, element)
+}
+
+// Electron can acknowledge AXFocused before its focused element changes.
+// Poll only the readback. Never repeat the action or accept another window.
+private func waitForFieldFocus(_ element: AXUIElement, pid: Int32, windowId: String?) -> Bool {
+    let deadline = ProcessInfo.processInfo.systemUptime + 0.35
+    repeat {
+        guard checkFocusState(pid: pid, windowId: windowId).verified else { return false }
+        if isFocusedField(element, pid: pid) { return true }
+        usleep(20_000)
+    } while ProcessInfo.processInfo.systemUptime < deadline
+    return false
+}
+
+func refusedActivation(_ reason: String, _ message: String) -> Int32 {
+    jsonOut(makeClickFailureOut(method: "refused", reason: reason, error: message))
+    helperEmitStderr(message)
+    return 4
+}
+
+/// One call to the target, including when the app times out or changes focus.
+/// Caller-specific checks run again after the host has acknowledged the start.
+func activateControl(_ element: AXUIElement, pid: Int32, windowId: String?, kind: String = "click",
+                     action: String = kAXPressAction, point: CGPoint?, verify: () -> Bool) -> Int32 {
+    let focus = kind == "focus"
+    let method = focus ? "ax_focus" : action == kAXShowMenuAction ? "ax_show_menu" : "ax_press"
+    if focus {
+        var settable = DarwinBoolean(false)
+        if !isFocusedField(element, pid: pid) &&
+            (AXUIElementIsAttributeSettable(element, kAXFocusedAttribute as CFString, &settable) != .success || !settable.boolValue) {
+            return skipPointerAction(kind, windowId: windowId)
+        }
+    } else {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success,
+              let actions = names as? [String], actions.contains(action) else {
+            return skipPointerAction(kind, windowId: windowId)
         }
     }
-    let profile = currentActionSpeedProfile()
-    let src = makeSyntheticEventSource()
-    let pt = CGPoint(x: x, y: y)
-    let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)
-    move?.post(tap: .cghidEventTap)
-    usleep(profile.preClickSettleUs)
-
-    let downType: CGEventType = rightClick ? .rightMouseDown : .leftMouseDown
-    let upType: CGEventType = rightClick ? .rightMouseUp : .leftMouseUp
-    let btn: CGMouseButton = rightClick ? .right : .left
-    let clicks = (doubleClick && !rightClick) ? 2 : 1
-    for i in 1...clicks {
-        guard assertTargetFocusedOrFail(action: actionName, target: target) != nil else { return false }
-        let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: btn)
-        down?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-        down?.setDoubleValueField(.mouseEventPressure, value: 1.0)
-        down?.flags = []
-        let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn)
-        up?.setIntegerValueField(.mouseEventClickState, value: Int64(i))
-        up?.flags = []
-        down?.post(tap: .cghidEventTap)
-        usleep(profile.clickDownUs)
-        up?.post(tap: .cghidEventTap)
-        usleep(profile.clickReleaseUs)
+    let visible = visibleTargetPoint(element, pid: pid, point: point)
+    let visibleWindow = elementWindowId(element).map { "mac-\($0)" } ?? windowId
+    let cursor = CursorAction(kind, method, windowId: visibleWindow, point: visible)
+    guard cursor.begin() else { return 4 }
+    guard axBoolDefaultTrue(element, kAXEnabledAttribute), !axBool(element, "AXHidden"), verify() else {
+        cursor.finish("failed", reason: "stale_target")
+        return refusedActivation("stale_target", "Target changed before \(kind).")
     }
-    return true
+    guard cursor.canContinue() else {
+        cursor.finish("failed", reason: "control_unavailable")
+        return refusedActivation("control_unavailable", "Action cancelled before activation.")
+    }
+
+    let result: AXError
+    if focus {
+        result = isFocusedField(element, pid: pid) ? .success :
+            AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    } else {
+        result = AXUIElementPerformAction(element, action as CFString)
+    }
+    guard result == .success, !focus || waitForFieldFocus(element, pid: pid, windowId: windowId) else {
+        cursor.finish("unverified", reason: "unverified")
+        if result == .success {
+            return refusedActivation("unverified", "Could not verify focus on the exact field and window. Do not repeat the action.")
+        }
+        return refusedActivation("unverified", "Could not verify \(kind) (AX \(result.rawValue)). Do not repeat the action.")
+    }
+    cursor.finish("accepted")
+    return 0
 }
 
-@discardableResult
-func dragFromTo(x1: Double, y1: Double, x2: Double, y2: Double, steps: Int = 25, target: TargetWindowSpec) -> Bool {
-    guard assertTargetFocusedOrFail(action: "drag", target: target) != nil else { return false }
-    let profile = currentActionSpeedProfile()
-    let src = makeSyntheticEventSource()
-    let p1 = CGPoint(x: x1, y: y1)
-    let p2 = CGPoint(x: x2, y: y2)
-    CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)
-    usleep(profile.preClickSettleUs)
-    guard assertTargetFocusedOrFail(action: "drag", target: target) != nil else { return false }
-    CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)
-    usleep(profile.clickDownUs * 2)
-    let count = max(2, steps)
-    for i in 1...count {
-        let t = Double(i) / Double(count)
-        let p = CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(profile.dragStepUs)
+private func activateAt(_ point: CGPoint, target: TargetWindowSpec, right: Bool, expected: ExpectedMark) -> Int32 {
+    guard let status = assertTargetFocusedOrFail(action: right ? "right-click" : "click", target: target) else { return 4 }
+    guard CGRect(x: status.x, y: status.y, width: status.width, height: status.height).contains(point),
+          let element = axHit(point), let frame = elementFrame(element), frame.contains(point),
+          let wid = parseCGWindowId(target.windowId), elementWindowId(element) == wid else {
+        return refusedActivation("stale_target", "No current control at this point in the intended window.")
     }
-    usleep(profile.clickDownUs * 2)
-    CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left)?.post(tap: .cghidEventTap)
-    return true
-}
-
-@discardableResult
-func scrollWheel(dy: Int32, x: Double? = nil, y: Double? = nil, target: TargetWindowSpec) -> Bool {
-    guard assertTargetFocusedOrFail(action: "scroll", target: target) != nil else { return false }
-    let src = makeSyntheticEventSource()
-    if let x = x, let y = y {
-        guard moveCursor(x: x, y: y, target: target) else { return false }
-        usleep(20_000)
+    let role = axString(element, kAXRoleAttribute) ?? ""
+    let field = !right && ["AXTextArea", "AXTextField", "AXComboBox"].contains(role)
+    let pressable = ["AXButton", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXDisclosureTriangle"]
+    guard field || right || pressable.contains(role) else { return skipPointerAction("click", windowId: target.windowId) }
+    func stillMatches() -> Bool {
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success, owner == target.pid,
+              elementWindowId(element) == wid, elementFrame(element) == frame,
+              axString(element, kAXRoleAttribute) == role,
+              checkFocusState(pid: target.pid, windowId: target.windowId).verified,
+              let current = axHit(point), CFEqual(current, element) else { return false }
+        if let wantedRole = expected.role, role != wantedRole { return false }
+        if let bounds = expected.bounds {
+            let values = bounds.split(separator: ",").compactMap { Double($0) }
+            guard values.count == 4, zip(values, [frame.minX, frame.minY, frame.width, frame.height])
+                .allSatisfy({ abs($0 - $1) <= 2 }) else { return false }
+        }
+        guard let label = expected.label.map(normalizeMatchText) else { return true }
+        let attributes = [kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXIdentifierAttribute, "AXDOMIdentifier", kAXValueAttribute]
+        return !label.isEmpty && attributes.contains { normalizeMatchText(axString(element, $0) ?? "") == label }
     }
-    guard assertTargetFocusedOrFail(action: "scroll", target: target) != nil else { return false }
-    let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0)
-    ev?.post(tap: .cghidEventTap)
-    usleep(12_000)
-    return true
+    guard stillMatches() else { return refusedActivation("stale_target", "Target no longer matches the selected mark.") }
+    let result = activateControl(element, pid: target.pid, windowId: target.windowId, kind: field ? "focus" : "click",
+                                 action: right ? kAXShowMenuAction : kAXPressAction, point: point, verify: stillMatches)
+    if result == 0 {
+        let method = field ? "ax_focus" : right ? "ax_show_menu" : "ax_press"
+        helperEmitStdout(#"{"ok":true,"clicked":true,"method":"\#(method)"}"#)
+    }
+    return result
 }
 
 @discardableResult
@@ -3705,13 +3662,37 @@ func checkAccessibilityAllowed(_ action: String) -> Bool {
     return true
 }
 
+// Legacy daemons reject these versioned verbs instead of routing them to the mouse.
+let pointerCommands: Set<String> = ["move", "drag", "scroll", "click", "right-click", "click-element",
+                                    "focus-chat-input", "click-button", "menu-click"]
+
 func dispatchHelperCommand(_ args: [String]) -> Int32 {
+    helperCapture.cursor = nil
+    defer { helperCapture.cursor = nil }
+    let code = runHelperCommand(args)
+    // A preflight refusal has no action start. Replace the previous tip with a
+    // non-spatial failure, without forwarding any labels or application data.
+    if code != 0, helperCapture.cursor == nil, args.count >= 2 {
+        let cmd = args[1].hasPrefix("safe-") ? String(args[1].dropFirst(5)) : args[1]
+        let kinds = ["move": "move", "scroll": "scroll", "drag": "drag", "click": "click", "right-click": "click",
+                     "click-element": "click", "click-button": "click", "menu-click": "menu", "focus-chat-input": "focus",
+                     "focus": "focus", "hotkey": "shortcut", "type": "type", "type-unicode": "type", "paste-media": "type"]
+        if let kind = kinds[cmd] {
+            CursorAction(kind, "preflight").finish("failed", reason: code == 2 ? "not_trusted" : "action_refused")
+        }
+    }
+    return code
+}
+
+private func runHelperCommand(_ args: [String]) -> Int32 {
     if args.count < 2 {
         helperEmitStderr("Usage: steward-helper <serve|ping|list-windows|screen-bounds|read-ax <pid>|inspect-ui <pid>|click-element <pid> <win-id> <spec>|perceive [pid] [win-id] [out.jpg]|capture-frame <out.jpg> [win-id] [max-dim]|menu-search <pid> <query>|menu-click <pid> <query>|focus-chat-input <pid>|ocr <path>|idle-time|click <x> <y> [double] --pid <pid> --window <win-id>|type <text> [--enter] --pid <pid> --window <win-id>|hotkey <combo> --pid <pid> --window <win-id>|focus <pid>>")
         return 1
     }
 
-    switch args[1] {
+    let cmd = args[1].hasPrefix("safe-") && pointerCommands.contains(String(args[1].dropFirst(5))) ?
+        String(args[1].dropFirst(5)) : args[1]
+    switch cmd {
     case "ping":
         helperEmitStdout("{\"ok\":true,\"pid\":\(getpid()),\"speed\":\"\(currentActionSpeedProfile().mode)\"}")
         return 0
@@ -3816,87 +3797,51 @@ func dispatchHelperCommand(_ args: [String]) -> Int32 {
     case "idle-time":
         idleTime()
         return 0
-    case "move":
+    case "move", "drag", "scroll", "click", "right-click":
         let parsed = parseInputArgs(args, startIndex: 2)
-        guard parsed.positional.count >= 2, let x = Double(parsed.positional[0]), let y = Double(parsed.positional[1]) else { return 1 }
-        guard let target = requireTargetWindow(parsed, action: "move") else { return 4 }
-        guard checkAccessibilityAllowed("move") else { return 2 }
-        touchSyntheticActivityMarker()
-        let ok = moveCursor(x: x, y: y, target: target)
-        touchSyntheticActivityMarker()
-        return ok ? 0 : 4
-    case "click":
-        let parsed = parseInputArgs(args, startIndex: 2)
-        guard parsed.positional.count >= 2, let x = Double(parsed.positional[0]), let y = Double(parsed.positional[1]) else { return 1 }
-        let dbl = parsed.positional.count >= 3 && parsed.positional[2] == "double"
-        guard let target = requireTargetWindow(parsed, action: dbl ? "double-click" : "click") else { return 4 }
-        guard checkAccessibilityAllowed("click") else { return 2 }
-        touchSyntheticActivityMarker()
-        let ok = clickAt(x: x, y: y, doubleClick: dbl, target: target)
-        touchSyntheticActivityMarker()
-        return ok ? 0 : 4
-    case "right-click":
-        let parsed = parseInputArgs(args, startIndex: 2)
-        guard parsed.positional.count >= 2, let x = Double(parsed.positional[0]), let y = Double(parsed.positional[1]) else { return 1 }
-        guard let target = requireTargetWindow(parsed, action: "right-click") else { return 4 }
-        guard checkAccessibilityAllowed("right-click") else { return 2 }
-        touchSyntheticActivityMarker()
-        let ok = clickAt(x: x, y: y, doubleClick: false, rightClick: true, target: target)
-        touchSyntheticActivityMarker()
-        return ok ? 0 : 4
-    case "drag":
-        let parsed = parseInputArgs(args, startIndex: 2)
-        guard parsed.positional.count >= 4,
-              let x1 = Double(parsed.positional[0]), let y1 = Double(parsed.positional[1]),
-              let x2 = Double(parsed.positional[2]), let y2 = Double(parsed.positional[3]) else { return 1 }
-        let steps = parsed.positional.count >= 5 ? (Int(parsed.positional[4]) ?? 25) : 25
-        guard let target = requireTargetWindow(parsed, action: "drag") else { return 4 }
-        guard checkAccessibilityAllowed("drag") else { return 2 }
-        touchSyntheticActivityMarker()
-        let ok = dragFromTo(x1: x1, y1: y1, x2: x2, y2: y2, steps: steps, target: target)
-        touchSyntheticActivityMarker()
-        return ok ? 0 : 4
-    case "scroll":
-        let parsed = parseInputArgs(args, startIndex: 2)
-        guard parsed.positional.count >= 1, let dy = Int32(parsed.positional[0]) else { return 1 }
-        guard let target = requireTargetWindow(parsed, action: "scroll") else { return 4 }
-        guard checkAccessibilityAllowed("scroll") else { return 2 }
-        touchSyntheticActivityMarker()
-        let ok: Bool
-        if parsed.positional.count >= 3, let x = Double(parsed.positional[1]), let y = Double(parsed.positional[2]) {
-            ok = scrollWheel(dy: dy, x: x, y: y, target: target)
-        } else {
-            ok = scrollWheel(dy: dy, target: target)
+        guard let target = requireTargetWindow(parsed, action: cmd) else { return 4 }
+        if cmd != "click" && cmd != "right-click" {
+            // A wheel delta is specified in pixels. AX page scrolling is not equivalent.
+            return skipPointerAction(cmd, windowId: target.windowId)
         }
-        touchSyntheticActivityMarker()
-        return ok ? 0 : 4
+        guard parsed.positional.count >= 2, let x = Double(parsed.positional[0]), let y = Double(parsed.positional[1]),
+              x.isFinite, y.isFinite else { return 1 }
+        if parsed.positional.count > 2 { return skipPointerAction("click", windowId: target.windowId) }
+        guard checkAccessibilityAllowed(cmd) else { return 2 }
+        return activateAt(CGPoint(x: x, y: y), target: target, right: cmd == "right-click", expected: parsed.expected)
     case "type":
         let parsed = parseInputArgs(args, startIndex: 2)
         guard parsed.positional.count >= 1 else { return 1 }
         guard let target = requireTargetWindow(parsed, action: "type") else { return 4 }
         guard checkAccessibilityAllowed("type") else { return 2 }
-        touchSyntheticActivityMarker()
-        let ok = typeText(parsed.positional[0], pressEnter: parsed.hasEnter, target: target)
-        touchSyntheticActivityMarker()
-        return ok ? 0 : 4
+        return withCursorStatus("type", method: "keyboard", windowId: target.windowId) {
+            touchSyntheticActivityMarker()
+            let ok = typeText(parsed.positional[0], pressEnter: parsed.hasEnter, target: target)
+            touchSyntheticActivityMarker()
+            return ok ? 0 : 4
+        }
     case "type-unicode":
         let parsed = parseInputArgs(args, startIndex: 2)
         guard parsed.positional.count >= 1 else { return 1 }
         guard let target = requireTargetWindow(parsed, action: "type-unicode") else { return 4 }
         guard checkAccessibilityAllowed("type-unicode") else { return 2 }
-        touchSyntheticActivityMarker()
-        let ok = typeUnicode(parsed.positional[0], pressEnter: parsed.hasEnter, target: target)
-        touchSyntheticActivityMarker()
-        return ok ? 0 : 4
+        return withCursorStatus("type", method: "keyboard", windowId: target.windowId) {
+            touchSyntheticActivityMarker()
+            let ok = typeUnicode(parsed.positional[0], pressEnter: parsed.hasEnter, target: target)
+            touchSyntheticActivityMarker()
+            return ok ? 0 : 4
+        }
     case "paste-media":
         let parsed = parseInputArgs(args, startIndex: 2)
         guard parsed.positional.count >= 1 else { return 1 }
         guard let target = requireTargetWindow(parsed, action: "paste-media") else { return 4 }
         guard checkAccessibilityAllowed("paste-media") else { return 2 }
-        touchSyntheticActivityMarker()
-        let code = pasteMedia(filePath: parsed.positional[0], pressPaste: true, target: target)
-        touchSyntheticActivityMarker()
-        return code
+        return withCursorStatus("type", method: "keyboard", windowId: target.windowId) {
+            touchSyntheticActivityMarker()
+            let code = pasteMedia(filePath: parsed.positional[0], pressPaste: true, target: target)
+            touchSyntheticActivityMarker()
+            return code
+        }
     case "copy-media":
         guard args.count >= 3 else { return 1 }
         return pasteMedia(filePath: args[2], pressPaste: false)
@@ -3905,10 +3850,12 @@ func dispatchHelperCommand(_ args: [String]) -> Int32 {
         guard parsed.positional.count >= 1 else { return 1 }
         guard let target = requireTargetWindow(parsed, action: "hotkey") else { return 4 }
         guard checkAccessibilityAllowed("hotkey") else { return 2 }
-        touchSyntheticActivityMarker()
-        sendHotkey(parsed.positional[0], target: target)
-        touchSyntheticActivityMarker()
-        return helperCapture.lastExitCode
+        return withCursorStatus("shortcut", method: "keyboard", windowId: target.windowId) {
+            touchSyntheticActivityMarker()
+            sendHotkey(parsed.positional[0], target: target)
+            touchSyntheticActivityMarker()
+            return helperCapture.lastExitCode
+        }
     case "power-state":
         jsonOut(readPowerState())
         return 0
@@ -3936,10 +3883,12 @@ func dispatchHelperCommand(_ args: [String]) -> Int32 {
         guard args.count >= 3, let pid = Int32(args[2]) else { return 1 }
         let winIdArg = args.count >= 4 && !args[3].isEmpty ? args[3] : nil
         let bundleIdArg = args.count >= 5 && !args[4].isEmpty ? args[4] : nil
-        touchSyntheticActivityMarker()
-        let focusRes = focusPid(pid, windowId: winIdArg, bundleId: bundleIdArg, printResult: true)
-        touchSyntheticActivityMarker()
-        return focusRes.verified ? 0 : 3
+        return withCursorStatus("focus", method: "window_focus", windowId: winIdArg) {
+            touchSyntheticActivityMarker()
+            let focusRes = focusPid(pid, windowId: winIdArg, bundleId: bundleIdArg, printResult: true)
+            touchSyntheticActivityMarker()
+            return focusRes.verified ? 0 : 3
+        }
     default:
         helperEmitStderr("Unknown command: \(args[1])")
         return 1

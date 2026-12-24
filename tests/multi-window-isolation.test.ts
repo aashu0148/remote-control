@@ -175,7 +175,7 @@ if (cmd === 'focus') {
   console.log(JSON.stringify({ focused: true, verified: true, targetPid: Number(arg1), targetWindowId: arg2 }));
   process.exit(0);
 }
-if (cmd === 'focus-chat-input') {
+if (cmd === 'safe-focus-chat-input') {
   console.log(JSON.stringify({ focused: false, windowId: arg2, reason: 'different_window_focused_in_app' }));
   process.exit(4);
 }

@@ -19,6 +19,9 @@ fi
 
 capture_raw() {
   local dest="$1"
+  local root
+  root="$(cd "$(dirname "$0")/../.." && pwd)"
+  python3 "$root/native/linux/steward_cursor.py" hide
   if [[ "$WIN_ID" =~ ^x11-(0x[0-9a-fA-F]+)$ ]] && command -v import >/dev/null 2>&1; then
     if import -window "${BASH_REMATCH[1]}" "$dest" 2>/dev/null && [[ -s "$dest" ]]; then
       return 0

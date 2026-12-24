@@ -4,7 +4,7 @@
  * Reuses Steward's existing macOS OS scripts & steward-helper Accessibility primitives:
  *   - focus-window.sh (cross-Space focus + verification)
  *   - inspect-ui.sh (live AX tree inspection for that exact window)
- *   - click-element.sh (targeted AXPress / CGEvent click inside that exact window)
+ *   - click-element.sh (targeted accessibility activation inside that exact window)
  *   - read-window.sh / steward-helper read-ax (text verification & live replies)
  *   - steward-helper type / hotkey / click
  *
@@ -1729,6 +1729,9 @@ export const IDE_ADAPTERS = {
     detectPanel(ui, requestedPanel) {
       if (requestedPanel && requestedPanel !== 'auto') return requestedPanel;
       const els = ui?.elements || [];
+      // Inactive extensions are also present in the VS Code tab strip.
+      const selected = els.find(e => e.role === 'AXRadioButton' && e.selected && /^(codex|claude code)$/i.test(elementLabel(e)));
+      if (selected) return /^codex$/i.test(elementLabel(selected)) ? 'codex' : 'claude';
       const hasClaude = els.some((e) => {
         const t = elementAllText(e).join(' ');
         return (
@@ -1766,7 +1769,7 @@ export const IDE_ADAPTERS = {
     newChatSpecsFor(panel) {
       if (panel === 'codex') {
         return [
-          { roles: ['AXButton'], exactLabels: ['New thread', 'New Thread', 'New task', 'New Task', 'New Codex thread'] },
+          { roles: ['AXButton'], exactLabels: ['New chat', 'New thread', 'New task', 'New Codex thread'] },
           { roles: ['AXButton'], containsLabels: ['new thread', 'new task', 'new codex'], excludeLabels: ['terminal', 'file', 'window'] },
         ];
       }
@@ -2011,6 +2014,7 @@ export function createMacDeps() {
 
   return {
     sleep,
+    preferClickElement: true,
     async focusWindow(pid, app, windowId, bundleId) {
       return runJson(
         path.join(scriptsMacDir, 'focus-window.sh'),
@@ -2047,13 +2051,14 @@ export function createMacDeps() {
       try {
         const res = await runJson(
           path.join(scriptsMacDir, 'mouse-click.sh'),
-          [String(Math.round(x)), String(Math.round(y)), '--pid', String(pid), '--window', String(winId)],
+          [String(Math.round(x)), String(Math.round(y)), '--pid', String(pid), '--window', String(winId),
+            ...(target.role ? ['--expected-role', target.role] : [])],
           5000,
         );
-        if (res && (res.refused === true || res.ok === false)) {
+        if (!res?.ok || !res.clicked || !['ax_focus', 'ax_press'].includes(res.method) || (target.field && res.method !== 'ax_focus')) {
           return { clicked: false, refused: true, reason: res.reason || 'click_refused', error: res.error, x, y };
         }
-        return { clicked: true, method: 'mouse_click', x, y };
+        return { clicked: true, method: res.method, x, y };
       } catch (err) {
         return {
           clicked: false,
@@ -2192,9 +2197,8 @@ export function createMacDeps() {
 
 async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
   const target = { pid, windowId };
-  // Fast path: match directly against the already-inspected live AX tree of THIS exact window
-  // and click its exact center via CGEvent (instant & reliable on React/Radix/Base-UI Electron buttons!).
-  if (cachedUi?.elements?.length) {
+  // Point-only adapters must still resolve a verified control at dispatch.
+  if (!deps.preferClickElement && cachedUi?.elements?.length) {
     for (const spec of specs) {
       const hits = findMatchingElement(cachedUi, spec).filter((el) => hasUsableElementFrame(el, cachedUi));
       if (hits.length > 0) {
@@ -2202,11 +2206,6 @@ async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
         if (hasUsableElementFrame(targetEl, cachedUi)) {
           const cx = targetEl.x + targetEl.width * 0.5;
           const cy = targetEl.y + targetEl.height * 0.5;
-          // Prefer AX element click if mocked/non-coordinate test overrides clickElement, otherwise direct click
-          if (deps.preferClickElement) {
-            const axRes = await deps.clickElement(pid, windowId, spec).catch(() => ({ ok: false, clicked: false }));
-            if (axRes?.clicked) return axRes;
-          }
           if (typeof deps.verifyFocus === 'function') {
             const fv = await deps.verifyFocus(pid, windowId).catch(() => ({ focused: false, verified: false, reason: 'verify_focus_failed' }));
             if (fv?.verified === false || fv?.focused === false || fv?.onCurrentSpace === false) {
@@ -2252,8 +2251,8 @@ async function tryClickSpecs(deps, pid, windowId, specs, cachedUi = null) {
   }
 
   for (const spec of specs) {
-    const res = await deps.clickElement(pid, windowId, spec).catch(() => ({ ok: false, clicked: false }));
-    if (res?.method === 'refused') {
+    const res = await deps.clickElement(pid, windowId, spec).catch(() => ({ refused: true, reason: 'unverified' }));
+    if (res?.refused || res?.skipped || res?.method === 'refused' || res?.reason === 'unverified') {
       return {
         ok: false,
         clicked: false,
@@ -2689,6 +2688,22 @@ export async function runIdeAction(params, injectedDeps) {
     return null;
   };
 
+  // "New chat" and the composer are shared labels across VS Code extensions.
+  // Select an explicitly requested inactive Codex tab before using either.
+  if (adapter.id === 'vscode' && activePanel === 'codex' && ['new-chat', 'send-message'].includes(action)) {
+    const codexTab = ui => ui.elements?.find(e => e.role === 'AXRadioButton' && /^codex$/i.test(elementLabel(e)));
+    if (codexTab(beforeUi)?.selected === false) {
+      const opened = await tryClickSpecs(deps, pid, windowId, [{ roles: ['AXRadioButton'], exactLabels: ['Codex'] }], beforeUi);
+      if (opened.clicked) {
+        await deps.sleep(450);
+        beforeUi = await deps.inspectUI(pid, windowId, true).catch(() => beforeUi);
+      }
+      if (!opened.clicked || !codexTab(beforeUi)?.selected || beforeUi.matchedWindow === false || beforeUi.error) {
+        return makeRefusal('selecting Codex', opened.error || 'Could not verify the selected Codex panel in VS Code.');
+      }
+    }
+  }
+
   // If the AI chat panel is collapsed/hidden, try opening it first inside this exact window.
   // Never toggle the panel closed if an open sidebar/history view (e.g. Close Sidebar / Conversations) is already visible!
   const hasComposerOrNew =
@@ -2702,6 +2717,7 @@ export async function runIdeAction(params, injectedDeps) {
 
   if (!hasComposerOrNew && ensurePanelSpecs.length > 0) {
     const openedPanel = await tryClickSpecs(deps, pid, windowId, ensurePanelSpecs, beforeUi);
+    if (openedPanel.refused) return { ...openedPanel, verified: false, action };
     if (openedPanel.clicked) {
       await deps.sleep(450);
       beforeUi = await deps.inspectUI(pid, windowId, true).catch(() => beforeUi);
@@ -2789,28 +2805,6 @@ export async function runIdeAction(params, injectedDeps) {
     };
 
     let check = checkNewChatVerified();
-    // If a popover/history dropdown was open, the first click only dismissed the popover — click New Chat once more!
-    if (!check.verified && check.focusOk) {
-      const retryClick = await tryClickSpecs(deps, pid, windowId, newChatSpecs, afterUi);
-      if (retryClick.refused) {
-        return makeRefusal(
-          'retrying New Chat',
-          retryClick.error || `Refused retrying New Chat: target ${app} lost focus (${retryClick.reason || 'focus_lost'}).`,
-          retryClick.focus || postFocus,
-        );
-      }
-      if (retryClick.clicked) {
-        clickRes = retryClick;
-        await deps.sleep(550);
-        postFocus = await deps.verifyFocus(pid, windowId).catch(() => focus);
-        afterUi = await deps.inspectUI(pid, windowId, true).catch(() => afterUi);
-        afterTitle = adapter.getActiveChatTitle ? adapter.getActiveChatTitle(afterUi) : '';
-        afterRead = await deps.readText(pid, app, windowId).catch(() => afterRead);
-        afterComposer = findChatComposerElement(afterUi, adapter.composerLabels);
-        check = checkNewChatVerified();
-      }
-    }
-
     if (!check.verified) {
       return {
         ok: false,
@@ -2884,6 +2878,7 @@ export async function runIdeAction(params, injectedDeps) {
     // First try clicking the app's explicit History / Past Conversations button
     if (historySpecs.length > 0 && !sidebarAlreadyOpen) {
       clickRes = await tryClickSpecs(deps, pid, windowId, historySpecs, beforeUi);
+      if (clickRes.refused) return { ...clickRes, verified: false, action };
       if (clickRes.clicked) {
         await deps.sleep(500);
         afterUi = await deps.inspectUI(pid, windowId, true).catch(() => beforeUi);
@@ -3306,7 +3301,7 @@ export async function runIdeAction(params, injectedDeps) {
             forceMouseClick: false,
           })
           .catch(() => ({ clicked: false }));
-        if (axRes?.clicked) return axRes;
+        if (axRes?.clicked || axRes?.refused || axRes?.skipped || deps.preferClickElement) return axRes;
       }
       if (targetItem && typeof targetItem.x === 'number' && typeof targetItem.y === 'number') {
         const focusRefusal = await assertFocusBeforeInput('clicking chat row');
@@ -3323,7 +3318,7 @@ export async function runIdeAction(params, injectedDeps) {
         return deps
           .clickElement(pid, windowId, {
             containsLabels: [wantedTitle],
-            forceMouseClick: true,
+            forceMouseClick: false,
           })
           .catch(() => ({ clicked: false }));
       }
@@ -3331,8 +3326,7 @@ export async function runIdeAction(params, injectedDeps) {
     };
 
     // For AXLink items (e.g. Antigravity sidebar links), AXPress invokes the DOM link click directly;
-    // for popover buttons (e.g. VS Code Claude session list), mouseClick at row coords works instantly.
-    const preferAxFirst = targetItem?.role === 'AXLink';
+    const preferAxFirst = deps.preferClickElement || targetItem?.role === 'AXLink';
     clickRes = await clickTargetChat(preferAxFirst);
 
     if (clickRes?.refused) {
@@ -3399,20 +3393,6 @@ export async function runIdeAction(params, injectedDeps) {
     };
 
     let sw = checkSwitched();
-    // If first click method didn't switch (e.g. first click focused webview or hovered row), retry with alternate click method!
-    if (!sw.verified && sw.focusOk) {
-      const retryClick = await clickTargetChat(!preferAxFirst);
-      if (retryClick?.clicked) {
-        clickRes = retryClick;
-        await deps.sleep(650);
-        postFocus = await deps.verifyFocus(pid, windowId).catch(() => focus);
-        afterUi = await deps.inspectUI(pid, windowId, true).catch(() => afterUi);
-        afterTitle = getCurrentActiveChatTitle(afterUi, adapter, activePanel);
-        afterRead = await deps.readText(pid, app, windowId).catch(() => afterRead);
-        sw = checkSwitched();
-      }
-    }
-
     // If Antigravity's sidebar overlay is still open after switching, close it so the active chat title & content are visible
     if (adapter.id === 'antigravity') {
       const closeSidebarBtn = (afterUi.elements || []).find(
@@ -3849,7 +3829,7 @@ export async function runIdeAction(params, injectedDeps) {
 
     const cx = composer.x + composer.width * 0.5;
     const cy = composer.y + composer.height * 0.5;
-    const composerClickRes = await deps.mouseClick(cx, cy, inputTarget);
+    const composerClickRes = await deps.mouseClick(cx, cy, { ...inputTarget, field: true, role: composer.role });
     if (composerClickRes?.refused || composerClickRes?.clicked === false) {
       return makeRefusal(
         'clicking chat composer',

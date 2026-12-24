@@ -11,6 +11,7 @@
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import { inspectBashCommand, POINTER_REFUSAL } from '../steward-tool-guard.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -41,6 +42,13 @@ const SCRIPTS_DIR = path.resolve(__dirname, '..');
 const OS_DISPATCHER = path.join(SCRIPTS_DIR, 'steward-os.sh');
 const STEWARD_HOME = path.resolve(process.env.STEWARD_HOME || path.join(os.homedir(), '.steward'));
 const RECIPES_DIR = path.join(STEWARD_HOME, 'recipes');
+
+function refusePointerRecipe(script) {
+  if (inspectBashCommand(script, []).includes(POINTER_REFUSAL)) {
+    console.log(JSON.stringify({ ok: false, skipped: true, reason: POINTER_REFUSAL, error: 'Skipped recipe. It needs your mouse.' }));
+    process.exit(1);
+  }
+}
 
 const STOP_WORDS = new Set([
   'the', 'a', 'an', 'my', 'this', 'that', 'window', 'windows', 'tab', 'app', 'application',
@@ -1249,6 +1257,7 @@ async function cmdRecipe(args) {
       process.exit(1);
     }
 
+    refusePointerRecipe(body);
     for (const pat of UNSAFE_RECIPE_PATTERNS) {
       if (pat.test(body)) {
         console.log(JSON.stringify({ ok: false, error: `Refused saving unsafe recipe command matching ${pat}` }));
@@ -1313,6 +1322,7 @@ async function cmdRecipe(args) {
     }
 
     const scriptContent = fs.readFileSync(filePath, 'utf8');
+    refusePointerRecipe(scriptContent);
     const classifyFailureReason = (content, outputText) => {
       const hay = String(outputText || '');
       if (/click_outside_window_bounds|outside target window bounds|moved or resized/i.test(hay)) {

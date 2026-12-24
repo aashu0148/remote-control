@@ -59,7 +59,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HELPER="${STEWARD_HELPER_BIN:-$ROOT/native/macos/bin/steward-helper}"
 
 if [[ -x "$HELPER" ]]; then
-  exec "$HELPER" drag "${POSITIONAL[@]}" --pid "$TARGET_PID" --window "$TARGET_WIN"
+  exec "$HELPER" safe-drag "${POSITIONAL[@]}" --pid "$TARGET_PID" --window "$TARGET_WIN"
 else
   echo '{"ok":false,"refused":true,"reason":"helper_missing","error":"steward-helper binary not compiled; run npm run build:native"}'
   echo "steward-helper binary not compiled; run npm run build:native" >&2

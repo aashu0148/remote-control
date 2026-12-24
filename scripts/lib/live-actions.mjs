@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { reportRefusal } from './cursor-events.mjs';
 import { executePlaybookLifecycleStep, resolveOpenedApp, quitApp } from './live-playbook-steps.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -108,6 +109,10 @@ function callHelperViaSocket(sockPath, args, options = {}) {
 }
 
 async function runHelperFull(args, timeoutMs = 10000, rpcOptions = {}) {
+  // Unknown verbs fail closed on helpers predating pointer-free input.
+  if (['click', 'right-click', 'move', 'drag', 'scroll', 'click-button', 'click-element', 'focus-chat-input', 'menu-click'].includes(args[0])) {
+    args = ['safe-' + args[0], ...args.slice(1)];
+  }
   const sockPath = resolveHelperSocketPath();
   if (sockPath && fsSync.existsSync(sockPath)) {
     try {
@@ -243,13 +248,9 @@ function normalizeAxClickSpec(rawSpec) {
 
 function stepRequiresForegroundFocus(step) {
   if (!step || typeof step !== 'object') return false;
-  if (step.focus === true) return true;
-  if (step.mark !== undefined || step.click !== undefined) return true;
-  if (typeof step.type === 'string' && step.type.length > 0) return true;
-  if (step.enter || step.hotkey) return true;
-  const axSpec = normalizeAxClickSpec(step.clickElement ?? step.ax);
-  if (axSpec && (axSpec.forceMouseClick || axSpec.doubleClick)) return true;
-  return false;
+  // A point or element must stand on its own. Never steal focus to make it work.
+  if (step.mark !== undefined || step.click || step.ax || step.clickElement || step.sequence || step.menu) return false;
+  return Boolean(step.focus || step.type || step.enter || step.hotkey);
 }
 
 async function runSingleAxClick(pid, windowId, specInput, verifyDelta = true) {
@@ -268,7 +269,7 @@ async function runSingleAxClick(pid, windowId, specInput, verifyDelta = true) {
     } catch (err) {
       if (err?.stdout) {
         try {
-          return parseJsonLine(err.stdout);
+          return { ...parseJsonLine(err.stdout), ok: false, clicked: false };
         } catch {}
       }
       return { ok: false, clicked: false, error: err?.stderr || err?.message || 'click_element_failed' };
@@ -291,7 +292,7 @@ async function runSingleAxClick(pid, windowId, specInput, verifyDelta = true) {
     return {
       ok: false,
       label: specObj.label || specObj.title || specObj.titleContains || specObj.description || specObj.identifier || '',
-      abortedReason: res?.error || res?.reason || 'click_element_not_matched',
+      abortedReason: res?.skipped ? res.reason : res?.error || res?.reason || 'click_element_not_matched',
     };
   }
   return {
@@ -344,6 +345,15 @@ async function readWindowAxClean(pid, windowId, maxChars = 4000) {
 }
 
 async function executeSingleMarkOrStep(step, ctx) {
+  const unsupported = ['drag', 'move', 'hover', 'scroll'].find(key => Object.hasOwn(step, key));
+  if (unsupported) {
+    await reportRefusal(unsupported === 'hover' ? 'move' : unsupported, 'requires_system_pointer');
+    return { ok: false, action: unsupported, abortedReason: 'requires_system_pointer' };
+  }
+  if (step.click && step.mark === undefined && (!Number.isFinite(step.click.x) || !Number.isFinite(step.click.y))) {
+    await reportRefusal('click', 'invalid_target');
+    return { ok: false, action: 'click', abortedReason: 'invalid_target' };
+  }
   const lifecycle = await executePlaybookLifecycleStep(step, ctx, runHelper);
   if (lifecycle.handled && !lifecycle.ok) {
     return {
@@ -365,13 +375,27 @@ async function executeSingleMarkOrStep(step, ctx) {
   const windowId = step.windowId || ctx.baseWin || ctx.savedMarks?.windowId;
   let targetX = step.click?.x;
   let targetY = step.click?.y;
+  const expected = [];
   let markLabel = '';
 
   if (step.mark !== undefined) {
     const marks = Array.isArray(ctx.savedMarks?.marks) ? ctx.savedMarks.marks : [];
     const found = marks.find((m) => Number(m.id) === Number(step.mark));
     if (!found) {
+      await reportRefusal('click', 'stale_target');
       return { ok: false, action: `mark:${step.mark}`, abortedReason: `Mark #${step.mark} not found in latest perceive snapshot` };
+    }
+    const age = Date.now() - Date.parse(ctx.savedMarks?.capturedAt ?? '');
+    if (!ctx.savedMarks?.ok || ctx.savedMarks.pid !== pid || ctx.savedMarks.windowId !== windowId ||
+        !Number.isFinite(age) || age < 0 || age > 30000 || !found.enabled || !found.label) {
+      await reportRefusal('click', 'stale_target');
+      return { ok: false, action: 'mark', abortedReason: 'stale_target' };
+    }
+    // OCR text alone cannot authorize activation. The live AX hit must match too.
+    expected.push('--expected-label', found.label);
+    if (found.source === 'ax') {
+      const { x, y, width, height } = found.bounds;
+      expected.push('--expected-role', found.role, '--expected-frame', [x, y, width, height].join(','));
     }
     targetX = found.x;
     targetY = found.y;
@@ -461,15 +485,6 @@ async function executeSingleMarkOrStep(step, ctx) {
   }
 
   if (targetX !== undefined && targetY !== undefined) {
-    void postInternalOverlay('POST', {
-      kind: 'cursor_pulse',
-      x: targetX,
-      y: targetY,
-      windowId,
-      color: 'emerald',
-      ttlMs: 1400,
-    }).catch(() => undefined);
-
     const helperCmd = step.click?.right ? 'right-click' : 'click';
     const clickArgs = [helperCmd, String(Math.round(targetX)), String(Math.round(targetY))];
     if (!step.click?.right && step.click?.double) {
@@ -477,12 +492,16 @@ async function executeSingleMarkOrStep(step, ctx) {
     }
     clickArgs.push('--pid', String(pid), '--window', String(windowId));
     try {
-      await runHelper(clickArgs, 6000);
+      const receipt = parseJsonLine(await runHelper([...clickArgs, ...expected], 6000));
+      if (!receipt?.ok || !receipt.clicked || (step.type && receipt.method !== 'ax_focus')) {
+        return { ok: false, action: helperCmd, abortedReason: 'unverified' };
+      }
+      ctx.focusState.focused = true;
     } catch (err) {
       return {
         ok: false,
         action: step.mark !== undefined ? `act-mark:${step.mark}` : 'click',
-        abortedReason: err.stderr?.trim() || err.message || 'click_refused',
+        abortedReason: err.stdout?.trim() || err.stderr?.trim() || err.message || 'click_refused',
       };
     }
     actionsTaken.push(step.mark !== undefined ? `act-mark:${step.mark}${markLabel ? ` (${markLabel})` : ''}` : 'click');

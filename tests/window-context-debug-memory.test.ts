@@ -4,6 +4,7 @@ import path from 'node:path';
 import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { classifyAgentApp } from '../packages/shared/src/index.js';
+import { requestsMemorySave, isFastOperatorTurn } from '../packages/host/src/fast-operator-context.js';
 import {
   AuditAndJournalStore,
   createStewardHost,
@@ -36,6 +37,25 @@ afterEach(async () => {
 });
 
 describe('Multi-Desktop Window Context, Debug Trace Logging, and Smart Memory', () => {
+  it('distinguishes an explicit memory save from a lookup, a refusal or quoted instructions', () => {
+    expect(requestsMemorySave('Please store it then. I will ask you to read your memory later.')).toBe(true);
+    expect(requestsMemorySave('Remember this bug.')).toBe(true);
+    expect(requestsMemorySave('Did you store them in your memory?')).toBe(false);
+    expect(requestsMemorySave('Do not store this in your memory.')).toBe(false);
+    expect(requestsMemorySave('Read "Please remember this" aloud.')).toBe(false);
+    expect(isFastOperatorTurn({ prompt: 'Read your memory', channel: 'general', hasPendingIntent: false, referencedTaskIds: [] })).toBe(false);
+  });
+
+  it('persists complete notes once and propagates storage failures', async () => {
+    const paths = resolveStewardPaths(await makeTempDir('steward-notes-'));
+    const store = new AuditAndJournalStore(paths);
+    await store.appendContextMemory('Check the composer.\nKeep drafts.');
+    await store.appendContextMemory('Check the composer. Keep drafts.');
+    expect((await fs.readFile(paths.contextMemoryPath, 'utf8')).split('Check the composer. Keep drafts.')).toHaveLength(2);
+    const broken = new AuditAndJournalStore({ ...paths, contextMemoryPath: paths.memoryDir });
+    await expect(broken.appendContextMemory('A new note')).rejects.toThrow();
+  });
+
   it('classifies Conductor, Code, and Antigravity as agent apps and enriches windows with git branch & root entries', async () => {
     expect(classifyAgentApp('Conductor', 'Conductor').isAgentApp).toBe(true);
     expect(classifyAgentApp('Conductor', 'Conductor').agentKind).toBe('conductor');

@@ -5,6 +5,8 @@ import Foundation
 // MARK: - Daemon Output Capture & Safe Exit Interception
 
 final class HelperCaptureContext {
+    // The daemon serializes commands. Only its command thread reads or writes this field.
+    var cursor: CursorAction?
     var active: Bool = false
     var stdoutLines: [String] = []
     var stderrChunks: [String] = []
@@ -40,11 +42,6 @@ func helperEmitStderr(_ message: String) {
 
 struct ActionSpeedProfile {
     let mode: String
-    let moveSettleUs: useconds_t
-    let preClickSettleUs: useconds_t
-    let clickDownUs: useconds_t
-    let clickReleaseUs: useconds_t
-    let dragStepUs: useconds_t
     let pastePreKeyUs: useconds_t
     let pasteBeforeEnterUs: useconds_t
     let pasteBeforeRestoreUs: useconds_t
@@ -54,11 +51,6 @@ struct ActionSpeedProfile {
 
     static let fast = ActionSpeedProfile(
         mode: "fast",
-        moveSettleUs: 6_000,
-        preClickSettleUs: 14_000,
-        clickDownUs: 12_000,
-        clickReleaseUs: 8_000,
-        dragStepUs: 6_000,
         pastePreKeyUs: 18_000,
         pasteBeforeEnterUs: 65_000,
         pasteBeforeRestoreUs: 110_000,
@@ -69,11 +61,6 @@ struct ActionSpeedProfile {
 
     static let balanced = ActionSpeedProfile(
         mode: "balanced",
-        moveSettleUs: 15_000,
-        preClickSettleUs: 32_000,
-        clickDownUs: 26_000,
-        clickReleaseUs: 16_000,
-        dragStepUs: 12_000,
         pastePreKeyUs: 35_000,
         pasteBeforeEnterUs: 125_000,
         pasteBeforeRestoreUs: 210_000,
@@ -84,11 +71,6 @@ struct ActionSpeedProfile {
 
     static let deliberate = ActionSpeedProfile(
         mode: "deliberate",
-        moveSettleUs: 35_000,
-        preClickSettleUs: 75_000,
-        clickDownUs: 55_000,
-        clickReleaseUs: 40_000,
-        dragStepUs: 22_000,
         pastePreKeyUs: 55_000,
         pasteBeforeEnterUs: 210_000,
         pasteBeforeRestoreUs: 340_000,
@@ -275,9 +257,11 @@ func tryForwardViaUnixSocket(_ rawArgs: [String]) -> Int32? {
         return nil
     }
 
+    var forwarded = Array(rawArgs.dropFirst())
+    if pointerCommands.contains(cmd) { forwarded[0] = "safe-" + cmd }
     let req = HelperRpcRequest(
         id: "cli",
-        args: Array(rawArgs.dropFirst()),
+        args: forwarded,
         speed: env["STEWARD_ACTION_SPEED"],
         verifyDelta: env["STEWARD_VERIFY_UI_DELTA"] != nil ? (env["STEWARD_VERIFY_UI_DELTA"] != "0") : nil
     )
@@ -287,7 +271,10 @@ func tryForwardViaUnixSocket(_ rawArgs: [String]) -> Int32? {
     guard writeAllSocket(fd, framed),
           let lineData = readLineFromSocket(fd, maxBytes: 8 * 1024 * 1024),
           let resp = try? JSONDecoder().decode(HelperRpcResponse.self, from: lineData) else {
-        return nil
+        // Once a mutation may have reached the daemon, never repeat it locally.
+        if ["list-windows", "inspect-ui", "read-ax", "verify-focus", "idle-time", "screen-bounds"].contains(cmd) { return nil }
+        helperEmitStdout(#"{"ok":false,"clicked":false,"reason":"unverified","error":"Helper reply lost. Do not retry."}"#)
+        return 4
     }
 
     if !resp.stdout.isEmpty {
@@ -416,4 +403,128 @@ func runHelperDaemonServer(socketPath: String) -> Int32 {
     Darwin.close(serverFd)
     unlink(socketPath)
     return 0
+}
+
+// MARK: - Execution feedback. No coordinates are inferred from the system pointer.
+
+private final class LocalCursorSession: NSObject, URLSessionTaskDelegate {
+    // Never forward the internal token outside the local endpoint.
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+final class CursorAction {
+    private static let session = URLSession(configuration: .ephemeral, delegate: LocalCursorSession(), delegateQueue: nil)
+    private let request: URLRequest?
+    private let requiresHost: Bool
+    private let fields: [String: Any]
+    private var heartbeat: DispatchSourceTimer?
+    private let lock = NSLock()
+    private var cancelled = false
+
+    init(_ kind: String, _ method: String, windowId: String? = nil, point: CGPoint? = nil) {
+        var body: [String: Any] = ["kind": kind, "method": method, "actionId": UUID().uuidString]
+        body["windowId"] = windowId
+        body["x"] = point?.x
+        body["y"] = point?.y
+        fields = body
+
+        let env = ProcessInfo.processInfo.environment
+        let home = env["STEWARD_HOME"] ?? NSHomeDirectory() + "/.steward"
+        let token = (env["STEWARD_INTERNAL_TOKEN"] ?? (try? String(contentsOfFile: home + "/.internal-token", encoding: .utf8)) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        requiresHost = env["STEWARD_INTERNAL_TOKEN"] != nil || (env["STEWARD_ENFORCE_LIVE_PAUSE"] == "1" && !token.isEmpty)
+        let base = env["STEWARD_LOCAL_URL"] ?? "http://127.0.0.1:8443"
+        guard !token.isEmpty, let url = URL(string: base + "/internal/cursor"),
+              url.scheme == "http", let host = url.host, ["127.0.0.1", "localhost", "[::1]"].contains(host) else {
+            request = nil
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 0.4)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(token, forHTTPHeaderField: "x-steward-internal-token")
+        request = req
+    }
+
+    // The helper is also a standalone CLI. Without host credentials, still enforce
+    // the same pointer-free routes. An authenticated refusal always blocks input.
+    @discardableResult
+    private func post(_ phase: String, reason: String? = nil) -> Bool {
+        guard var req = request else { return !requiresHost }
+        var body = fields
+        body["phase"] = phase
+        body["reason"] = reason
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        let done = DispatchSemaphore(value: 0)
+        let task = Self.session.dataTask(with: req) { _, _, _ in done.signal() }
+        task.resume()
+        guard done.wait(timeout: .now() + 0.5) == .success else {
+            task.cancel()
+            return false
+        }
+        guard let status = (task.response as? HTTPURLResponse)?.statusCode else {
+            return !requiresHost
+        }
+        return (200..<300).contains(status)
+    }
+
+    // Recheck before any delayed side effect (paste, Enter, AX dispatch). If the
+    // host retired this action on stop/pause it will reject the heartbeat.
+    func canContinue() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled { return false }
+        cancelled = !post("heartbeat")
+        return !cancelled
+    }
+
+    func begin() -> Bool {
+        helperCapture.cursor = self
+        guard post("start") else {
+            helperEmitStdout(#"{"ok":false,"clicked":false,"refused":true,"reason":"control_unavailable","error":"Paused or unable to confirm control."}"#)
+            helperCapture.lastExitCode = 4
+            return false
+        }
+        if request != nil {
+            let timer = DispatchSource.makeTimerSource(queue: .global())
+            timer.schedule(deadline: .now() + 1, repeating: 1)
+            timer.setEventHandler { [weak self] in _ = self?.canContinue() }
+            heartbeat = timer
+            timer.resume()
+        }
+        return true
+    }
+
+    func finish(_ phase: String, reason: String? = nil) {
+        helperCapture.cursor = self
+        heartbeat?.cancel()
+        heartbeat = nil
+        lock.lock()
+        defer { lock.unlock() }
+        cancelled = true
+        post(phase, reason: reason)
+    }
+
+    deinit { heartbeat?.cancel() }
+}
+
+@discardableResult
+func skipPointerAction(_ kind: String, windowId: String? = nil) -> Int32 {
+    let message = "Skipped \(kind). It needs your mouse."
+    CursorAction(kind, "no_mouse", windowId: windowId).finish("skipped", reason: "requires_system_pointer")
+    helperEmitStdout(#"{"ok":false,"refused":true,"clicked":false,"skipped":true,"method":"no_mouse","reason":"requires_system_pointer","error":"\#(message)"}"#)
+    helperEmitStderr(message)
+    helperCapture.lastExitCode = 4
+    return 4
+}
+
+func withCursorStatus(_ kind: String, method: String, windowId: String?, perform: () -> Int32) -> Int32 {
+    let action = CursorAction(kind, method, windowId: windowId)
+    guard action.begin() else { return 4 }
+    let code = perform()
+    action.finish(code == 0 ? "accepted" : "failed", reason: code == 0 ? nil : "action_refused")
+    return code
 }

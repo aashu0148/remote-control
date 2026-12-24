@@ -256,7 +256,7 @@ if (cmd === 'focus') {
   process.exit(3);
 }
 
-if (cmd === 'focus-chat-input') {
+if (cmd === 'safe-focus-chat-input') {
   const targetWin = args[2];
   if (state.currentSpace !== 2 || state.focusedWin !== targetWin) {
     console.log(JSON.stringify({ focused: false, windowId: targetWin, reason: 'window_on_other_space' }));
@@ -310,11 +310,11 @@ process.exit(0);
     expect(events.map((e) => `${e.cmd}@S${e.spaceBefore}`)).toEqual([
       'focus@S1',
       'read-ax@S2',
-      'focus-chat-input@S2',
+      'safe-focus-chat-input@S2',
       'paste-media@S2',
       'type@S2',
       'focus@S1',
-      'focus-chat-input@S2',
+      'safe-focus-chat-input@S2',
       'paste-media@S2',
     ]);
   });

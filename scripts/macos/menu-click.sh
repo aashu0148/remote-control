@@ -15,5 +15,5 @@ fi
 if [[ "$MODE" == "--search" ]]; then
   exec "$HELPER" menu-search "$PID" "$QUERY"
 else
-  exec "$HELPER" menu-click "$PID" "$QUERY"
+  exec "$HELPER" safe-menu-click "$PID" "$QUERY"
 fi

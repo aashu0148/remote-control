@@ -46,6 +46,7 @@ async function createSandboxScripts(rootDir: string, stateFile: string) {
   await fs.copyFile(path.join(REPO_ROOT, 'scripts/steward-os.sh'), path.join(scriptsDir, 'steward-os.sh'));
   await fs.chmod(path.join(scriptsDir, 'steward-os.sh'), 0o755);
   await fs.copyFile(path.join(REPO_ROOT, 'scripts/lib/fast-flows.mjs'), path.join(libDir, 'fast-flows.mjs'));
+  await fs.copyFile(path.join(REPO_ROOT, 'scripts/steward-tool-guard.mjs'), path.join(scriptsDir, 'steward-tool-guard.mjs'));
   await fs.copyFile(path.join(REPO_ROOT, 'scripts/lib/repo-context.mjs'), path.join(libDir, 'repo-context.mjs'));
   await fs.copyFile(path.join(REPO_ROOT, 'scripts/macos/ide-adapters.mjs'), path.join(macDir, 'ide-adapters.mjs'));
   await fs.copyFile(path.join(REPO_ROOT, 'scripts/lib/ide-chat-summaries.mjs'), path.join(libDir, 'ide-chat-summaries.mjs'));

@@ -47,8 +47,10 @@ import {
   type AgentCliKind,
 } from './agent-cli.js';
 import { CodexAppServerClient, selectCodexSpeedProfile } from './codex-app-server.js';
+import { submissionFor, type FieldSubmission } from './field-submission.js';
 import {
   CODING_DELEGATION_RULE,
+  requestsMemorySave,
   buildCompactWindowsContext,
   buildLeanFastOperatorStaticPrompt,
   hydratePreTurnFastContext,
@@ -3020,6 +3022,7 @@ export class StewardAgent {
       `- **Print bounded Steward outputs directly in Step 1**: \`batch-act\` and \`ide-action read-chats\` already emit compact bounded JSON (<4.5 KB). Pipe to \`| head -c 6500\` on stdout and answer directly — do NOT redirect their output to \`/tmp/*.json\` files just to inspect them with extra \`jq\`/\`python\` round-trips!`,
       ``,
       `## 5-Rung Autonomous Workaround Escalation Protocol (NEVER GET STUCK ON ONE METHOD)`,
+      `Never move, hide, click, drag or scroll with the system mouse, even temporarily. Use direct control operations. The Steward cursor is feedback only. On requires_system_pointer, stop dependent steps and explain the skip. Never bypass this with shell tools or recipes.`,
       `Whenever executing a goal on the machine, use the fastest deterministic method first. After an error or missing UI change check the result independently. Use another method only for verified unfinished work. Never repeat a send or click just because feedback is delayed.`,
       `- **Rung 1 — Zero-Cursor Headless**: Read-only file and Git checks or background \`steward-os.sh chrome\` (\`list-tabs\`, \`open\`, \`js\`, \`get\`). Fastest (0 ms cursor, never steals focus).`,
       `- **Rung 2 — Semantic App Adapter / Saved Fast Recipe**: \`recipe run <slug>\`, \`hand-task\`, \`ide-action\`, or \`relay-message\`.`,
@@ -3142,7 +3145,7 @@ export class StewardAgent {
       relevantPastWork.length > 0 ? relevantPastWork.join('\n') : '_No direct keyword match in recent journal._',
       ``,
       `## Long-Term Context`,
-      contextMd.slice(-2000),
+      wrapUntrustedData('long-term-memory', contextMd.slice(-2000)),
       ``,
       `## Working Memory (last 24h)`,
       workingMd.slice(-2500),
@@ -3165,6 +3168,7 @@ export class StewardAgent {
 
     const compactResumedPreamble = [
       `## Live Mac Delta Context`,
+      ...(contextMd ? [wrapUntrustedData('long-term-memory', contextMd.slice(-2000))] : []),
       `- ${hostEnvParts.join(' | ')}`,
       `- Control: state="${this.control.getState()}" (effectiveActing=${this.control.getStatus().effectiveActing})`,
       ...(phoneViewParts.length > 0 ? [`- User Phone View: ${phoneViewParts.join(' | ')}`] : []),
@@ -3414,6 +3418,8 @@ export class StewardAgent {
       initialImageBlocks?: AnthropicImageContentBlock[];
       imagePaths?: string[];
       forcedCli?: { kind: AgentCliKind; binary: string };
+      submission?: FieldSubmission;
+      allowMemorySave?: boolean;
       failoverFrom?: { from: AgentCliKind; to: AgentCliKind; reason: string };
     },
   ): Promise<{
@@ -3601,7 +3607,11 @@ export class StewardAgent {
           isActing,
           skipPermissions: cfg.skipPermissions,
           resumeThreadId: resumeSessionId,
-          desktop: { runner: this.runner, screenshotsDir: this.paths.screenshotsDir },
+          desktop: { runner: this.runner, screenshotsDir: this.paths.screenshotsDir, submission: streamOptions?.submission },
+          saveMemory: streamOptions?.allowMemorySave ? async note => {
+            if (!this.control.getStatus().effectiveActing) throw new Error('Control paused');
+            await this.store.appendContextMemory(note);
+          } : undefined,
           imagePaths: streamOptions?.imagePaths,
           liveConfig: fullCfg.live,
           focusWindow: async windowId => {
@@ -3676,6 +3686,8 @@ export class StewardAgent {
       }
     }
 
+    // Standalone CLIs, including app-server fallback, cannot run the checked field action.
+    if (streamOptions?.submission) env.STEWARD_READ_ONLY_MODE = '1';
     const codexStream = agentCli.kind === 'codex' ? new CodexStreamTranslator() : null;
     const spawnArgs = codexStream
       ? buildCodexArgs({
@@ -5729,8 +5741,11 @@ export class StewardAgent {
       const effectiveTurnModel = pickedCli.kind === 'codex' ? 'codex' : selectedModel;
       runState.model = effectiveTurnModel;
 
+      const submission = submissionFor(trimmed, Boolean(skipRiskCheck));
       const baseStreamOpts = () => ({
         ...makeStreamCallbacks(),
+        submission,
+        allowMemorySave: !submission && !channel.startsWith('task:') && requestsMemorySave(trimmed),
         modelOverride: selectedModel,
         cwdOverride: effectiveCwd,
         channel,
@@ -5741,6 +5756,7 @@ export class StewardAgent {
       const baseCliPrompt = this.buildPromptWithAttachments(trimmed, attachments);
       const beginInvocation = () => {
         spawnStarted = true;
+        if (submission && preSpawnSteers.length) submission.cancelled = true;
         return preSpawnSteers.length > 0
           ? `\n\n${preSpawnSteers.map((s) => s.steerPrompt).join('\n\n')}`
           : '';

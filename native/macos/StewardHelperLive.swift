@@ -49,11 +49,16 @@ func captureSCImageSync(windowId: UInt32?, maxDim: Int = 1280, timeoutSec: Doubl
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let filter: SCContentFilter
             let logicalRect: CGRect
-            if let wid = windowId, let win = content.windows.first(where: { $0.windowID == wid }) {
+            let markers = content.windows.filter { $0.title == "Steward Cursor" }
+            if let wid = windowId {
+                guard let win = content.windows.first(where: { $0.windowID == wid && $0.title != "Steward Cursor" }) else {
+                    box.error = "window_not_found"
+                    return
+                }
                 filter = SCContentFilter(desktopIndependentWindow: win)
                 logicalRect = win.frame
             } else if let display = content.displays.first {
-                filter = SCContentFilter(display: display, excludingWindows: [])
+                filter = SCContentFilter(display: display, excludingWindows: markers)
                 logicalRect = display.frame
             } else {
                 box.error = "no_active_display"
@@ -508,22 +513,20 @@ func runMenuCommand(pid: Int32, query: String, performClick: Bool) -> Int32 {
         return 1
     }
 
-    AXUIElementSetMessagingTimeout(best.elem, 1.2)
-    let err = AXUIElementPerformAction(best.elem, kAXPressAction as CFString)
-    if err == .success {
-        jsonOut(MenuActionOut(
-            ok: true, clicked: true, pid: pid, app: appName, query: query,
-            matchedPath: best.hit.path, matches: Array(topHits.prefix(6)), error: nil
-        ))
-        return 0
+    guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          matches.filter({ $0.hit.enabled && $0.hit.score == best.hit.score }).count == 1 else {
+        return refusedActivation("ambiguous_menu_item", "Choose one specific menu item.")
     }
-
+    AXUIElementSetMessagingTimeout(best.elem, 1.2)
+    let code = activateControl(best.elem, pid: pid, windowId: nil, kind: "menu", point: nil) {
+        normalizeMenuTitle(axString(best.elem, kAXTitleAttribute) ?? "") == best.hit.title
+    }
+    guard code == 0 else { return code }
     jsonOut(MenuActionOut(
-        ok: false, clicked: false, pid: pid, app: appName, query: query,
-        matchedPath: best.hit.path, matches: Array(topHits.prefix(6)),
-        error: "AXPress failed on menu item '\(best.hit.path)' (AXError \(err.rawValue))."
+        ok: true, clicked: true, pid: pid, app: appName, query: query,
+        matchedPath: best.hit.path, matches: Array(topHits.prefix(6)), error: nil
     ))
-    return 1
+    return 0
 }
 
 // MARK: - Fast Frame Capture & Set-of-Mark Perception (Workaround Rung 5)
